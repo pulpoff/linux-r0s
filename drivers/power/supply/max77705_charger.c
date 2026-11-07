@@ -18,6 +18,7 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
+#include <linux/regulator/driver.h>
 
 static const char *max77705_charger_model		= "max77705";
 static const char *max77705_charger_manufacturer	= "Maxim Integrated";
@@ -103,6 +104,74 @@ static const struct regmap_irq_chip max77705_charger_irq_chip = {
 	.num_irqs		= ARRAY_SIZE(max77705_charger_irqs),
 };
 
+/*
+ * OTG VBUS: the boost and OTG bits are added to the current mode nibble
+ * (buck + charge 0x5 -> 0xf, buck 0x4 -> 0xe) and removed again, so the
+ * system buck and charging state are kept. The boost drives the pins
+ * CHGIN is fed from; it is refused while a charger input is present.
+ */
+static int max77705_otg_enable(struct regulator_dev *rdev)
+{
+	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
+	unsigned int val, mode;
+	int err;
+
+	err = regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &val);
+	if (err)
+		return err;
+
+	if (val & MAX77705_CHGIN_OK)
+		return -EBUSY;
+
+	err = regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
+	if (err)
+		return err;
+
+	return regmap_field_write(chg->rfield[MAX77705_MODE], mode | MAX77705_OTG_CTRL);
+}
+
+static int max77705_otg_disable(struct regulator_dev *rdev)
+{
+	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
+	unsigned int mode;
+	int err;
+
+	err = regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
+	if (err)
+		return err;
+
+	return regmap_field_write(chg->rfield[MAX77705_MODE], mode & ~MAX77705_OTG_CTRL);
+}
+
+static int max77705_otg_is_enabled(struct regulator_dev *rdev)
+{
+	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
+	unsigned int mode;
+	int err;
+
+	err = regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
+	if (err)
+		return err;
+
+	return (mode & MAX77705_OTG_CTRL) == MAX77705_OTG_CTRL;
+}
+
+static const struct regulator_ops max77705_otg_ops = {
+	.enable		= max77705_otg_enable,
+	.disable	= max77705_otg_disable,
+	.is_enabled	= max77705_otg_is_enabled,
+};
+
+static const struct regulator_desc max77705_otg_desc = {
+	.name		= "usb-otg-vbus",
+	.of_match	= "usb-otg-vbus",
+	.type		= REGULATOR_VOLTAGE,
+	.owner		= THIS_MODULE,
+	.ops		= &max77705_otg_ops,
+	.fixed_uV	= 5000000,
+	.n_voltages	= 1,
+};
+
 static int max77705_charger_enable(struct max77705_charger_data *chg)
 {
 	int rv;
@@ -134,6 +203,19 @@ static int max77705_get_online(struct regmap *regmap, int *val)
 		return ret;
 
 	*val = !!(data & MAX77705_CHGIN_OK);
+	if (!*val)
+		return 0;
+
+	/*
+	 * The OTG boost drives the CHGIN pins, so CHGIN_OK also reads 1 while
+	 * the tablet powers a USB device. That is not a charger.
+	 */
+	ret = regmap_read(regmap, MAX77705_CHG_REG_CNFG_00, &data);
+	if (ret < 0)
+		return ret;
+
+	if ((data & MAX77705_OTG_CTRL) == MAX77705_OTG_CTRL)
+		*val = 0;
 
 	return 0;
 }
@@ -601,6 +683,8 @@ err:
 static int max77705_charger_probe(struct i2c_client *i2c)
 {
 	struct power_supply_config pscfg = {};
+	struct regulator_config rcfg = {};
+	struct regulator_dev *rdev;
 	struct max77705_charger_data *chg;
 	struct regmap_irq_chip *chip_desc;
 	struct device *dev;
@@ -696,6 +780,12 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to enable charge\n");
 
+	rcfg.dev = dev;
+	rcfg.driver_data = chg;
+	rdev = devm_regulator_register(dev, &max77705_otg_desc, &rcfg);
+	if (IS_ERR(rdev))
+		return dev_err_probe(dev, PTR_ERR(rdev), "failed to register OTG regulator\n");
+
 	return devm_add_action_or_reset(dev, max77705_charger_disable, chg);
 }
 
@@ -705,12 +795,29 @@ static const struct of_device_id max77705_charger_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, max77705_charger_of_match);
 
+/*
+ * A reset with the OTG boost running leaves the system unable to come
+ * back up: the boost keeps VBUS alive through the reset. Stop it first.
+ */
+static void max77705_charger_shutdown(struct i2c_client *i2c)
+{
+	struct max77705_charger_data *chg = i2c_get_clientdata(i2c);
+	unsigned int mode;
+
+	if (regmap_field_read(chg->rfield[MAX77705_MODE], &mode))
+		return;
+
+	if (mode & MAX77705_OTG_CTRL)
+		regmap_field_write(chg->rfield[MAX77705_MODE], mode & ~MAX77705_OTG_CTRL);
+}
+
 static struct i2c_driver max77705_charger_driver = {
 	.driver = {
 		.name = "max77705-charger",
 		.of_match_table = max77705_charger_of_match,
 	},
 	.probe = max77705_charger_probe,
+	.shutdown = max77705_charger_shutdown,
 };
 module_i2c_driver(max77705_charger_driver);
 
