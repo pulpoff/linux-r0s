@@ -461,6 +461,10 @@ static int nv_asic_reset(struct amdgpu_device *adev)
 {
 	int ret = 0;
 
+	/* no PSP/SMU: nothing can reset the Xclipse 920 from here yet */
+	if (amdgpu_is_xclipse920(adev))
+		return 0;
+
 	switch (nv_asic_reset_method(adev)) {
 	case AMD_RESET_METHOD_PCI:
 		dev_info(adev->dev, "PCI reset\n");
@@ -758,6 +762,12 @@ static int nv_common_early_init(struct amdgpu_ip_block *ip_block)
 			AMD_PG_SUPPORT_JPEG;
 		if (adev->apu_flags & AMD_APU_IS_VANGOGH)
 			adev->external_rev_id = adev->rev_id + 0x01;
+		if (amdgpu_is_xclipse920(adev)) {
+			/* no clock/power gating until it is understood */
+			adev->cg_flags = 0;
+			adev->pg_flags = 0;
+			adev->external_rev_id = 0x80;	/* Samsung's MGFX0 */
+		}
 		break;
 	case IP_VERSION(10, 3, 4):
 		adev->cg_flags = AMD_CG_SUPPORT_GFX_MGCG |

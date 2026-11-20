@@ -578,6 +578,10 @@ static void gmc_v10_0_set_umc_funcs(struct amdgpu_device *adev)
 
 static void gmc_v10_0_set_mmhub_funcs(struct amdgpu_device *adev)
 {
+	if (amdgpu_is_xclipse920(adev)) {
+		adev->mmhub.funcs = &xclipse920_mmhub_funcs;	/* GFXHUB only */
+		return;
+	}
 	switch (amdgpu_ip_version(adev, MMHUB_HWIP, 0)) {
 	case IP_VERSION(2, 3, 0):
 	case IP_VERSION(2, 4, 0):
@@ -693,6 +697,12 @@ static int gmc_v10_0_mc_init(struct amdgpu_device *adev)
 	adev->gmc.aper_base = pci_resource_start(adev->pdev, 0);
 	adev->gmc.aper_size = pci_resource_len(adev->pdev, 0);
 
+	/* the carve-out is plain DRAM: the CPU reaches it directly, no BAR0 */
+	if (amdgpu_is_xclipse920(adev)) {
+		adev->gmc.aper_base = adev->gfxhub.funcs->get_mc_fb_offset(adev);
+		adev->gmc.aper_size = adev->gmc.real_vram_size;
+	}
+
 #ifdef CONFIG_X86_64
 	if ((adev->flags & AMD_IS_APU) && !amdgpu_passthrough(adev)) {
 		adev->gmc.aper_base = adev->gfxhub.funcs->get_mc_fb_offset(adev);
@@ -758,6 +768,10 @@ static int gmc_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
 	} else if (amdgpu_emu_mode == 1) {
 		adev->gmc.vram_type = AMDGPU_VRAM_TYPE_GDDR6;
 		adev->gmc.vram_width = 1 * 128; /* numchan * chansize */
+	} else if (amdgpu_is_xclipse920(adev)) {
+		/* no VBIOS: the carve-out is in the SoC's LPDDR5 */
+		adev->gmc.vram_type = AMDGPU_VRAM_TYPE_LPDDR5;
+		adev->gmc.vram_width = 64;
 	} else {
 		r = amdgpu_gmc_get_vram_info(adev,
 				&vram_width, &vram_type, &vram_vendor);
@@ -800,7 +814,8 @@ static int gmc_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
 	case IP_VERSION(10, 3, 3):
 	case IP_VERSION(10, 3, 7):
 		set_bit(AMDGPU_GFXHUB(0), adev->vmhubs_mask);
-		set_bit(AMDGPU_MMHUB0(0), adev->vmhubs_mask);
+		if (!amdgpu_is_xclipse920(adev))
+			set_bit(AMDGPU_MMHUB0(0), adev->vmhubs_mask);
 		/*
 		 * To fulfill 4-level page support,
 		 * vm size is 256TB (48bit), maximum size of Navi10/Navi14/Navi12,

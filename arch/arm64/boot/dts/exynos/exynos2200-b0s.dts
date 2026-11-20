@@ -103,6 +103,12 @@
 			no-map;
 		};
 
+		/* GPU "VRAM" carve-out (amdgpu, xclipse920_reg_init.c), below the TMR */
+		gpu-vram@88000000 {
+			reg = <0x0 0x88000000 0x0 0x7f00000>;
+			no-map;
+		};
+
 		sgpu_mem: sgpu@8ff00000 {
 			reg = <0x0 0x8ff00000 0x0 0xe0000>;
 			no-map;
