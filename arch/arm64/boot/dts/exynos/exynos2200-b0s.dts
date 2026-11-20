@@ -220,6 +220,34 @@
 	};
 };
 
+&{/soc@0} {
+	ufs_phy: phy@11104000 {
+		compatible = "samsung,exynos2200-ufs-phy";
+		reg = <0x11104000 0x4000>;
+		reg-names = "phy-pma";
+		samsung,pmu-syscon = <&pmu_system_controller>;
+		#phy-cells = <0>;
+	};
+
+	ufs: ufs@11100000 {
+		compatible = "samsung,exynos2200-ufs";
+		reg = <0x11100000 0x200>,
+		      <0x11101100 0x200>,
+		      <0x11180000 0x8000>,
+		      <0x111a0000 0xa014>;
+		reg-names = "hci", "vs_hci", "unipro", "ufsp";
+		interrupts = <GIC_SPI 553 IRQ_TYPE_LEVEL_HIGH 0>;
+		clocks = <&cmu_ufs CLK_MOUT_UFS_NOC_USER>,
+			 <&cmu_ufs CLK_MOUT_UFS_UFS_EMBD_USER>;
+		clock-names = "core_clk", "sclk_unipro_main";
+		freq-table-hz = <0 0>, <0 0>;
+		phys = <&ufs_phy>;
+		phy-names = "ufs-phy";
+		samsung,sysreg = <&syscon_ufs 0x700>;
+		dma-coherent;
+	};
+};
+
 &cmu_hsi0 {
 	clocks = <&xtcxo>,
 		 <&rtcclk>,
