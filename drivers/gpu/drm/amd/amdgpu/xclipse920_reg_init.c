@@ -18,12 +18,12 @@
 #include "nv.h"
 #include "nbio_v2_3.h"
 #include "gmc_v10_0.h"
+#include "gfx_v10_0.h"
 #include "soc15_common.h"
 
 #include "gc/gc_10_3_0_offset.h"
 
 #define XCLIPSE920_FB_BASE	0x88000000ULL
-#define XCLIPSE920_FB_TOP	0x8fffffffULL	/* incl. TMR, 16 MiB granular */
 #define XCLIPSE920_VRAM_SIZE	(0x8ff00000ULL - XCLIPSE920_FB_BASE)
 
 /* segment bases of instance 0; the other instances do not exist */
@@ -132,6 +132,24 @@ int xclipse920_set_ip_blocks(struct amdgpu_device *adev)
 	}
 	adev->ip_versions[GC_HWIP][0] = IP_VERSION(10, 3, 1);
 	adev->ip_versions[NBIO_HWIP][0] = IP_VERSION(2, 3, 0);
+	/* no IP discovery: sgpu's built-in gpu_info (vangogh_lite_gpu_info.h) */
+	adev->gfx.config.max_shader_engines = 1;
+	adev->gfx.config.max_sh_per_se = 1;
+	adev->gfx.config.max_cu_per_sh = 6;
+	adev->gfx.config.max_backends_per_se = 3;
+	adev->gfx.config.max_texture_channel_caches = 4;
+	adev->gfx.config.max_gprs = 1024;
+	adev->gfx.config.max_gs_threads = 32;
+	adev->gfx.config.gs_vgt_table_depth = 32;
+	adev->gfx.config.gs_prim_buffer_depth = 1792;
+	adev->gfx.config.double_offchip_lds_buf = 1;
+	adev->gfx.config.num_sc_per_sh = 1;
+	adev->gfx.config.num_packer_per_sc = 3;
+	adev->gfx.cu_info.wave_front_size = 32;
+	adev->gfx.cu_info.max_waves_per_simd = 16;
+	adev->gfx.cu_info.max_scratch_slots_per_cu = 32;
+	adev->gfx.cu_info.lds_size = 64;
+
 	/* not AMD_APU_IS_VANGOGH: none of Van Gogh's SMU/VCN quirks apply */
 	adev->family = AMDGPU_FAMILY_VGH;
 
@@ -155,5 +173,6 @@ int xclipse920_set_ip_blocks(struct amdgpu_device *adev)
 	amdgpu_device_ip_block_add(adev, &nv_common_ip_block);
 	amdgpu_device_ip_block_add(adev, &gmc_v10_0_ip_block);
 	amdgpu_device_ip_block_add(adev, &xclipse920_ih_ip_block);
+	amdgpu_device_ip_block_add(adev, &gfx_v10_0_ip_block);
 	return 0;
 }

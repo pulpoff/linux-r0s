@@ -663,6 +663,12 @@ static void gmc_v10_0_vram_gtt_location(struct amdgpu_device *adev,
 
 	amdgpu_gmc_set_agp_default(adev, mc);
 	amdgpu_gmc_vram_location(adev, &adev->gmc, base);
+	/*
+	 * Xclipse 920: the CP/RLC fetch their ucode from the TMR above the
+	 * carve-out; keep it inside the system aperture
+	 */
+	if (amdgpu_is_xclipse920(adev))
+		mc->fb_end = XCLIPSE920_FB_TOP;
 	amdgpu_gmc_gart_location(adev, mc, AMDGPU_GART_PLACEMENT_BEST_FIT);
 	if (!amdgpu_sriov_vf(adev) && (amdgpu_agp == 1))
 		amdgpu_gmc_agp_location(adev, mc);
@@ -751,6 +757,10 @@ static int gmc_v10_0_gart_init(struct amdgpu_device *adev)
 	adev->gart.table_size = adev->gart.num_gpu_pages * 8;
 	adev->gart.gart_pte_flags = AMDGPU_PTE_MTYPE_NV10(0ULL, MTYPE_UC) |
 				 AMDGPU_PTE_EXECUTABLE;
+
+	/* Xclipse 920: the GPU walks page tables in system RAM only (sgpu) */
+	if (amdgpu_is_xclipse920(adev))
+		return amdgpu_gart_table_ram_alloc(adev);
 
 	return amdgpu_gart_table_vram_alloc(adev);
 }
@@ -907,7 +917,10 @@ static int gmc_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
  */
 static void gmc_v10_0_gart_fini(struct amdgpu_device *adev)
 {
-	amdgpu_gart_table_vram_free(adev);
+	if (amdgpu_is_xclipse920(adev))
+		amdgpu_gart_table_ram_free(adev);
+	else
+		amdgpu_gart_table_vram_free(adev);
 }
 
 static int gmc_v10_0_sw_fini(struct amdgpu_ip_block *ip_block)

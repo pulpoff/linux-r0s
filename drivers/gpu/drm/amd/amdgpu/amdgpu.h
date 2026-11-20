@@ -1004,6 +1004,7 @@ static inline bool amdgpu_is_multi_aid(struct amdgpu_device *adev)
 
 /* Samsung Xclipse 920 behind the Exynos 2200 PCI shim (xclipse920_reg_init.c) */
 extern const struct amdgpu_mmhub_funcs xclipse920_mmhub_funcs;
+#define XCLIPSE920_FB_TOP	0x8fffffffULL	/* carve-out + TMR, 16 MiB granular */
 static inline bool amdgpu_is_xclipse920(struct amdgpu_device *adev)
 {
 	return IS_ENABLED(CONFIG_PCI_EXYNOS2200_GPU) && adev->asic_type == CHIP_VANGOGH;

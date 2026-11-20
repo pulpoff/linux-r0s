@@ -1697,6 +1697,10 @@ int amdgpu_dpm_is_overdrive_supported(struct amdgpu_device *adev)
 
 int amdgpu_dpm_is_overdrive_enabled(struct amdgpu_device *adev)
 {
+	/* no power management at all (e.g. no SMU on the Xclipse 920) */
+	if (!adev->powerplay.pp_handle)
+		return false;
+
 	if (is_support_sw_smu(adev)) {
 		struct smu_context *smu = adev->powerplay.pp_handle;
 
