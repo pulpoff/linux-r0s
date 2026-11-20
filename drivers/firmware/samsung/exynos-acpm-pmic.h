@@ -26,4 +26,7 @@ int acpm_pmic_bulk_write(struct acpm_handle *handle,
 int acpm_pmic_update_reg(struct acpm_handle *handle,
 			 unsigned int acpm_chan_id, u8 type, u8 reg, u8 chan,
 			 u8 value, u8 mask);
+struct device;
+void acpm_pmic_debugfs_init(struct acpm_handle *handle, struct device *dev);
+
 #endif /* __EXYNOS_ACPM_PMIC_H__ */

@@ -21,5 +21,6 @@ void acpm_set_xfer(struct acpm_xfer *xfer, u32 *cmd, size_t cmdcnt,
 		   unsigned int acpm_chan_id, bool response);
 int acpm_do_xfer(struct acpm_handle *handle,
 		 const struct acpm_xfer *xfer);
+bool acpm_pmic_sid_in_cmd1(struct acpm_handle *handle);
 
 #endif /* __EXYNOS_ACPM_H__ */

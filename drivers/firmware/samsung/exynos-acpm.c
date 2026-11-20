@@ -40,6 +40,7 @@
 #define ACPM_TX_TIMEOUT_US		500000
 
 #define ACPM_GS101_INITDATA_BASE	0xa000
+#define ACPM_EXYNOS2200_INITDATA_BASE	0xf800
 
 /**
  * struct acpm_shmem - shared memory configuration information.
@@ -173,6 +174,8 @@ struct acpm_chan {
 struct acpm_info {
 	struct acpm_shmem __iomem *shmem;
 	void __iomem *sram_base;
+	resource_size_t sram_size;
+	bool pmic_sid_in_cmd1;
 	struct acpm_chan *chans;
 	struct device *dev;
 	struct acpm_handle handle;
@@ -187,10 +190,16 @@ struct acpm_info {
 struct acpm_match_data {
 	loff_t initdata_base;
 	const char *acpm_clk_dev_name;
+	bool pmic_sid_in_cmd1;
 };
 
 #define client_to_acpm_chan(c) container_of(c, struct acpm_chan, cl)
 #define handle_to_acpm_info(h) container_of(h, struct acpm_info, handle)
+
+bool acpm_pmic_sid_in_cmd1(struct acpm_handle *handle)
+{
+	return handle_to_acpm_info(handle)->pmic_sid_in_cmd1;
+}
 
 /**
  * acpm_get_saved_rx() - get the response if it was already saved.
@@ -471,6 +480,8 @@ int acpm_do_xfer(struct acpm_handle *handle, const struct acpm_xfer *xfer)
 		return -EINVAL;
 
 	achan = &acpm->chans[xfer->acpm_chan_id];
+	if (!achan->chan)
+		return -EOPNOTSUPP;
 
 	if (!xfer->txd ||
 	    (xfer->txcnt * sizeof(*xfer->txd) > achan->mlen) ||
@@ -648,6 +659,16 @@ static int acpm_channels_init(struct acpm_info *acpm)
 
 		achan->acpm = acpm;
 
+		/*
+		 * Some firmware (Exynos 2200) has channels without SRAM queues:
+		 * they are served through the mailbox registers instead.
+		 */
+		if (readl(&chan_shmem->rx_base) >= acpm->sram_size ||
+		    readl(&chan_shmem->tx_base) >= acpm->sram_size) {
+			dev_dbg(dev, "channel %d has no SRAM queues, skipped\n", i);
+			continue;
+		}
+
 		acpm_chan_shmem_get_params(achan, chan_shmem);
 
 		ret = acpm_achan_alloc_cmds(achan);
@@ -721,6 +742,7 @@ static int acpm_probe(struct platform_device *pdev)
 				     "Failed to get shared memory.\n");
 
 	size = resource_size(&res);
+	acpm->sram_size = size;
 	acpm->sram_base = devm_ioremap(dev, res.start, size);
 	if (!acpm->sram_base)
 		return dev_err_probe(dev, -ENOMEM,
@@ -732,6 +754,7 @@ static int acpm_probe(struct platform_device *pdev)
 				     "Failed to get match data.\n");
 
 	acpm->shmem = acpm->sram_base + match_data->initdata_base;
+	acpm->pmic_sid_in_cmd1 = match_data->pmic_sid_in_cmd1;
 	acpm->dev = dev;
 
 	ret = acpm_channels_init(acpm);
@@ -741,6 +764,11 @@ static int acpm_probe(struct platform_device *pdev)
 	acpm->handle.ops = &exynos_acpm_driver_ops;
 
 	platform_set_drvdata(pdev, acpm);
+
+	acpm_pmic_debugfs_init(&acpm->handle, dev);
+
+	if (!match_data->acpm_clk_dev_name)
+		return devm_of_platform_populate(dev);
 
 	acpm_clk_pdev = platform_device_register_data(dev,
 						match_data->acpm_clk_dev_name,
@@ -881,10 +909,19 @@ static const struct acpm_match_data acpm_gs101 = {
 	.acpm_clk_dev_name = "gs101-acpm-clk",
 };
 
+static const struct acpm_match_data acpm_exynos2200 = {
+	.initdata_base = ACPM_EXYNOS2200_INITDATA_BASE,
+	.pmic_sid_in_cmd1 = true,
+};
+
 static const struct of_device_id acpm_match[] = {
 	{
 		.compatible = "google,gs101-acpm-ipc",
 		.data = &acpm_gs101,
+	},
+	{
+		.compatible = "samsung,exynos2200-acpm-ipc",
+		.data = &acpm_exynos2200,
 	},
 	{},
 };

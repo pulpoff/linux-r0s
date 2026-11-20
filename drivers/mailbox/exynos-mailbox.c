@@ -136,6 +136,11 @@ static const struct of_device_id exynos_mbox_match[] = {
 		.compatible = "samsung,exynos850-mbox",
 		.data = &exynos850_mbox_data
 	},
+	{
+		/* exynos850 layout; the AP2APM mailbox clock is always on */
+		.compatible = "samsung,exynos2200-mbox",
+		.data = &exynos850_mbox_data
+	},
 	{},
 };
 MODULE_DEVICE_TABLE(of, exynos_mbox_match);
@@ -169,7 +174,7 @@ static int exynos_mbox_probe(struct platform_device *pdev)
 	if (IS_ERR(exynos_mbox->regs))
 		return PTR_ERR(exynos_mbox->regs);
 
-	pclk = devm_clk_get_enabled(dev, "pclk");
+	pclk = devm_clk_get_optional_enabled(dev, "pclk");
 	if (IS_ERR(pclk))
 		return dev_err_probe(dev, PTR_ERR(pclk),
 				     "Failed to enable clock.\n");

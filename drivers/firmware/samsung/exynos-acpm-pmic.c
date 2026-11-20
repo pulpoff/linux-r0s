@@ -22,6 +22,8 @@
 #define ACPM_PMIC_MASK			GENMASK(23, 16)
 #define ACPM_PMIC_VALUE			GENMASK(15, 8)
 #define ACPM_PMIC_FUNC			GENMASK(7, 0)
+/* SPMI-style firmware (Exynos 2200): the PMIC SID goes into cmd[1] */
+#define ACPM_PMIC_SID			GENMASK(27, 24)
 
 #define ACPM_PMIC_BULK_SHIFT		8
 #define ACPM_PMIC_BULK_MASK		GENMASK(7, 0)
@@ -58,6 +60,18 @@ static inline u32 acpm_pmic_get_bulk(u32 data, unsigned int i)
 	return (data >> (ACPM_PMIC_BULK_SHIFT * i)) & ACPM_PMIC_BULK_MASK;
 }
 
+/* Move the channel (PMIC SID) to where SPMI-style firmware expects it. */
+static void acpm_pmic_fixup_sid(struct acpm_handle *handle, u32 cmd[4])
+{
+	u32 sid = FIELD_GET(ACPM_PMIC_CHANNEL, cmd[0]);
+
+	if (!acpm_pmic_sid_in_cmd1(handle))
+		return;
+
+	cmd[0] &= ~ACPM_PMIC_CHANNEL;
+	cmd[1] |= FIELD_PREP(ACPM_PMIC_SID, sid);
+}
+
 static void acpm_pmic_init_read_cmd(u32 cmd[4], u8 type, u8 reg, u8 chan)
 {
 	cmd[0] = FIELD_PREP(ACPM_PMIC_TYPE, type) |
@@ -76,6 +90,7 @@ int acpm_pmic_read_reg(struct acpm_handle *handle,
 	int ret;
 
 	acpm_pmic_init_read_cmd(cmd, type, reg, chan);
+	acpm_pmic_fixup_sid(handle, cmd);
 	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
 
 	ret = acpm_do_xfer(handle, &xfer);
@@ -109,6 +124,7 @@ int acpm_pmic_bulk_read(struct acpm_handle *handle,
 		return -EINVAL;
 
 	acpm_pmic_init_bulk_read_cmd(cmd, type, reg, chan, count);
+	acpm_pmic_fixup_sid(handle, cmd);
 	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
 
 	ret = acpm_do_xfer(handle, &xfer);
@@ -149,6 +165,7 @@ int acpm_pmic_write_reg(struct acpm_handle *handle,
 	int ret;
 
 	acpm_pmic_init_write_cmd(cmd, type, reg, chan, value);
+	acpm_pmic_fixup_sid(handle, cmd);
 	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
 
 	ret = acpm_do_xfer(handle, &xfer);
@@ -189,6 +206,7 @@ int acpm_pmic_bulk_write(struct acpm_handle *handle,
 		return -EINVAL;
 
 	acpm_pmic_init_bulk_write_cmd(cmd, type, reg, chan, count, buf);
+	acpm_pmic_fixup_sid(handle, cmd);
 	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
 
 	ret = acpm_do_xfer(handle, &xfer);
@@ -219,6 +237,7 @@ int acpm_pmic_update_reg(struct acpm_handle *handle,
 	int ret;
 
 	acpm_pmic_init_update_cmd(cmd, type, reg, chan, value, mask);
+	acpm_pmic_fixup_sid(handle, cmd);
 	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
 
 	ret = acpm_do_xfer(handle, &xfer);
@@ -227,3 +246,73 @@ int acpm_pmic_update_reg(struct acpm_handle *handle,
 
 	return acpm_pmic_to_linux_err(FIELD_GET(ACPM_PMIC_RETURN, xfer.rxd[1]));
 }
+
+#ifdef CONFIG_DEBUG_FS
+#include <linux/debugfs.h>
+#include <linux/device.h>
+#include <linux/fs.h>
+#include <linux/uaccess.h>
+
+/*
+ * Bring-up access to the PMICs: write "<acpm-chan> <sid> <type> <reg>" to
+ * read a register, "<acpm-chan> <sid> <type> <reg> <value>" to write one;
+ * reading the file returns the last result.
+ */
+static struct acpm_handle *acpm_pmic_dbg_handle;
+static char acpm_pmic_dbg_result[64];
+
+static ssize_t acpm_pmic_dbg_write(struct file *file, const char __user *ubuf,
+				   size_t len, loff_t *ppos)
+{
+	unsigned int chan, sid, type, reg, val;
+	char buf[64];
+	u8 v;
+	int n, ret;
+
+	if (len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+
+	n = sscanf(buf, "%i %i %i %i %i", &chan, &sid, &type, &reg, &val);
+	if (n == 4) {
+		ret = acpm_pmic_read_reg(acpm_pmic_dbg_handle, chan, type, reg,
+					 sid, &v);
+		snprintf(acpm_pmic_dbg_result, sizeof(acpm_pmic_dbg_result),
+			 "read sid %u type 0x%02x reg 0x%02x = 0x%02x (%d)\n",
+			 sid, type, reg, v, ret);
+	} else if (n == 5) {
+		ret = acpm_pmic_write_reg(acpm_pmic_dbg_handle, chan, type, reg,
+					  sid, val);
+		snprintf(acpm_pmic_dbg_result, sizeof(acpm_pmic_dbg_result),
+			 "write sid %u type 0x%02x reg 0x%02x <- 0x%02x (%d)\n",
+			 sid, type, reg, val, ret);
+	} else {
+		return -EINVAL;
+	}
+
+	return len;
+}
+
+static ssize_t acpm_pmic_dbg_read(struct file *file, char __user *ubuf,
+				  size_t len, loff_t *ppos)
+{
+	return simple_read_from_buffer(ubuf, len, ppos, acpm_pmic_dbg_result,
+				       strlen(acpm_pmic_dbg_result));
+}
+
+static const struct file_operations acpm_pmic_dbg_fops = {
+	.write = acpm_pmic_dbg_write,
+	.read = acpm_pmic_dbg_read,
+	.llseek = default_llseek,
+};
+
+void acpm_pmic_debugfs_init(struct acpm_handle *handle, struct device *dev)
+{
+	acpm_pmic_dbg_handle = handle;
+	debugfs_create_file("acpm-pmic", 0600, NULL, NULL, &acpm_pmic_dbg_fops);
+}
+#else
+void acpm_pmic_debugfs_init(struct acpm_handle *handle, struct device *dev) { }
+#endif
