@@ -94,6 +94,15 @@
 		#size-cells = <2>;
 		ranges;
 
+		/*
+		 * S-Boot loads uniLoader here and has EL2 protect its first 64 KiB
+		 * from DMA as "kernel text" (see uniLoader SBOOT_TEXT_INFO).
+		 */
+		sboot-kernel-text@80000000 {
+			reg = <0x0 0x80000000 0x0 0x400000>;
+			no-map;
+		};
+
 		sgpu_mem: sgpu@8ff00000 {
 			reg = <0x0 0x8ff00000 0x0 0xe0000>;
 			no-map;
