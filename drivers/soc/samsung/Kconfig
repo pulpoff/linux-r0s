@@ -75,4 +75,12 @@ config SAMSUNG_PM_CHECK_CHUNKSIZE
 config EXYNOS_REGULATOR_COUPLER
 	bool "Exynos SoC Regulator Coupler" if COMPILE_TEST
 	depends on ARCH_EXYNOS || COMPILE_TEST
+config EXYNOS2200_G3D_POWER
+	tristate "Exynos 2200 G3D power bring-up"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on HAVE_ARM_SMCCC && DEBUG_FS
+	help
+	  Debugfs-driven power-on of the Exynos 2200 GPU block (PMU sequence
+	  and TZPC restore), for bringing up the Xclipse 920.
+
 endif

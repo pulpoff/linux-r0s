@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Exynos 2200 G3D (Xclipse 920) power bring-up.
+ *
+ * Samsung's pmucal sequence for PD_G3DCORE on EVT1.1+ silicon, followed by
+ * the EL3 calls that restore the block's TZPC settings and release the GC
+ * reset. Driven by hand from debugfs while the sequence is being verified;
+ * every step is logged so a fault can be read back from pstore.
+ */
+
+#include <linux/arm-smccc.h>
+#include <linux/debugfs.h>
+#include <linux/delay.h>
+#include <linux/firmware.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/platform_device.h>
+#include <linux/sizes.h>
+
+#include <asm/cacheflush.h>
+#include <linux/uaccess.h>
+
+/* PMU (always on) */
+#define PMU_VGPIO_TX_MONITOR	0x0a10
+#define PMU_G3DCORE_CONFIG	0x2280
+#define PMU_G3DCORE_STATUS	0x2284
+#define PMU_SPARE_CTRL		0x3c14
+#define PMU_V_PWREN		0x3ef0
+#define PMU_SET_ATOMIC		0xc000	/* write the bit number to set it */
+#define V_PWREN_G3D		10
+#define VGPIO_G3D_ACK		BIT(7)
+#define SPARE_CTRL_G3D_INIT	7	/* request to the APM, cleared when done */
+
+/* G3D blocks */
+#define CMU_PLL_CON0_PLL_G3D	0x0100
+#define CMU_PLL_CON1_PLL_G3D	0x0104
+#define CMU_HCHGEN_CLKMUX_CORE	0x0860
+#define PWRCTL_CTL2		0x0004
+#define PWRCTL_STATUS		0x0008
+#define PWRCTL_GPU_READY	BIT(1)
+#define DD_DUMP_CONFIG		0x0700
+#define GPU_BASE		0x16e00000
+#define RSMU_HARD_RESETB_GC	0x40008	/* secure: written through EL3 */
+
+/* GC registers (byte offsets in the 0x16e00000 window) */
+#define GC_CP_STAT			0x08680
+#define GC_SX_DEBUG_1			0x09060
+#define GC_RLC_RLCS_BOOTLOAD_STATUS	0x3ba34
+#define BOOTLOAD_COMPLETE		BIT(31)
+#define GC_GL2ACEM_BIN0			0x3f140
+#define GC_GL2ACEM_LLC0_RD		0x3f144
+#define GC_GL2ACEM_LLC_MTY_32DG		0x3f188
+
+#define G3D_FW_NAME			"sgpu/vangogh_lite_unified.bin"
+#define HVC_FID_VERIFY_SUBSYSTEM_FW	0xc6000110
+#define S2MPU_SUBSYS_G3D_TMR		7	/* index in the stock subsystem-names */
+#define SMC_CMD_G3D_FW_BOOT		0x82000520
+#define SMC_ALREADY_DONE		65538
+
+#define SMC_CMD_PREPARE_PD_ONOFF	0x82000410
+#define EXYNOS_WAKEUP_PD_DOWN		1
+#define RUNTIME_PM_TZPC_GROUP		2
+#define SMC_CMD_REG			((unsigned long)-101)
+#define SMC_REG_SFR_W(a)		((0x1ul << 30) | ((a) >> 2))
+#define SMC_REG_SFR_R(a)		((0x3ul << 30) | ((a) >> 2))
+
+/* EL2 S2MPU fault detection: the hypervisor fills this (Samsung's layout) */
+#define HVC_CMD_INIT_S2MPUFD		0xc6000601
+#define HVC_FID_SET_EL2_LV3_TABLE_BUF	0xc6000041
+#define HVC_FID_GET_EL2_LOG_BUF		0xc6000043
+#define EL2_LV3_TABLE_BUF_SIZE		SZ_4M
+#define S2MPU_INSTANCES			50	/* instance-num in the stock DT */
+
+struct s2mpu_mptc {
+	u32 valid, ppn, vid, granule, ap;
+};
+
+struct s2mpu_fault_mptc {
+	u32 set;
+	struct s2mpu_mptc mptc[4];
+};
+
+struct s2mpu_fault_vid {
+	u32 fault_addr_low, fault_addr_high, vid, type, rw, len, axid, context;
+	u32 subsystem, blacklist_owner;
+	struct s2mpu_fault_mptc fault_mptc[2];
+};
+
+struct s2mpu_fault_info {
+	u32 fault_cnt;
+	struct s2mpu_fault_vid info[8];
+};
+
+struct exynos2200_g3d {
+	struct device *dev;
+	void __iomem *pmu, *cmu, *dd, *strmux, *pwrctl, *gc;
+	struct reserved_mem *fw_mem;
+	void *el2_lv3;
+	u32 tz_addr;
+	struct dentry *dbg;
+};
+
+static void g3d_rmw(struct exynos2200_g3d *g, void __iomem *base, u32 off,
+		    u32 mask, u32 val, const char *name)
+{
+	u32 v;
+
+	dev_info(g->dev, "%s: read\n", name);
+	v = readl(base + off);
+	dev_info(g->dev, "%s: %08x -> %08x\n", name, v, (v & ~mask) | val);
+	writel((v & ~mask) | val, base + off);
+}
+
+static void g3d_status(struct exynos2200_g3d *g)
+{
+	dev_info(g->dev, "G3DCORE cfg %08x status %08x, V_PWREN %08x, VGPIO_TX %08x\n",
+		 readl(g->pmu + PMU_G3DCORE_CONFIG),
+		 readl(g->pmu + PMU_G3DCORE_STATUS),
+		 readl(g->pmu + PMU_V_PWREN),
+		 readl(g->pmu + PMU_VGPIO_TX_MONITOR));
+}
+
+static int g3d_tz_restore(struct exynos2200_g3d *g)
+{
+	struct arm_smccc_res res;
+
+	dev_info(g->dev, "TZPC restore %#x\n", g->tz_addr);
+	arm_smccc_smc(SMC_CMD_PREPARE_PD_ONOFF, EXYNOS_WAKEUP_PD_DOWN,
+		      g->tz_addr, RUNTIME_PM_TZPC_GROUP, 0, 0, 0, 0, &res);
+	dev_info(g->dev, "TZPC restore: a0 %#lx a1 %#lx\n", res.a0, res.a1);
+	return res.a0 ? -EIO : 0;
+}
+
+/* secure SFR access through EL3 (Samsung's exynos_smc_readsfr & co) */
+static int g3d_smc_sfr(struct exynos2200_g3d *g, phys_addr_t addr,
+		       bool write, u32 val)
+{
+	struct arm_smccc_res res;
+
+	dev_info(g->dev, "smc %s %pa\n", write ? "wr" : "rd", &addr);
+	if (write)
+		arm_smccc_smc(SMC_CMD_REG, SMC_REG_SFR_W(addr), val, 0, 0, 0, 0, 0,
+			      &res);
+	else
+		arm_smccc_smc(SMC_CMD_REG, SMC_REG_SFR_R(addr), 0, 0, 0, 0, 0, 0,
+			      &res);
+	dev_info(g->dev, "smc %pa: a0 %#lx a1 %#lx a2 %#lx\n", &addr,
+		 res.a0, res.a1, res.a2);
+	return res.a0 ? -EIO : 0;
+}
+
+/* g3dcore_on_evt1_1 */
+static int g3d_power_on(struct exynos2200_g3d *g)
+{
+	u32 v;
+	int ret;
+
+	g3d_status(g);
+
+	/* the G3D rail first: the CMU below lives on it */
+	dev_info(g->dev, "rail\n");
+	writel(V_PWREN_G3D, g->pmu + (PMU_V_PWREN | PMU_SET_ATOMIC));
+	ret = readl_poll_timeout(g->pmu + PMU_VGPIO_TX_MONITOR, v,
+				 v & VGPIO_G3D_ACK, 10, 10000);
+	if (ret) {
+		dev_err(g->dev, "no rail ack (%08x)\n", v);
+		return ret;
+	}
+	udelay(60);
+
+	g3d_rmw(g, g->cmu, CMU_PLL_CON0_PLL_G3D, BIT(4), 0, "PLL_CON0");
+	dev_info(g->dev, "PLL_CON1\n");
+	writel(0x38000002, g->cmu + CMU_PLL_CON1_PLL_G3D);
+
+	dev_info(g->dev, "PWRCTL_CTL2: read\n");
+	v = readl(g->pwrctl + PWRCTL_CTL2);
+	dev_info(g->dev, "PWRCTL_CTL2 %08x\n", v);
+	writel((v & ~0x3f) | (v & BIT(5) ? 0x2a : 0x12), g->pwrctl + PWRCTL_CTL2);
+
+	ret = readl_poll_timeout(g->pwrctl + PWRCTL_STATUS, v,
+				 v & PWRCTL_GPU_READY, 10, 100000);
+	dev_info(g->dev, "PWRCTL_STATUS %08x%s\n", v, ret ? " (timeout)" : "");
+	if (ret)
+		return ret;
+
+	g3d_rmw(g, g->dd, DD_DUMP_CONFIG, BIT(0), BIT(0), "dd_dump_config");
+	g3d_rmw(g, g->strmux, 0, BIT(0), BIT(0), "STR_MUX_CTRL");
+	g3d_rmw(g, g->cmu, CMU_HCHGEN_CLKMUX_CORE, BIT(0), BIT(0), "HCHGEN_CLKMUX");
+
+	g3d_status(g);
+	ret = g3d_tz_restore(g);
+	if (ret)
+		return ret;
+
+	/* g3dcore_cmu_init, first power-on only */
+	dev_info(g->dev, "cmu_init\n");
+	writel(SPARE_CTRL_G3D_INIT, g->pmu + (PMU_SPARE_CTRL | PMU_SET_ATOMIC));
+	ret = readl_poll_timeout(g->pmu + PMU_SPARE_CTRL, v,
+				 !(v & BIT(SPARE_CTRL_G3D_INIT)), 10, 100000);
+	dev_info(g->dev, "SPARE_CTRL %08x%s\n", v, ret ? " (timeout)" : "");
+	g3d_rmw(g, g->dd, DD_DUMP_CONFIG, BIT(0), BIT(0), "dd_dump_config");
+	if (ret)
+		return ret;
+
+	/* GC stays in reset (bus timeouts -> SError) until released here */
+	return g3d_smc_sfr(g, GPU_BASE + RSMU_HARD_RESETB_GC, true, 1);
+}
+
+/*
+ * Samsung's unified firmware (RLC + CP + MEC, one signed image): copy it to
+ * the reserved region, have EL2 verify it, then EL3 starts the RLC, which
+ * autoloads the CP microcode from that image.
+ */
+static int g3d_copy_fw(struct exynos2200_g3d *g, const struct firmware **fwp)
+{
+	struct reserved_mem *rmem = g->fw_mem;
+	const struct firmware *fw;
+	void *p;
+	int ret;
+
+	ret = request_firmware(&fw, G3D_FW_NAME, g->dev);
+	if (ret)
+		return ret;
+	if (fw->size > rmem->size) {
+		release_firmware(fw);
+		return -E2BIG;
+	}
+
+	/*
+	 * EL2 hashes the image through a cacheable mapping: write it cacheable
+	 * and clean+invalidate to PoC so no stale line survives anywhere.
+	 */
+	p = memremap(rmem->base, rmem->size, MEMREMAP_WB);
+	if (!p) {
+		release_firmware(fw);
+		return -ENOMEM;
+	}
+	memcpy(p, fw->data, fw->size);
+	memset(p + fw->size, 0, rmem->size - fw->size);
+	dcache_clean_inval_poc((unsigned long)p, (unsigned long)p + rmem->size);
+	memunmap(p);
+	dev_info(g->dev, "fw: %zu bytes at %pa\n", fw->size, &rmem->base);
+	*fwp = fw;
+	return 0;
+}
+
+static int g3d_load_fw(struct exynos2200_g3d *g)
+{
+	struct reserved_mem *rmem = g->fw_mem;
+	const struct firmware *fw;
+	struct arm_smccc_res res;
+	u32 cp, boot;
+	int ret;
+
+	ret = g3d_copy_fw(g, &fw);
+	if (ret)
+		return ret;
+
+	arm_smccc_hvc(HVC_FID_VERIFY_SUBSYSTEM_FW, S2MPU_SUBSYS_G3D_TMR,
+		      rmem->base, fw->size, rmem->size, 0, 0, 0, &res);
+	dev_info(g->dev, "fw verify: a0 %#lx\n", res.a0);
+	if (res.a0) {
+		ret = -EIO;
+		goto out;
+	}
+
+	arm_smccc_smc(SMC_CMD_G3D_FW_BOOT, 0, 0, 0, 0, 0, 0, 0, &res);
+	dev_info(g->dev, "fw boot: a0 %#lx\n", res.a0);
+	if (res.a0 && res.a0 != SMC_ALREADY_DONE) {
+		ret = -EIO;
+		goto out;
+	}
+
+	ret = readl_poll_timeout(g->gc + GC_RLC_RLCS_BOOTLOAD_STATUS, boot,
+				 (boot & BOOTLOAD_COMPLETE) &&
+				 !(cp = readl(g->gc + GC_CP_STAT)), 10, 1000000);
+	dev_info(g->dev, "autoload: BOOTLOAD_STATUS %08x CP_STAT %08x%s\n",
+		 boot, readl(g->gc + GC_CP_STAT), ret ? " (timeout)" : "");
+	if (ret)
+		goto out;
+
+	/* Samsung's post-load settings (gfx_v10_0_fw_init, EVT1+) */
+	writel(0x124d96db, g->gc + GC_GL2ACEM_BIN0);
+	writel(0x0001b69a, g->gc + GC_GL2ACEM_LLC0_RD);
+	writel(0x00000001, g->gc + GC_GL2ACEM_LLC_MTY_32DG);
+	writel(0x00020020, g->gc + GC_SX_DEBUG_1);
+out:
+	release_firmware(fw);
+	return ret;
+}
+
+/* Samsung's exynos-el2: page-table memory for EL2's stage-2 level 3 */
+static int g3d_el2_init(struct exynos2200_g3d *g)
+{
+	struct arm_smccc_res res;
+
+	if (!g->el2_lv3)
+		return -ENOMEM;
+	arm_smccc_hvc(HVC_FID_SET_EL2_LV3_TABLE_BUF, virt_to_phys(g->el2_lv3),
+		      EL2_LV3_TABLE_BUF_SIZE, 0, 0, 0, 0, 0, &res);
+	dev_info(g->dev, "EL2 lv3 table buf at %llx: a0 %#lx\n",
+		 (u64)virt_to_phys(g->el2_lv3), res.a0);
+	return res.a0 ? -EIO : 0;
+}
+
+/* EL2 (H-Arx) copies the tail of its RAM log into a page we hand it */
+static int g3d_el2_log(struct exynos2200_g3d *g)
+{
+	struct arm_smccc_res res;
+	char *buf, *line, *p;
+
+	buf = (char *)get_zeroed_page(GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	arm_smccc_hvc(HVC_FID_GET_EL2_LOG_BUF, virt_to_phys(buf), 0, 0, 0, 0, 0,
+		      0, &res);
+	buf[PAGE_SIZE - 1] = '\0';
+	dev_info(g->dev, "EL2 log (a0 %#lx):\n", res.a0);
+	p = buf;
+	while ((line = strsep(&p, "\n")))
+		if (*line)
+			pr_info("el2: %s\n", line);
+	free_page((unsigned long)buf);
+	return res.a0 ? -EIO : 0;
+}
+
+static int g3d_s2mpufd_init(struct exynos2200_g3d *g)
+{
+	size_t size = sizeof(struct s2mpu_fault_info) * S2MPU_INSTANCES;
+	struct arm_smccc_res res;
+	void *buf;
+
+	/* handed to EL2 for good: never freed */
+	buf = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO);
+	if (!buf)
+		return -ENOMEM;
+	arm_smccc_hvc(HVC_CMD_INIT_S2MPUFD, virt_to_phys(buf), S2MPU_INSTANCES,
+		      sizeof(struct s2mpu_fault_info), 0, 0, 0, 0, &res);
+	dev_info(g->dev, "S2MPUFD init (%zu bytes at %llx): a0 %#lx\n", size,
+		 (u64)virt_to_phys(buf), res.a0);
+	return res.a0 ? -EIO : 0;
+}
+
+/* bring-up access with plain 32-bit loads/stores */
+static int g3d_peek_poke(struct exynos2200_g3d *g, phys_addr_t addr,
+			 bool write, u32 val)
+{
+	void __iomem *p = ioremap(addr & ~3, 4);
+
+	if (!p)
+		return -ENOMEM;
+	dev_info(g->dev, "%s %pa\n", write ? "wr" : "rd", &addr);
+	if (write)
+		writel(val, p);
+	dev_info(g->dev, "%pa = %08x\n", &addr, readl(p));
+	iounmap(p);
+	return 0;
+}
+
+static ssize_t g3d_dbg_write(struct file *f, const char __user *ubuf,
+			     size_t count, loff_t *ppos)
+{
+	struct exynos2200_g3d *g = file_inode(f)->i_private;
+	char buf[96], op[5];
+	unsigned long long addr;
+	u32 val;
+	int n, ret = 0;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	if (sysfs_streq(buf, "on"))
+		ret = g3d_power_on(g);
+	else if (sysfs_streq(buf, "el2log"))
+		ret = g3d_el2_log(g);
+	else if (sysfs_streq(buf, "el2"))
+		ret = g3d_el2_init(g);
+	else if (sysfs_streq(buf, "s2mpufd"))
+		ret = g3d_s2mpufd_init(g);
+	else if (sysfs_streq(buf, "fw"))
+		ret = g3d_load_fw(g);
+	else if (sysfs_streq(buf, "fwcopy")) {
+		const struct firmware *fw;
+
+		ret = g3d_copy_fw(g, &fw);
+		if (!ret)
+			release_firmware(fw);
+	} else if (sscanf(buf, "%4s", op) == 1 &&
+		   (!strcmp(op, "hvc") || !strcmp(op, "smc"))) {
+		unsigned long a[5] = { };
+		struct arm_smccc_res res;
+
+		n = sscanf(buf + 4, "%lx %lx %lx %lx %lx", &a[0], &a[1], &a[2],
+			   &a[3], &a[4]);
+		if (n < 1)
+			return -EINVAL;
+		if (op[0] == 'h')
+			arm_smccc_hvc(a[0], a[1], a[2], a[3], a[4], 0, 0, 0, &res);
+		else
+			arm_smccc_smc(a[0], a[1], a[2], a[3], a[4], 0, 0, 0, &res);
+		dev_info(g->dev, "%s %lx(%lx %lx %lx %lx): %lx %lx %lx %lx\n",
+			 op, a[0], a[1], a[2], a[3], a[4],
+			 res.a0, res.a1, res.a2, res.a3);
+	}
+	else if (sysfs_streq(buf, "tz"))
+		ret = g3d_tz_restore(g);
+	else if (sysfs_streq(buf, "status"))
+		g3d_status(g);
+	else if ((n = sscanf(buf, "%4s %llx %x", op, &addr, &val)) >= 2 &&
+		 (!strcmp(op, "rd") || (!strcmp(op, "wr") && n == 3)))
+		ret = g3d_peek_poke(g, addr, op[0] == 'w', val);
+	else if (n >= 2 &&
+		 (!strcmp(op, "srd") || (!strcmp(op, "swr") && n == 3)))
+		ret = g3d_smc_sfr(g, addr, op[1] == 'w', val);
+	else
+		return -EINVAL;
+
+	return ret ?: count;
+}
+
+static const struct file_operations g3d_dbg_fops = {
+	.open = simple_open,
+	.write = g3d_dbg_write,
+};
+
+static void __iomem *g3d_map(struct platform_device *pdev, const char *name)
+{
+	struct resource *res;
+
+	/* the PMU is shared with the syscon: map, don't claim */
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
+	if (!res)
+		return IOMEM_ERR_PTR(-EINVAL);
+	return devm_ioremap(&pdev->dev, res->start, resource_size(res)) ?:
+	       IOMEM_ERR_PTR(-ENOMEM);
+}
+
+static int exynos2200_g3d_probe(struct platform_device *pdev)
+{
+	struct exynos2200_g3d *g;
+
+	g = devm_kzalloc(&pdev->dev, sizeof(*g), GFP_KERNEL);
+	if (!g)
+		return -ENOMEM;
+	g->dev = &pdev->dev;
+
+	g->pmu = g3d_map(pdev, "pmu");
+	g->cmu = g3d_map(pdev, "cmu");
+	g->dd = g3d_map(pdev, "dd");
+	g->strmux = g3d_map(pdev, "strmux");
+	g->pwrctl = g3d_map(pdev, "pwrctl");
+	g->gc = g3d_map(pdev, "gc");
+	if (IS_ERR(g->pmu) || IS_ERR(g->cmu) || IS_ERR(g->dd) ||
+	    IS_ERR(g->strmux) || IS_ERR(g->pwrctl) || IS_ERR(g->gc))
+		return -ENOMEM;
+
+	g->fw_mem = of_reserved_mem_lookup(of_parse_phandle(pdev->dev.of_node,
+							    "memory-region", 0));
+	if (!g->fw_mem)
+		return -EINVAL;
+
+	if (of_property_read_u32(pdev->dev.of_node, "samsung,tzpc-addr",
+				 &g->tz_addr))
+		return -EINVAL;
+
+	/* handed to EL2 for good: allocate while memory is unfragmented */
+	g->el2_lv3 = alloc_pages_exact(EL2_LV3_TABLE_BUF_SIZE,
+				       GFP_KERNEL | __GFP_ZERO);
+
+	g3d_status(g);
+	g->dbg = debugfs_create_file("exynos2200-g3d", 0200, NULL, g,
+				     &g3d_dbg_fops);
+	platform_set_drvdata(pdev, g);
+	return 0;
+}
+
+static void exynos2200_g3d_remove(struct platform_device *pdev)
+{
+	struct exynos2200_g3d *g = platform_get_drvdata(pdev);
+
+	debugfs_remove(g->dbg);
+}
+
+static const struct of_device_id exynos2200_g3d_of_match[] = {
+	{ .compatible = "samsung,exynos2200-g3d-power" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, exynos2200_g3d_of_match);
+
+static struct platform_driver exynos2200_g3d_driver = {
+	.driver = {
+		.name = "exynos2200-g3d",
+		.of_match_table = exynos2200_g3d_of_match,
+	},
+	.probe = exynos2200_g3d_probe,
+	.remove = exynos2200_g3d_remove,
+};
+module_platform_driver(exynos2200_g3d_driver);
+
+MODULE_DESCRIPTION("Exynos 2200 G3D power bring-up");
+MODULE_LICENSE("GPL");

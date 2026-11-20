@@ -296,6 +296,17 @@
 		#mbox-cells = <0>;
 	};
 
+	/* G3D power sequence, debugfs-driven while it is brought up */
+	power-controller@16cd0000 {
+		compatible = "samsung,exynos2200-g3d-power";
+		reg = <0x15860000 0x10000>, <0x16c30000 0x2000>,
+		      <0x16c60000 0x1000>, <0x16c80000 0x1000>,
+		      <0x16cd0000 0x1000>, <0x16e00000 0x100000>;
+		reg-names = "pmu", "cmu", "dd", "strmux", "pwrctl", "gc";
+		memory-region = <&sgpu_mem>;
+		samsung,tzpc-addr = <0x16c10204>;
+	};
+
 	/* takes over the DSI link S-Boot left running; panel brightness */
 	dsi@19eb0000 {
 		compatible = "samsung,exynos2200-dsim";
