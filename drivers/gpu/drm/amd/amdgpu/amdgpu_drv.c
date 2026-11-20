@@ -2190,6 +2190,11 @@ static const struct pci_device_id pciidlist[] = {
 	{ PCI_DEVICE(0x1002, 0x7424), .driver_data = CHIP_BEIGE_GOBY },
 	{ PCI_DEVICE(0x1002, 0x743F), .driver_data = CHIP_BEIGE_GOBY },
 
+#if IS_ENABLED(CONFIG_PCI_EXYNOS2200_GPU)
+	/* Samsung Xclipse 920, emulated PCI function (pci-exynos2200-gpu.c) */
+	{ PCI_DEVICE(0x1002, 0x163F), .driver_data = CHIP_VANGOGH | AMD_IS_APU },
+#endif
+
 	{ PCI_DEVICE(0x1002, PCI_ANY_ID),
 	  .class = PCI_CLASS_DISPLAY_VGA << 8,
 	  .class_mask = 0xffffff,

@@ -3087,6 +3087,9 @@ int amdgpu_discovery_set_ip_blocks(struct amdgpu_device *adev)
 	int r;
 
 	switch (adev->asic_type) {
+	case CHIP_VANGOGH:
+		/* only the Xclipse 920 gets here (explicit PCI ID, no discovery) */
+		return xclipse920_set_ip_blocks(adev);
 	case CHIP_VEGA10:
 		/* This is not fatal.  We only need the discovery
 		 * binary for sysfs.  We don't need it for a
