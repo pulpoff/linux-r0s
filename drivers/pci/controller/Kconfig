@@ -144,6 +144,14 @@ config PCI_FTPCI100
 	depends on OF
 	default ARCH_GEMINI
 
+config PCI_EXYNOS2200_GPU
+	bool "Exynos 2200 GPU as an emulated PCI device"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on OF
+	help
+	  Present the Xclipse 920 GPU as a single PCI function with fixed
+	  BARs over its register windows, so that amdgpu can bind to it.
+
 config PCI_HOST_GENERIC
 	tristate "Generic PCI host controller"
 	depends on OF
