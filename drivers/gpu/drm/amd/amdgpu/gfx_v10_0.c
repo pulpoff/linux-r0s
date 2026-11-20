@@ -4967,7 +4967,8 @@ static int gfx_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
 		amdgpu_get_soft_full_reset_mask(&adev->gfx.gfx_ring[0]);
 	adev->gfx.compute_supported_reset =
 		amdgpu_get_soft_full_reset_mask(&adev->gfx.compute_ring[0]);
-	if (!amdgpu_sriov_vf(adev) &&
+	/* per-queue reset goes through the KIQ, which the Xclipse 920 lacks */
+	if (!amdgpu_sriov_vf(adev) && !amdgpu_is_xclipse920(adev) &&
 	    !adev->debug_disable_gpu_ring_reset) {
 		adev->gfx.compute_supported_reset |= AMDGPU_RESET_TYPE_PER_QUEUE;
 		adev->gfx.gfx_supported_reset |= AMDGPU_RESET_TYPE_PER_QUEUE;
@@ -5006,6 +5007,15 @@ static int gfx_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
 		return r;
 
 	gfx_v10_0_alloc_ip_dump(adev);
+
+	/*
+	 * Xclipse 920 has no SDMA: page tables are updated by the CPU, the VM
+	 * entities only need some scheduler to exist
+	 */
+	if (amdgpu_is_xclipse920(adev) && !adev->vm_manager.vm_pte_num_scheds) {
+		adev->vm_manager.vm_pte_scheds[0] = &adev->gfx.gfx_ring[0].sched;
+		adev->vm_manager.vm_pte_num_scheds = 1;
+	}
 
 	return 0;
 }

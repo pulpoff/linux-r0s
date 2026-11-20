@@ -186,6 +186,14 @@ int amdgpu_gem_object_create(struct amdgpu_device *adev, unsigned long size,
 	bp.preferred_domain = initial_domain;
 	bp.flags = flags;
 	bp.domain = initial_domain;
+	/* Xclipse 920: like sgpu (force_gtt), user buffers live in system RAM */
+	if (amdgpu_is_xclipse920(adev) && (bp.domain & AMDGPU_GEM_DOMAIN_VRAM)) {
+		bp.domain = (bp.domain & ~AMDGPU_GEM_DOMAIN_VRAM) | AMDGPU_GEM_DOMAIN_GTT;
+		bp.preferred_domain = bp.domain;
+		bp.flags &= ~(AMDGPU_GEM_CREATE_VRAM_CLEARED |
+			      AMDGPU_GEM_CREATE_VRAM_WIPE_ON_RELEASE |
+			      AMDGPU_GEM_CREATE_VRAM_CONTIGUOUS);
+	}
 	bp.bo_ptr_size = sizeof(struct amdgpu_bo);
 	bp.xcp_id_plus1 = xcp_id_plus1;
 

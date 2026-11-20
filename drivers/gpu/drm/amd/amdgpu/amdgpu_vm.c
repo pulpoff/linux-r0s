@@ -2875,6 +2875,10 @@ void amdgpu_vm_manager_init(struct amdgpu_device *adev)
 #else
 	adev->vm_manager.vm_update_mode = 0;
 #endif
+	/* Xclipse 920: no SDMA, page tables are written by the CPU (as sgpu) */
+	if (amdgpu_is_xclipse920(adev))
+		adev->vm_manager.vm_update_mode = AMDGPU_VM_USE_CPU_FOR_GFX |
+						  AMDGPU_VM_USE_CPU_FOR_COMPUTE;
 }
 
 /**

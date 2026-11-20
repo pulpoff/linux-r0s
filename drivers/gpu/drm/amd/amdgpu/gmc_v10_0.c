@@ -414,6 +414,10 @@ static void gmc_v10_0_emit_pasid_mapping(struct amdgpu_ring *ring, unsigned int 
 	struct amdgpu_device *adev = ring->adev;
 	uint32_t reg;
 
+	/* no OSSSYS IH on the Xclipse 920 (sgpu skips this too) */
+	if (amdgpu_is_xclipse920(adev))
+		return;
+
 	if (ring->vm_hub == AMDGPU_GFXHUB(0))
 		reg = SOC15_REG_OFFSET(OSSSYS, 0, mmIH_VMID_0_LUT) + vmid;
 	else

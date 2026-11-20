@@ -162,6 +162,8 @@ int xclipse920_set_ip_blocks(struct amdgpu_device *adev)
 	xclipse920_nbio_funcs.get_rev_id = xclipse920_get_rev_id;
 	xclipse920_nbio_funcs.get_memsize = xclipse920_get_memsize;
 	adev->nbio.funcs = &xclipse920_nbio_funcs;
+	/* no VBIOS: 25.6 MHz reference clock (sgpu, nv_get_xclk) */
+	adev->clock.spll.reference_freq = 2560;
 	adev->nbio.hdp_flush_reg = &nbio_v2_3_hdp_flush_reg;
 	adev->hdp.funcs = &xclipse920_hdp_funcs;
 
