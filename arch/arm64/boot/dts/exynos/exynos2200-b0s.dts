@@ -274,6 +274,17 @@
 		#mbox-cells = <0>;
 	};
 
+	/* takes over the DSI link S-Boot left running; panel brightness */
+	dsi@19eb0000 {
+		compatible = "samsung,exynos2200-dsim";
+		reg = <0x19eb0000 0x300>,
+		      <0x19ee0100 0x700>,
+		      <0x19ee0000 0x100>,
+		      <0x19e21000 0x10>,
+		      <0x19f00000 0x1000>;
+		reg-names = "dsi", "dphy", "dphy-extra", "sys", "decon";
+	};
+
 	ufs_phy: phy@11104000 {
 		compatible = "samsung,exynos2200-ufs-phy";
 		reg = <0x11104000 0x4000>;
