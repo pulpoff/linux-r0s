@@ -149,6 +149,16 @@
 			no-map;
 		};
 
+		/* kernel log across a warm reset (panic=5), read back via pstore */
+		ramoops@9ffe00000 {
+			compatible = "ramoops";
+			reg = <0x9 0xffe00000 0x0 0x200000>;
+			record-size = <0x80000>;
+			console-size = <0x80000>;
+			pmsg-size = <0x20000>;
+			ecc-size = <16>;
+		};
+
 		cont_splash_mem: framebuffer@f6200000 {
 			reg = <0x0 0xf6200000 0x0 (1440 * 3088 * 4)>;
 			no-map;
