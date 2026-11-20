@@ -104,6 +104,12 @@ asmlinkage phys_addr_t __init create_init_idmap(pgd_t *pg_dir, ptval_t clrmask)
 	map_range(&ptep, (u64)__initdata_begin, (u64)_end,
 		  (phys_addr_t)__initdata_begin, data_prot, IDMAP_ROOT_LEVEL,
 		  (pte_t *)pg_dir, false, 0);
+#ifdef CONFIG_ARM64_B0S_DIRECT_BOOT
+	/* boot framebuffer, for head.S progress bands after the MMU is on */
+	map_range(&ptep, 0xf6200000, 0xf7400000, 0xf6200000,
+		  __pgprot(PROT_DEVICE_nGnRE), IDMAP_ROOT_LEVEL,
+		  (pte_t *)pg_dir, false, 0);
+#endif
 
 	return ptep;
 }

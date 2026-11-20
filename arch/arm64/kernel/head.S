@@ -82,9 +82,49 @@
 	 *  x20        primary_entry() .. __primary_switch()    CPU boot mode
 	 *  x21        primary_entry() .. start_kernel()        FDT pointer passed at boot in x0
 	 */
+#ifdef CONFIG_ARM64_B0S_DIRECT_BOOT
+	/* b0s direct boot progress: paint fb lines [300 * n, 300 * (n + 1)) */
+	.macro	b0s_band, n, color
+	mov_q	x4, (0xf6200000 + \n * 300 * 1440 * 4)
+	mov_q	x6, (1440 * 300)
+	mov_q	x5, \color
+9999:	str	w5, [x4], #4
+	subs	x6, x6, #1
+	b.ne	9999b
+	dsb	sy
+	.endm
+#else
+	.macro	b0s_band, n, color
+	.endm
+#endif
+
 SYM_CODE_START(primary_entry)
 	bl	record_mmu_state
 	bl	preserve_boot_args
+	b0s_band 1, 0xff00ff00
+#ifdef CONFIG_ARM64_B0S_DIRECT_BOOT
+	/*
+	 * Ignore S-Boot's DTB, use ours. Copy it out of the image first:
+	 * map_fdt() maps 2 MiB from the FDT into the init idmap and cannot
+	 * split the block mappings that already cover the kernel.
+	 */
+	adr_l	x4, __b0s_dtb
+	ldr	w6, [x4, #4]			// totalsize, big endian
+	rev	w6, w6
+	add	x6, x6, #7
+	lsr	x6, x6, #3
+	mov_q	x21, 0xa0000000
+	mov	x7, x21
+2:	ldr	x5, [x4], #8
+	str	x5, [x7], #8
+	subs	x6, x6, #1
+	b.ne	2b
+	dsb	sy
+	mov	x0, x21				// drop stale lines over the copy
+	mov	x1, x7
+	adr_l	x2, dcache_inval_poc
+	blr	x2
+#endif
 
 	adrp	x1, early_init_stack
 	mov	sp, x1
@@ -116,7 +156,8 @@ SYM_CODE_START(primary_entry)
 	adr_l	x2, dcache_clean_poc
 	blr	x2
 
-1:	mov	x0, x19
+1:	b0s_band 2, 0xff0000ff
+	mov	x0, x19
 	bl	init_kernel_el			// w0=cpu_boot_mode
 	mov	x20, x0
 
@@ -127,6 +168,20 @@ SYM_CODE_START(primary_entry)
 	 * the TCR will have been set.
 	 */
 	bl	__cpu_setup			// initialise processor
+	b0s_band 3, 0xffffff00
+#ifdef CONFIG_ARM64_B0S_DIRECT_BOOT
+	/* does EL2 stage 2 block writes to S-Boot's "kernel text"? */
+	adr_l	x4, __b0s_dtb			// .rodata
+	ldr	w5, [x4]
+	str	w5, [x4]
+	dsb	sy
+	b0s_band 4, 0xffff00ff
+	adr_l	x4, _stext			// .text
+	ldr	w5, [x4]
+	str	w5, [x4]
+	dsb	sy
+	b0s_band 5, 0xff00ffff
+#endif
 	b	__primary_switch
 SYM_CODE_END(primary_entry)
 
@@ -169,6 +224,25 @@ SYM_CODE_END(record_mmu_state)
  */
 SYM_CODE_START_LOCAL(preserve_boot_args)
 	mov	x21, x0				// x21=FDT
+#ifdef CONFIG_ARM64_B0S_DIRECT_BOOT
+	/* S-Boot leaves the CL0 watchdog armed: drop nWDTRESET, stop it */
+	mov_q	x4, 0x15861244			// PMU CLUSTER0_NONCPU_INT_EN
+	ldr	w5, [x4]
+	bic	w5, w5, #(1 << 2)
+	str	w5, [x4]
+	mov_q	x4, 0x10050000			// WTCON
+	ldr	w5, [x4]
+	bic	w5, w5, #(1 << 5)		// ENABLE
+	bic	w5, w5, #(1 << 0)		// RSTEN
+	str	w5, [x4]
+	mov	w5, #1
+	str	w5, [x4, #0xc]			// WTCLRINT
+	/* DECON0 HW_SW_TRIG_CONTROL: keep the boot framebuffer updating */
+	mov_q	x4, 0x19f00030
+	mov	w5, #0x1281
+	str	w5, [x4]
+	b0s_band 0, 0xffff0000
+#endif
 
 	adr_l	x0, boot_args			// record the contents of
 	stp	x21, x1, [x0]			// x0 .. x3 at kernel entry
@@ -243,6 +317,7 @@ SYM_FUNC_START_LOCAL(__primary_switched)
 	mov	x0, x20
 	bl	finalise_el2			// Prefer VHE if possible
 	ldp	x29, x30, [sp], #16
+	b0s_band 8, 0xff808080
 	bl	start_kernel
 	ASM_BUG()
 SYM_FUNC_END(__primary_switched)
@@ -509,6 +584,7 @@ SYM_FUNC_START_LOCAL(__primary_switch)
 	adrp	x1, reserved_pg_dir
 	adrp	x2, __pi_init_idmap_pg_dir
 	bl	__enable_mmu
+	b0s_band 6, 0xffffffff
 
 	adrp	x1, early_init_stack
 	mov	sp, x1
@@ -516,6 +592,7 @@ SYM_FUNC_START_LOCAL(__primary_switch)
 	mov	x0, x20				// pass the full boot status
 	mov	x1, x21				// pass the FDT
 	bl	__pi_early_map_kernel		// Map and relocate the kernel
+	b0s_band 7, 0xffff8000
 
 	ldr	x8, =__primary_switched
 	adrp	x0, KERNEL_START		// __pa(KERNEL_START)

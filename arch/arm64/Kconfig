@@ -2516,6 +2516,17 @@ config ARM64_ACPI_PARKING_PROTOCOL
 	  protocol even if the corresponding data is present in the ACPI
 	  MADT table.
 
+config ARM64_B0S_DIRECT_BOOT
+	bool "Galaxy S22 Ultra: boot straight from Samsung S-Boot"
+	help
+	  Boot from S-Boot with no second-stage loader: stop the watchdog
+	  S-Boot leaves running, re-enable the DECON frame trigger and use
+	  the DTB built into the image instead of the one S-Boot passes.
+
+config ARM64_B0S_DTB
+	string "Built-in DTB for S-Boot direct boot"
+	depends on ARM64_B0S_DIRECT_BOOT
+
 config CMDLINE
 	string "Default kernel command string"
 	default ""
