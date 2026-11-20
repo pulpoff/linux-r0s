@@ -49,6 +49,7 @@ struct fts_spi {
 	struct input_dev *input;
 	struct touchscreen_properties prop;
 	struct regulator_bulk_data supplies[2];
+	unsigned int errors;
 	u8 tx[4 + FTS_EVENT_SIZE * FTS_MAX_EVENTS] ____cacheline_aligned;
 	u8 rx[4 + FTS_EVENT_SIZE * FTS_MAX_EVENTS];
 };
@@ -115,7 +116,7 @@ static irqreturn_t fts_spi_irq(int irq, void *data)
 	const u8 *ev;
 
 	if (fts_spi_read_events(ts, 1))
-		return IRQ_HANDLED;
+		goto err;
 
 	ev = ts->rx + 2;
 	left = FTS_LEFT_EVENTS(ev[7]);
@@ -123,8 +124,9 @@ static irqreturn_t fts_spi_irq(int irq, void *data)
 		left = min(left, FTS_MAX_EVENTS - 1U);
 		/* re-read the first one together with the rest */
 		if (fts_spi_read_events(ts, left + 1))
-			return IRQ_HANDLED;
+			goto err;
 	}
+	ts->errors = 0;
 
 	for (i = 0; i <= left; i++) {
 		ev = ts->rx + 2 + i * FTS_EVENT_SIZE;
@@ -135,6 +137,14 @@ static irqreturn_t fts_spi_irq(int irq, void *data)
 	input_mt_sync_frame(ts->input);
 	input_sync(ts->input);
 
+	return IRQ_HANDLED;
+
+err:
+	/* a level interrupt that can't be serviced would storm: give up */
+	if (++ts->errors >= 20) {
+		dev_err(&ts->spi->dev, "too many SPI errors, touch disabled\n");
+		disable_irq_nosync(irq);
+	}
 	return IRQ_HANDLED;
 }
 
