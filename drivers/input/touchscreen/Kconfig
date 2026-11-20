@@ -1240,6 +1240,16 @@ config TOUCHSCREEN_ST1232
 	  To compile this driver as a module, choose M here: the
 	  module will be called st1232_ts.
 
+config TOUCHSCREEN_STM_FTS_SPI
+	tristate "STMicroelectronics FTS SPI touchscreen"
+	depends on SPI
+	help
+	  Say Y here for the SPI STMicroelectronics FTS touchscreen
+	  (FTS2BA61Y), as found in the Samsung Galaxy S22 Ultra.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called stm-fts-spi.
+
 config TOUCHSCREEN_STMFTS
 	tristate "STMicroelectronics STMFTS touchscreen"
 	depends on I2C
