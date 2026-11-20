@@ -18,4 +18,6 @@ unsigned long acpm_dvfs_get_rate(struct acpm_handle *handle,
 				 unsigned int acpm_chan_id,
 				 unsigned int clk_id);
 
+void acpm_dvfs_debugfs_init(struct acpm_handle *handle);
+
 #endif /* __EXYNOS_ACPM_DVFS_H__ */

@@ -766,6 +766,7 @@ static int acpm_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, acpm);
 
 	acpm_pmic_debugfs_init(&acpm->handle, dev);
+	acpm_dvfs_debugfs_init(&acpm->handle);
 
 	if (!match_data->acpm_clk_dev_name)
 		return devm_of_platform_populate(dev);
