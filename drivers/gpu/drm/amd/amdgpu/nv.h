@@ -33,5 +33,6 @@ void nv_grbm_select(struct amdgpu_device *adev,
 void nv_set_virt_ops(struct amdgpu_device *adev);
 int cyan_skillfish_reg_base_init(struct amdgpu_device *adev);
 int xclipse920_set_ip_blocks(struct amdgpu_device *adev);
+extern const struct amdgpu_ip_block_version xclipse920_ih_ip_block;
 
 #endif

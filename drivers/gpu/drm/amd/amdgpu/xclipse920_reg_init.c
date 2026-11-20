@@ -46,6 +46,31 @@ static u32 xclipse920_get_memsize(struct amdgpu_device *adev)
 }
 
 /* MMHUB: there is none, the GFX hub is the only VM hub */
+/* HDP: none, the GPU is cache coherent with the CPU (dma-coherent) */
+static void xclipse920_hdp_flush(struct amdgpu_device *adev, struct amdgpu_ring *ring)
+{
+}
+
+static void xclipse920_hdp_update_clock_gating(struct amdgpu_device *adev, bool enable)
+{
+}
+
+static void xclipse920_hdp_get_clock_gating_state(struct amdgpu_device *adev, u64 *flags)
+{
+}
+
+static void xclipse920_hdp_init_registers(struct amdgpu_device *adev)
+{
+}
+
+static const struct amdgpu_hdp_funcs xclipse920_hdp_funcs = {
+	.flush_hdp = xclipse920_hdp_flush,
+	.invalidate_hdp = xclipse920_hdp_flush,
+	.update_clock_gating = xclipse920_hdp_update_clock_gating,
+	.get_clock_gating_state = xclipse920_hdp_get_clock_gating_state,
+	.init_registers = xclipse920_hdp_init_registers,
+};
+
 static u64 xclipse920_mmhub_get_fb_location(struct amdgpu_device *adev)
 {
 	return XCLIPSE920_FB_BASE;
@@ -120,6 +145,7 @@ int xclipse920_set_ip_blocks(struct amdgpu_device *adev)
 	xclipse920_nbio_funcs.get_memsize = xclipse920_get_memsize;
 	adev->nbio.funcs = &xclipse920_nbio_funcs;
 	adev->nbio.hdp_flush_reg = &nbio_v2_3_hdp_flush_reg;
+	adev->hdp.funcs = &xclipse920_hdp_funcs;
 
 	/* FB aperture over the carve-out and the TMR, MC == physical */
 	WREG32_SOC15(GC, 0, mmGCMC_VM_FB_LOCATION_BASE, XCLIPSE920_FB_BASE >> 24);
@@ -128,5 +154,6 @@ int xclipse920_set_ip_blocks(struct amdgpu_device *adev)
 
 	amdgpu_device_ip_block_add(adev, &nv_common_ip_block);
 	amdgpu_device_ip_block_add(adev, &gmc_v10_0_ip_block);
+	amdgpu_device_ip_block_add(adev, &xclipse920_ih_ip_block);
 	return 0;
 }

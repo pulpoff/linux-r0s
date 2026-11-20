@@ -1012,6 +1012,10 @@ static int nv_common_set_clockgating_state(struct amdgpu_ip_block *ip_block,
 {
 	struct amdgpu_device *adev = ip_block->adev;
 
+	/* no HDP/SMUIO clock gating on the Xclipse 920 */
+	if (amdgpu_is_xclipse920(adev))
+		return 0;
+
 	if (amdgpu_sriov_vf(adev))
 		return 0;
 
@@ -1048,6 +1052,10 @@ static int nv_common_set_powergating_state(struct amdgpu_ip_block *ip_block,
 static void nv_common_get_clockgating_state(struct amdgpu_ip_block *ip_block, u64 *flags)
 {
 	struct amdgpu_device *adev = ip_block->adev;
+
+	/* no HDP/SMUIO clock gating on the Xclipse 920 */
+	if (amdgpu_is_xclipse920(adev))
+		return;
 
 	if (amdgpu_sriov_vf(adev))
 		*flags = 0;

@@ -555,6 +555,10 @@ bool amdgpu_ucode_hdr_version(union amdgpu_firmware_header *hdr,
 enum amdgpu_firmware_load_type
 amdgpu_ucode_get_load_type(struct amdgpu_device *adev, int load_type)
 {
+	/* RLC/CP firmware is verified and booted by EL3 before amdgpu loads */
+	if (amdgpu_is_xclipse920(adev))
+		return AMDGPU_FW_LOAD_DIRECT;
+
 	switch (adev->asic_type) {
 #ifdef CONFIG_DRM_AMDGPU_SI
 	case CHIP_TAHITI:

@@ -237,14 +237,18 @@ static void gmc_v10_0_flush_gpu_tlb(struct amdgpu_device *adev, uint32_t vmid,
 {
 	bool use_semaphore = gmc_v10_0_use_invalidate_semaphore(adev, vmhub);
 	struct amdgpu_vmhub *hub = &adev->vmhub[vmhub];
-	u32 inv_req = hub->vmhub_funcs->get_invalidate_req(vmid, flush_type);
 	/* Use register 17 for GART */
 	const unsigned int eng = 17;
 	unsigned char hub_ip = 0;
-	u32 sem, req, ack;
+	u32 sem, req, ack, inv_req;
 	unsigned int i;
 	u32 tmp;
 
+	/* the Xclipse 920 has no MMHUB */
+	if (!test_bit(vmhub, adev->vmhubs_mask))
+		return;
+
+	inv_req = hub->vmhub_funcs->get_invalidate_req(vmid, flush_type);
 	sem = hub->vm_inv_eng0_sem + hub->eng_distance * eng;
 	req = hub->vm_inv_eng0_req + hub->eng_distance * eng;
 	ack = hub->vm_inv_eng0_ack + hub->eng_distance * eng;
