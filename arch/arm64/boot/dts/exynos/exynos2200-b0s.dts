@@ -221,7 +221,32 @@
 	};
 };
 
+/ {
+	firmware {
+		acpm_ipc: power-management {
+			compatible = "samsung,exynos2200-acpm-ipc";
+			mboxes = <&ap2apm_mailbox>;
+			shmem = <&apm_sram>;
+		};
+	};
+};
+
 &{/soc@0} {
+	apm_sram: sram@2060000 {
+		compatible = "mmio-sram";
+		reg = <0x2060000 0x50000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x2060000 0x50000>;
+	};
+
+	ap2apm_mailbox: mailbox@15900000 {
+		compatible = "samsung,exynos2200-mbox";
+		reg = <0x15900000 0x1000>;
+		interrupts = <GIC_SPI 41 IRQ_TYPE_LEVEL_HIGH 0>;
+		#mbox-cells = <0>;
+	};
+
 	ufs_phy: phy@11104000 {
 		compatible = "samsung,exynos2200-ufs-phy";
 		reg = <0x11104000 0x4000>;
