@@ -5599,6 +5599,12 @@ static int gfx_v10_0_rlc_resume(struct amdgpu_device *adev)
 		if (r)
 			return r;
 
+		/* sgpu gfx_v10_0_fw_init (EVT1): GL2 -> LLC attributes, SX opt off */
+		WREG32(adev->reg_offset[GC_HWIP][0][1] + 0x5c50, 0x124D96DB); /* GL2ACEM_BIN0 */
+		WREG32(adev->reg_offset[GC_HWIP][0][1] + 0x5c51, 0x0001B69A); /* GL2ACEM_LLC0_RD */
+		WREG32(adev->reg_offset[GC_HWIP][0][1] + 0x5c62, 0x00000001); /* GL2ACEM_LLC_MTY_32DG */
+		WREG32_SOC15(GC, 0, mmSX_DEBUG_1, 0x20020);
+
 		gfx_v10_0_init_csb(adev);
 		gfx_v10_0_update_spm_vmid_internal(adev, 0xf);
 	} else if (adev->firmware.load_type == AMDGPU_FW_LOAD_PSP &&
