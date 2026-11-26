@@ -205,7 +205,7 @@ static void exynos2200_dsim_reinit(struct exynos2200_dsim *dsim)
 static int exynos2200_dsim_probe(struct platform_device *pdev)
 {
 	struct backlight_properties props = {
-		.type = BACKLIGHT_RAW,
+		.type = BACKLIGHT_PLATFORM,
 		.max_brightness = S6E3HAE_BRT_MAX - S6E3HAE_BRT_MIN,
 		.brightness = 0x300 - S6E3HAE_BRT_MIN,
 		.scale = BACKLIGHT_SCALE_NON_LINEAR,
