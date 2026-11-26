@@ -7,3 +7,16 @@ config DRM_EXYNOS2200_DSIM
 	  Exynos 2200 (DECON0, command mode, DSC) so that the panel accepts
 	  commands, and exposes the panel brightness as a backlight. Used on
 	  the Samsung Galaxy S22 Ultra together with simpledrm.
+
+config DRM_EXYNOS2200_DECON
+	tristate "Exynos 2200 DECON/DPP KMS (boot display takeover)"
+	depends on DRM && (ARCH_EXYNOS || COMPILE_TEST)
+	select DRM_CLIENT_SELECTION
+	select DRM_GEM_DMA_HELPER
+	select DRM_KMS_HELPER
+	select APERTURE_HELPERS
+	help
+	  KMS driver for the display that S-Boot leaves running on the
+	  Exynos 2200 (DECON0 in command mode, DPP0): page flips with GPU
+	  rendered buffers and vblank events, replacing simpledrm. The panel
+	  and the DSI link keep the bootloader's setup.

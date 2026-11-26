@@ -2,3 +2,5 @@
 ccflags-y += -I$(src)/cal
 obj-$(CONFIG_DRM_EXYNOS2200_DSIM) += exynos2200-dsim.o
 exynos2200-dsim-y := cal/dsim_reg.o exynos2200_dsim.o
+obj-$(CONFIG_DRM_EXYNOS2200_DECON) += exynos2200-decon.o
+exynos2200-decon-y := exynos2200_decon.o
