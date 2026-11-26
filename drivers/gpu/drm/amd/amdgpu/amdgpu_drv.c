@@ -44,6 +44,7 @@
 #include "amdgpu_amdkfd.h"
 #include "amdgpu_dma_buf.h"
 #include "amdgpu_drv.h"
+#include "xclipse920_compat.h"
 #include "amdgpu_fdinfo.h"
 #include "amdgpu_irq.h"
 #include "amdgpu_psp.h"
@@ -3118,6 +3119,10 @@ const struct drm_ioctl_desc amdgpu_ioctls_kms[] = {
 	DRM_IOCTL_DEF_DRV(AMDGPU_USERQ_WAIT, amdgpu_userq_wait_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(AMDGPU_GEM_LIST_HANDLES, amdgpu_gem_list_handles_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(AMDGPU_PROC_OPTIONS, amdgpu_proc_options_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
+	/* Samsung sgpu additions, used by Samsung's Xclipse 920 user-space driver */
+	DRM_IOCTL_DEF_DRV(SGPU_INSTANCE_DATA, xclipse920_instance_data_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(AMDGPU_WGP_GATING, xclipse920_wgp_gating_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SGPU_MEM_PROFILE_ADD, xclipse920_mem_profile_add_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
 };
 
 static const struct drm_driver amdgpu_kms_driver = {

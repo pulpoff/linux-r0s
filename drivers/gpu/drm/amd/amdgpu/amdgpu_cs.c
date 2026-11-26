@@ -35,6 +35,7 @@
 #include <drm/ttm/ttm_tt.h>
 
 #include "amdgpu_cs.h"
+#include "xclipse920_compat.h"
 #include "amdgpu.h"
 #include "amdgpu_trace.h"
 #include "amdgpu_gmc.h"
@@ -1467,6 +1468,8 @@ int amdgpu_cs_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 	r = amdgpu_cs_patch_jobs(&parser);
 	if (r)
 		goto error_free_user_pages;
+
+	xclipse920_ibdump(&parser);
 
 	r = amdgpu_cs_vm_handling(&parser);
 	if (r)
