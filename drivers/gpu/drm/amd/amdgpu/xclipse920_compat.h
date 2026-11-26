@@ -61,6 +61,9 @@ int xclipse920_wgp_gating_ioctl(struct drm_device *dev, void *data, struct drm_f
 int xclipse920_mem_profile_add_ioctl(struct drm_device *dev, void *data, struct drm_file *filp);
 
 struct amdgpu_cs_parser;
+struct amdgpu_device;
+void xclipse920_dvfs_init(struct amdgpu_device *adev);
+void xclipse920_dvfs_fini(struct amdgpu_device *adev);
 void xclipse920_ibdump(struct amdgpu_cs_parser *p);
 
 #endif

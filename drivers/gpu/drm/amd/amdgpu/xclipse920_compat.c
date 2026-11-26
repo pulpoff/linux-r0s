@@ -301,3 +301,67 @@ void xclipse920_ibdump(struct amdgpu_cs_parser *p)
 out:
 	mutex_unlock(&ibdump_lock);
 }
+
+/*
+ * GPU DVFS lives in the Exynos 2200 G3D power driver (it talks to ACPM); it asks
+ * here whether work is queued on the GFX or compute rings.
+ */
+#include <linux/soc/samsung/exynos2200-g3d.h>
+
+static bool xclipse920_busy(void *data)
+{
+	struct amdgpu_device *adev = data;
+	int i;
+
+	for (i = 0; i < adev->gfx.num_gfx_rings; i++)
+		if (amdgpu_fence_count_emitted(&adev->gfx.gfx_ring[i]))
+			return true;
+	for (i = 0; i < adev->gfx.num_compute_rings; i++)
+		if (amdgpu_fence_count_emitted(&adev->gfx.compute_ring[i]))
+			return true;
+	return false;
+}
+
+static bool xclipse920_dvfs_quiesce;
+module_param_named(xclipse_dvfs_quiesce, xclipse920_dvfs_quiesce, bool, 0644);
+MODULE_PARM_DESC(xclipse_dvfs_quiesce, "Xclipse 920: drain the rings around GPU clock switches (not needed so far)");
+
+/* hold the schedulers and wait for the rings to drain (stop), or let them run again */
+static int xclipse920_quiesce(void *data, bool stop)
+{
+	struct amdgpu_device *adev = data;
+	struct amdgpu_ring *rings[AMDGPU_MAX_GFX_RINGS + AMDGPU_MAX_COMPUTE_RINGS];
+	int i, n = 0, ret = 0;
+
+	if (!READ_ONCE(xclipse920_dvfs_quiesce))
+		return 0;
+	for (i = 0; i < adev->gfx.num_gfx_rings; i++)
+		rings[n++] = &adev->gfx.gfx_ring[i];
+	for (i = 0; i < adev->gfx.num_compute_rings; i++)
+		rings[n++] = &adev->gfx.compute_ring[i];
+
+	for (i = 0; i < n; i++) {
+		if (!rings[i]->sched.ready)
+			continue;
+		if (stop)
+			drm_sched_wqueue_stop(&rings[i]->sched);
+		else
+			drm_sched_wqueue_start(&rings[i]->sched);
+	}
+	for (i = 0; stop && i < n && !ret; i++)
+		if (rings[i]->sched.ready)
+			ret = amdgpu_fence_wait_empty(rings[i]);
+	return ret;
+}
+
+void xclipse920_dvfs_init(struct amdgpu_device *adev)
+{
+	if (amdgpu_is_xclipse920(adev))
+		exynos2200_g3d_set_gpu_ops(xclipse920_busy, xclipse920_quiesce, adev);
+}
+
+void xclipse920_dvfs_fini(struct amdgpu_device *adev)
+{
+	if (amdgpu_is_xclipse920(adev))
+		exynos2200_g3d_set_gpu_ops(NULL, NULL, NULL);
+}

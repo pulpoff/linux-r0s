@@ -48,6 +48,7 @@
 #include <linux/vga_switcheroo.h>
 #include <linux/efi.h>
 #include "amdgpu.h"
+#include "xclipse920_compat.h"
 #include "amdgpu_trace.h"
 #include "amdgpu_i2c.h"
 #include "atom.h"
@@ -4163,6 +4164,7 @@ fence_driver_init:
 		}
 		/* must succeed. */
 		amdgpu_ras_resume(adev);
+		xclipse920_dvfs_init(adev);
 		queue_delayed_work(system_dfl_wq, &adev->delayed_init_work,
 				   msecs_to_jiffies(AMDGPU_RESUME_MS));
 	}
@@ -4276,6 +4278,7 @@ static void amdgpu_device_unmap_mmio(struct amdgpu_device *adev)
 void amdgpu_device_fini_hw(struct amdgpu_device *adev)
 {
 	dev_info(adev->dev, "finishing device.\n");
+	xclipse920_dvfs_fini(adev);
 	flush_delayed_work(&adev->delayed_init_work);
 
 	if (adev->mman.initialized)
