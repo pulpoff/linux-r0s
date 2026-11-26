@@ -523,6 +523,16 @@
 		dma-coherent;
 	};
 
+	/* takes over the scan-out S-Boot left running (DECON0 + DPP0): KMS, page flips */
+	display-controller@19f00000 {
+		compatible = "samsung,exynos2200-decon";
+		reg = <0x19f00000 0x10000>, <0x1ad00000 0x1000>;
+		reg-names = "decon", "dpp0-dma";
+		interrupts = <GIC_SPI 370 IRQ_TYPE_LEVEL_HIGH 0>;
+		interrupt-names = "frame_done";
+		memory-region = <&cont_splash_mem>;
+	};
+
 	/* takes over the DSI link S-Boot left running; panel brightness */
 	dsi@19eb0000 {
 		compatible = "samsung,exynos2200-dsim";
