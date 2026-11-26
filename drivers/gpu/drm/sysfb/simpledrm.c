@@ -20,6 +20,7 @@
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_dumb_buffers.h>
 #include <drm/drm_fbdev_shmem.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_atomic_helper.h>
@@ -887,8 +888,24 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 
 DEFINE_DRM_GEM_FOPS(simpledrm_fops);
 
+/*
+ * Dumb buffers with a 256-byte aligned pitch: a GPU renderer (radeonsi on the
+ * Exynos 2200's Xclipse 920) can then import them as linear render targets,
+ * so a compositor draws with the GPU while simpledrm scans out.
+ */
+static int simpledrm_dumb_create(struct drm_file *file, struct drm_device *dev,
+				 struct drm_mode_create_dumb *args)
+{
+	int ret = drm_mode_size_dumb(dev, args, SZ_256, 0);
+
+	if (ret)
+		return ret;
+	return drm_gem_shmem_create_with_handle(file, dev, args->size, &args->handle);
+}
+
 static struct drm_driver simpledrm_driver = {
 	DRM_GEM_SHMEM_DRIVER_OPS,
+	.dumb_create = simpledrm_dumb_create,
 	DRM_FBDEV_SHMEM_DRIVER_OPS,
 	.name			= DRIVER_NAME,
 	.desc			= DRIVER_DESC,
