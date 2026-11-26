@@ -912,6 +912,7 @@ static const struct acpm_match_data acpm_gs101 = {
 
 static const struct acpm_match_data acpm_exynos2200 = {
 	.initdata_base = ACPM_EXYNOS2200_INITDATA_BASE,
+	.acpm_clk_dev_name = "exynos2200-acpm-clk",
 	.pmic_sid_in_cmd1 = true,
 };
 

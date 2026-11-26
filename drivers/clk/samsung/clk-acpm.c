@@ -18,6 +18,7 @@
 
 struct acpm_clk {
 	u32 id;
+	unsigned long rate;	/* last rate set: some firmware answers GET with 0 */
 	struct clk_hw hw;
 	unsigned int mbox_chan_id;
 	struct acpm_handle *handle;
@@ -25,6 +26,7 @@ struct acpm_clk {
 
 struct acpm_clk_variant {
 	const char *name;
+	unsigned long boot_rate;	/* reported until the first set when GET returns 0 */
 };
 
 struct acpm_clk_driver_data {
@@ -63,22 +65,54 @@ static const struct acpm_clk_driver_data acpm_clk_gs101 = {
 	.mbox_chan_id = 0,
 };
 
+#define ACPM_CLK_BOOT(cname, khz)			\
+	{						\
+		.name		= cname,		\
+		.boot_rate	= (khz) * 1000UL,	\
+	}
+
+/*
+ * Exynos 2200: ACPM DVFS domains in the order of the firmware's frequency/voltage map, with
+ * the boot rates from it (its GET answers 0).
+ */
+static const struct acpm_clk_variant exynos2200_acpm_clks[] = {
+	ACPM_CLK_BOOT("mif", 3172000),
+	ACPM_CLK_BOOT("int", 400000),
+	ACPM_CLK_BOOT("cpucl0", 960000),
+	ACPM_CLK_BOOT("cpucl1", 960000),
+	ACPM_CLK_BOOT("cpucl2", 960000),
+	ACPM_CLK_BOOT("npu", 160000),
+	ACPM_CLK_BOOT("dsu", 672000),
+	ACPM_CLK_BOOT("disp", 663000),
+	ACPM_CLK_BOOT("aud", 80000),
+};
+
+static const struct acpm_clk_driver_data acpm_clk_exynos2200 = {
+	.clks = exynos2200_acpm_clks,
+	.nr_clks = ARRAY_SIZE(exynos2200_acpm_clks),
+	.mbox_chan_id = 0,
+};
+
 static unsigned long acpm_clk_recalc_rate(struct clk_hw *hw,
 					  unsigned long parent_rate)
 {
 	struct acpm_clk *clk = to_acpm_clk(hw);
+	unsigned long rate = clk->handle->ops->dvfs.get_rate(clk->handle, clk->mbox_chan_id,
+							     clk->id);
 
-	return clk->handle->ops->dvfs.get_rate(clk->handle, clk->mbox_chan_id,
-					       clk->id);
+	return rate ?: clk->rate;
 }
 
 static int acpm_clk_set_rate(struct clk_hw *hw, unsigned long rate,
 			     unsigned long parent_rate)
 {
 	struct acpm_clk *clk = to_acpm_clk(hw);
+	int ret = clk->handle->ops->dvfs.set_rate(clk->handle, clk->mbox_chan_id,
+						  clk->id, rate);
 
-	return clk->handle->ops->dvfs.set_rate(clk->handle, clk->mbox_chan_id,
-					       clk->id, rate);
+	if (!ret)
+		clk->rate = rate;
+	return ret;
 }
 
 static const struct clk_ops acpm_clk_ops = {
@@ -107,6 +141,7 @@ static int acpm_clk_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct acpm_clk *aclks;
 	unsigned int mbox_chan_id;
+	const struct acpm_clk_driver_data *data;
 	int i, err, count;
 
 	acpm_handle = devm_acpm_get_by_node(dev, dev->parent->of_node);
@@ -114,8 +149,9 @@ static int acpm_clk_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(acpm_handle),
 				     "Failed to get acpm handle\n");
 
-	count = acpm_clk_gs101.nr_clks;
-	mbox_chan_id = acpm_clk_gs101.mbox_chan_id;
+	data = (const struct acpm_clk_driver_data *)platform_get_device_id(pdev)->driver_data;
+	count = data->nr_clks;
+	mbox_chan_id = data->mbox_chan_id;
 
 	clk_data = devm_kzalloc(dev, struct_size(clk_data, hws, count),
 				GFP_KERNEL);
@@ -137,13 +173,14 @@ static int acpm_clk_probe(struct platform_device *pdev)
 		 * are sequential and do not have gaps.
 		 */
 		aclk->id = i;
+		aclk->rate = data->clks[i].boot_rate;
 		aclk->handle = acpm_handle;
 		aclk->mbox_chan_id = mbox_chan_id;
 
 		hws[i] = &aclk->hw;
 
 		err = acpm_clk_register(dev, aclk,
-					acpm_clk_gs101.clks[i].name);
+					data->clks[i].name);
 		if (err)
 			return dev_err_probe(dev, err,
 					     "Failed to register clock\n");
@@ -154,7 +191,8 @@ static int acpm_clk_probe(struct platform_device *pdev)
 }
 
 static const struct platform_device_id acpm_clk_id[] = {
-	{ .name = "gs101-acpm-clk" },
+	{ .name = "gs101-acpm-clk", .driver_data = (kernel_ulong_t)&acpm_clk_gs101 },
+	{ .name = "exynos2200-acpm-clk", .driver_data = (kernel_ulong_t)&acpm_clk_exynos2200 },
 	{ }
 };
 MODULE_DEVICE_TABLE(platform, acpm_clk_id);
