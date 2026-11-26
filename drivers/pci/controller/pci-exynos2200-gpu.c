@@ -29,6 +29,9 @@
 
 #define GPU_VENDOR	0x1002
 #define GPU_DEVICE	0x163f	/* Van Gogh: amdgpu's APU paths */
+/* subsystem: Samsung, "0920": tells user space (Mesa) this is the Xclipse 920, not a Van Gogh */
+#define GPU_SUBVENDOR	0x144d
+#define GPU_SUBDEVICE	0x0920
 #define GPU_CLASS	0x038000	/* display controller, not VGA */
 #define GPU_REV		0x00
 
@@ -57,8 +60,8 @@ static void cfg_init(struct exynos2200_gpu_pci *g)
 	*(u16 *)&c[PCI_STATUS] = PCI_STATUS_CAP_LIST;
 	*(u32 *)&c[PCI_CLASS_REVISION] = GPU_CLASS << 8 | GPU_REV;
 	c[PCI_HEADER_TYPE] = PCI_HEADER_TYPE_NORMAL;
-	*(u16 *)&c[PCI_SUBSYSTEM_VENDOR_ID] = GPU_VENDOR;
-	*(u16 *)&c[PCI_SUBSYSTEM_ID] = GPU_DEVICE;
+	*(u16 *)&c[PCI_SUBSYSTEM_VENDOR_ID] = GPU_SUBVENDOR;
+	*(u16 *)&c[PCI_SUBSYSTEM_ID] = GPU_SUBDEVICE;
 	c[PCI_CAPABILITY_LIST] = CAP_PCIE;
 	c[PCI_INTERRUPT_PIN] = 1;	/* INTA */
 
