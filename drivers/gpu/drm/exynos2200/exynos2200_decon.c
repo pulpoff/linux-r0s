@@ -41,7 +41,11 @@
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
 
+int exynos2200_dsim_panel_power(bool on);	/* exynos2200_dsim.c */
+
 /* DECON0 main */
+#define TRIG_CON		0x0030
+#define HW_TRIG_MASK_DECON	BIT(4)		/* TE no longer starts frames */
 #define DECON_INT_EN		0x0060
 #define INT_EN_FRAME_DONE	BIT(13)
 #define INT_EN			BIT(0)
@@ -70,6 +74,7 @@ struct e2200_decon {
 	void __iomem *decon, *dma;
 	resource_size_t boot_fb, boot_fb_size;
 
+	bool panel_off;
 	spinlock_t lock;		/* event */
 	struct drm_pending_vblank_event *event;
 };
@@ -135,6 +140,11 @@ static void e2200_pipe_enable(struct drm_simple_display_pipe *pipe,
 {
 	struct e2200_decon *d = to_decon(pipe->crtc.dev);
 
+	if (d->panel_off) {
+		writel(readl(d->decon + TRIG_CON) & ~HW_TRIG_MASK_DECON, d->decon + TRIG_CON);
+		exynos2200_dsim_panel_power(true);
+		d->panel_off = false;
+	}
 	drm_crtc_vblank_on(&pipe->crtc);
 	if (plane_state->fb)
 		e2200_decon_set_fb(d, plane_state, NULL);
@@ -142,8 +152,13 @@ static void e2200_pipe_enable(struct drm_simple_display_pipe *pipe,
 
 static void e2200_pipe_disable(struct drm_simple_display_pipe *pipe)
 {
-	/* the panel stays on: S-Boot's power state is all there is so far */
+	struct e2200_decon *d = to_decon(pipe->crtc.dev);
+
+	/* panel to sleep, then no more frames: DECON and the DSI link idle */
 	drm_crtc_vblank_off(&pipe->crtc);
+	exynos2200_dsim_panel_power(false);
+	writel(readl(d->decon + TRIG_CON) | HW_TRIG_MASK_DECON, d->decon + TRIG_CON);
+	d->panel_off = true;
 }
 
 static int e2200_pipe_check(struct drm_simple_display_pipe *pipe,

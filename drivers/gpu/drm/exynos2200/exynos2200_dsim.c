@@ -40,6 +40,8 @@ struct exynos2200_dsim {
 	struct dentry *dbg;
 };
 
+static struct exynos2200_dsim *exynos2200_dsim_panel;	/* the one panel, for the KMS driver */
+
 void dpu_print_hex_dump(void __iomem *regs, const void *buf, size_t len)
 {
 	print_hex_dump(KERN_INFO, "", DUMP_PREFIX_OFFSET, 32, 4, buf, len, false);
@@ -117,6 +119,39 @@ static int exynos2200_dsim_bl_update(struct backlight_device *bl)
 	/* 0 (and blanking) goes to the dimmest level, not off */
 	return s6e3hae_set_brightness(dsim, S6E3HAE_BRT_MIN + level);
 }
+
+/*
+ * Panel off/on for DPMS, as Samsung's S6E3HAE (rainbow_b0) sequences do: display off, sleep in
+ * (120 ms), and back: sleep out (120 ms), brightness, display on. The DSI link, DSC and the
+ * panel's settings stay as they are.
+ */
+int exynos2200_dsim_panel_power(bool on)
+{
+	struct exynos2200_dsim *dsim = READ_ONCE(exynos2200_dsim_panel);
+	int ret;
+
+	if (!dsim)
+		return -ENODEV;
+	/* the S6E3HAE ignores these outside its level 1/2 keys (frames must still flow) */
+	ret = dsim_dcs(dsim, 0x9f, 0xa5, 0xa5);
+	ret = ret ?: dsim_dcs(dsim, 0xf0, 0x5a, 0x5a);
+	if (!on) {
+		ret = ret ?: dsim_dcs(dsim, MIPI_DCS_SET_DISPLAY_OFF);
+		msleep(20);
+		ret = ret ?: dsim_dcs(dsim, MIPI_DCS_ENTER_SLEEP_MODE);
+		msleep(120);
+	} else {
+		ret = ret ?: dsim_dcs(dsim, MIPI_DCS_EXIT_SLEEP_MODE);
+		msleep(120);
+		ret = ret ?: dsim_dcs(dsim, MIPI_DCS_SET_DISPLAY_ON);
+	}
+	dsim_dcs(dsim, 0xf0, 0xa5, 0xa5);
+	dsim_dcs(dsim, 0x9f, 0x5a, 0x5a);
+	if (on && !ret)
+		ret = backlight_update_status(dsim->bl);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos2200_dsim_panel_power);
 
 static const struct backlight_ops exynos2200_dsim_bl_ops = {
 	.options = BL_CORE_SUSPENDRESUME,
@@ -254,6 +289,7 @@ static int exynos2200_dsim_probe(struct platform_device *pdev)
 	dsim->dbg = debugfs_create_file("exynos2200-dsim-dcs", 0200, NULL, dsim,
 					&exynos2200_dsim_dbg_fops);
 	platform_set_drvdata(pdev, dsim);
+	WRITE_ONCE(exynos2200_dsim_panel, dsim);
 	return 0;
 }
 
