@@ -659,17 +659,27 @@ static u32 brcmf_chip_sysmem_ramsize(struct brcmf_core_priv *sysmem)
 	u32 memsize = 0;
 	u32 coreinfo;
 	u32 idx;
-	u32 nb;
+	u32 nb, nrb;
 	u32 banksize;
 
 	if (!brcmf_chip_iscoreup(&sysmem->pub))
 		brcmf_chip_resetcore(&sysmem->pub, 0, 0, 0);
 
 	coreinfo = brcmf_chip_core_read32(sysmem, SYSMEMREGOFFS(coreinfo));
-	nb = (coreinfo & SRCI_SRNB_MASK) >> SRCI_SRNB_SHIFT;
+	/*
+	 * SYSMEM's coreinfo is not SOCRAM's: 5-bit RAM and ROM bank counts (8-bit from rev 12),
+	 * and the RAM banks follow the ROM banks (Broadcom's si_sysmem_size()).
+	 */
+	if (sysmem->pub.rev < 12) {
+		nrb = (coreinfo & 0x3e0) >> 5;
+		nb = coreinfo & 0x1f;
+	} else {
+		nrb = (coreinfo >> 24) & 0xff;
+		nb = (coreinfo >> 16) & 0xff;
+	}
 
 	for (idx = 0; idx < nb; idx++) {
-		brcmf_chip_socram_banksize(sysmem, idx, &banksize);
+		brcmf_chip_socram_banksize(sysmem, idx + nrb, &banksize);
 		memsize += banksize;
 	}
 
@@ -746,6 +756,8 @@ static u32 brcmf_chip_tcm_rambase(struct brcmf_chip_priv *ci)
 		return 0x352000;
 	case BRCM_CC_4387_CHIP_ID:
 		return 0x740000;
+	case BRCM_CC_4389_CHIP_ID:
+		return 0x200000;
 	default:
 		brcmf_err("unknown chip: %s\n", ci->pub.name);
 		break;
@@ -760,7 +772,8 @@ int brcmf_chip_get_raminfo(struct brcmf_chip *pub)
 	struct brcmf_core_priv *mem_core;
 	struct brcmf_core *mem;
 
-	mem = brcmf_chip_get_core(&ci->pub, BCMA_CORE_ARM_CR4);
+	mem = brcmf_chip_get_core(&ci->pub, BCMA_CORE_ARM_CA7) ? NULL :
+	      brcmf_chip_get_core(&ci->pub, BCMA_CORE_ARM_CR4);
 	if (mem) {
 		mem_core = container_of(mem, struct brcmf_core_priv, pub);
 		ci->pub.ramsize = brcmf_chip_tcm_ramsize(mem_core);
@@ -1356,6 +1369,13 @@ brcmf_chip_ca7_set_passive(struct brcmf_chip_priv *chip)
 
 	brcmf_chip_disable_arm(chip, BCMA_CORE_ARM_CA7);
 
+	/* with SYSMEM (BCM4389) DHD resets the memory and leaves the 802.11 cores alone */
+	core = brcmf_chip_get_core(&chip->pub, BCMA_CORE_SYS_MEM);
+	if (core) {
+		brcmf_chip_resetcore(core, 0, 0, 0);
+		return;
+	}
+
 	core = brcmf_chip_get_core(&chip->pub, BCMA_CORE_80211);
 	brcmf_chip_resetcore(core, D11_BCMA_IOCTL_PHYRESET |
 				   D11_BCMA_IOCTL_PHYCLOCKEN,
@@ -1384,14 +1404,15 @@ void brcmf_chip_set_passive(struct brcmf_chip *pub)
 	brcmf_dbg(TRACE, "Enter\n");
 
 	chip = container_of(pub, struct brcmf_chip_priv, pub);
-	arm = brcmf_chip_get_core(pub, BCMA_CORE_ARM_CR4);
-	if (arm) {
-		brcmf_chip_cr4_set_passive(chip);
-		return;
-	}
+	/* CA7 first: chips with both (BCM4389) run their firmware on the CA7, as in DHD */
 	arm = brcmf_chip_get_core(pub, BCMA_CORE_ARM_CA7);
 	if (arm) {
 		brcmf_chip_ca7_set_passive(chip);
+		return;
+	}
+	arm = brcmf_chip_get_core(pub, BCMA_CORE_ARM_CR4);
+	if (arm) {
+		brcmf_chip_cr4_set_passive(chip);
 		return;
 	}
 	arm = brcmf_chip_get_core(pub, BCMA_CORE_ARM_CM3);
@@ -1409,12 +1430,12 @@ bool brcmf_chip_set_active(struct brcmf_chip *pub, u32 rstvec)
 	brcmf_dbg(TRACE, "Enter\n");
 
 	chip = container_of(pub, struct brcmf_chip_priv, pub);
-	arm = brcmf_chip_get_core(pub, BCMA_CORE_ARM_CR4);
-	if (arm)
-		return brcmf_chip_cr4_set_active(chip, rstvec);
 	arm = brcmf_chip_get_core(pub, BCMA_CORE_ARM_CA7);
 	if (arm)
 		return brcmf_chip_ca7_set_active(chip, rstvec);
+	arm = brcmf_chip_get_core(pub, BCMA_CORE_ARM_CR4);
+	if (arm)
+		return brcmf_chip_cr4_set_active(chip, rstvec);
 	arm = brcmf_chip_get_core(pub, BCMA_CORE_ARM_CM3);
 	if (arm)
 		return brcmf_chip_cm3_set_active(chip);

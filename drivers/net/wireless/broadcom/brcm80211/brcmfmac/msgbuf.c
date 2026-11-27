@@ -49,7 +49,7 @@
 #define MSGBUF_TYPE_LPBK_DMAXFER_CMPLT		0x14
 
 #define NR_TX_PKTIDS				2048
-#define NR_RX_PKTIDS				1024
+#define NR_RX_PKTIDS				2048	/* BCM4389 asks for 1535 rx buffers */
 
 #define BRCMF_IOCTL_REQ_PKTID			0xFFFE
 
