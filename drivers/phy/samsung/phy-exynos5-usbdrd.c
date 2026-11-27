@@ -1481,10 +1481,11 @@ static int exynos2200_usbdrd_phy_exit(struct phy *phy)
 	reg &= ~(EXYNOS2200_UTMI_FORCE_BVALID | EXYNOS2200_UTMI_FORCE_VBUSVALID);
 	writel(reg, regs_base + EXYNOS2200_DRD_UTMI);
 
-	reg = readl(regs_base + EXYNOS2200_DRD_CLKRST);
-	reg |= CLKRST_LINK_SW_RST;
-	writel(reg, regs_base + EXYNOS2200_DRD_CLKRST);
-
+	/*
+	 * No LINK_SW_RST here: on system resume dwc3 writes its GUSB2PHYCFG etc.
+	 * before phy_init() would release the link again, and a link held in
+	 * reset answers with an SError.
+	 */
 	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
 
 	exynos5_usbdrd_phy_isol(inst, true);
