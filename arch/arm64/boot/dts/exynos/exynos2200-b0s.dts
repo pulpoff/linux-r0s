@@ -299,8 +299,10 @@
 				};
 			};
 
-			pmic-sub {
+			s2mps26: pmic-sub {
 				compatible = "samsung,s2mps26-pmic";
+				gpio-controller;
+				#gpio-cells = <2>;
 
 				regulators {
 					ldo17s: ldo17s {
@@ -765,4 +767,25 @@
  */
 &{/psci} {
 	method = "hvc";
+};
+
+/* PCIe channel 0: gen2 x1 to the BCM4389 Wi-Fi (HSI1 power domain, handled by the driver) */
+/ {
+	pcie@113b0000 {
+		compatible = "samsung,exynos2200-pcie";
+		reg = <0x0 0x113b0000 0x0 0x2000>, <0x0 0x113c0000 0x0 0x5000>,
+		      <0x0 0x113e0000 0x0 0x3000>, <0x0 0x113f0000 0x0 0xd000>,
+		      <0x0 0x11221050 0x0 0x10>, <0x0 0x11800000 0x0 0x381000>,
+		      <0x0 0x113d0000 0x0 0x5000>, <0x0 0x28000000 0x0 0x2000>;
+		reg-names = "app", "soc", "phy", "phyudbg", "sysreg", "dbi", "pcs", "config";
+		interrupts = <GIC_SPI 494 IRQ_TYPE_LEVEL_HIGH 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		device_type = "pci";
+		bus-range = <0x00 0xff>;
+		ranges = <0x82000000 0x0 0x20000000 0x0 0x20000000 0x0 0x8000000>;
+		num-lanes = <1>;
+		max-link-speed = <2>;
+		wlan-en-gpios = <&s2mps26 18 GPIO_ACTIVE_HIGH>;
+	};
 };

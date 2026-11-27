@@ -13,6 +13,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/of_irq.h>
+#include <linux/gpio/driver.h>
 #include <linux/module.h>
 #include <linux/rtc.h>
 #include <linux/of.h>
@@ -372,6 +373,105 @@ static int s2mps_rtc_init(struct device *dev, struct s2mps_acpm *pmic)
 	return devm_rtc_register_device(rtc);
 }
 
+
+/*
+ * GPIOs of the sub PMIC (S2MPS26), outputs only so far (WLAN_EN). Pin config at 0x12 + pin in
+ * block 0x0b (bit 6 output enable), level in 0x0e + pin / 8; the AP drives an output's level
+ * through a VGPIO register in SYSREG_ALIVE (4 pins a word: value bit n, enable bit n + 4).
+ * Layout from Samsung's pinctrl-samsung-s2mps26.
+ */
+#define S2MPS_TYPE_GPIO		0x0b
+#define S2MPS_GPIO_STATUS	0x0e
+#define S2MPS_GPIO_SET		0x12
+#define S2MPS_GPIO_OEN		BIT(6)
+#define S2MPS_GPIO_NUM		26
+#define S2MPS_VGPIO_BASE	(0x15820000 + 0x82c)
+
+struct s2mps_gpio {
+	struct gpio_chip gc;
+	struct s2mps_acpm *pmic;
+	void __iomem *vgpio;
+	struct mutex lock;
+};
+
+static int s2mps_gpio_get(struct gpio_chip *gc, unsigned int pin)
+{
+	struct s2mps_gpio *g = gpiochip_get_data(gc);
+	u8 v;
+	int ret = s2mps_pm_rw(g->pmic, S2MPS_TYPE_GPIO, S2MPS_GPIO_STATUS + pin / 8, &v, false);
+
+	return ret ?: !!(v & BIT(pin % 8));
+}
+
+static int s2mps_gpio_set(struct gpio_chip *gc, unsigned int pin, int val)
+{
+	struct s2mps_gpio *g = gpiochip_get_data(gc);
+	void __iomem *r = g->vgpio + (pin / 4) * 4;
+	u32 w;
+
+	mutex_lock(&g->lock);
+	w = readl(r) | BIT(pin % 4 + 4);
+	if (val)
+		w |= BIT(pin % 4);
+	else
+		w &= ~BIT(pin % 4);
+	writel(w, r);
+	mutex_unlock(&g->lock);
+	return 0;
+}
+
+static int s2mps_gpio_direction_output(struct gpio_chip *gc, unsigned int pin, int val)
+{
+	struct s2mps_gpio *g = gpiochip_get_data(gc);
+	u8 v;
+	int ret;
+
+	ret = s2mps_pm_rw(g->pmic, S2MPS_TYPE_GPIO, S2MPS_GPIO_SET + pin, &v, false);
+	if (ret)
+		return ret;
+	v |= S2MPS_GPIO_OEN;
+	ret = s2mps_pm_rw(g->pmic, S2MPS_TYPE_GPIO, S2MPS_GPIO_SET + pin, &v, true);
+	return ret ?: s2mps_gpio_set(gc, pin, val);
+}
+
+static int s2mps_gpio_get_direction(struct gpio_chip *gc, unsigned int pin)
+{
+	struct s2mps_gpio *g = gpiochip_get_data(gc);
+	u8 v;
+	int ret = s2mps_pm_rw(g->pmic, S2MPS_TYPE_GPIO, S2MPS_GPIO_SET + pin, &v, false);
+
+	if (ret)
+		return ret;
+	return v & S2MPS_GPIO_OEN ? GPIO_LINE_DIRECTION_OUT : GPIO_LINE_DIRECTION_IN;
+}
+
+static int s2mps_gpio_init(struct device *dev, struct s2mps_acpm *pmic)
+{
+	struct s2mps_gpio *g;
+
+	if (!of_property_read_bool(dev->of_node, "gpio-controller"))
+		return 0;
+	g = devm_kzalloc(dev, sizeof(*g), GFP_KERNEL);
+	if (!g)
+		return -ENOMEM;
+	g->pmic = pmic;
+	mutex_init(&g->lock);
+	g->vgpio = devm_ioremap(dev, S2MPS_VGPIO_BASE, DIV_ROUND_UP(S2MPS_GPIO_NUM, 4) * 4);
+	if (!g->vgpio)
+		return -ENOMEM;
+	g->gc.label = "s2mps26-gpio";
+	g->gc.parent = dev;
+	g->gc.owner = THIS_MODULE;
+	g->gc.base = -1;
+	g->gc.ngpio = S2MPS_GPIO_NUM;
+	g->gc.can_sleep = true;
+	g->gc.get = s2mps_gpio_get;
+	g->gc.set = s2mps_gpio_set;
+	g->gc.direction_output = s2mps_gpio_direction_output;
+	g->gc.get_direction = s2mps_gpio_get_direction;
+	return devm_gpiochip_add_data(dev, &g->gc, g);
+}
+
 struct s2mps_acpm_data {
 	const struct regulator_desc *descs;
 	unsigned int num_descs;
@@ -408,6 +508,9 @@ static int s2mps_acpm_probe(struct platform_device *pdev)
 	ret = s2mps_rtc_init(dev, pmic);
 	if (ret)
 		dev_warn(dev, "rtc: %d\n", ret);
+	ret = s2mps_gpio_init(dev, pmic);
+	if (ret)
+		dev_warn(dev, "gpio: %d\n", ret);
 
 	regs_np = of_get_child_by_name(dev->of_node, "regulators");
 	if (!regs_np)
