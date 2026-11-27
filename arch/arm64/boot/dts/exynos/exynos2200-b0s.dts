@@ -51,6 +51,22 @@
 	};
 
 	/* Power and Volume Down are PMIC keys (s2mps25), not wired here yet */
+	/* Samsung drives this bus with the CMGP HSI2C (USI24); bit-banged here */
+	i2c-max77705 {
+		compatible = "i2c-gpio";
+		scl-gpios = <&gpm0 0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		sda-gpios = <&gpm0 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		fuel-gauge@36 {
+			compatible = "maxim,max17047";	/* the MAX77705 gauge; that compatible has no I2C id here */
+			reg = <0x36>;
+			maxim,rsns-microohm = <2000>;	/* Samsung: fg_resistor 5 = 2 mOhm */
+		};
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 
