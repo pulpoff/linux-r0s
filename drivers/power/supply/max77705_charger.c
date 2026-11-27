@@ -14,6 +14,7 @@
 #include <linux/mfd/max77705-private.h>
 #include <linux/power/max77705_charger.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
@@ -443,11 +444,12 @@ static int max77705_set_property(struct power_supply *psy,
 					   val->intval);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		/* register value n means (n + 1) * 25 mA, as max77705_get_input_current() reads it */
 		err = max77705_set_integer(chg, MAX77705_CHG_CHGIN_LIM,
 					   MAX77705_CURRENT_CHGIN_MIN,
 					   MAX77705_CURRENT_CHGIN_MAX,
 					   MAX77705_CURRENT_CHGIN_STEP,
-					   val->intval);
+					   val->intval - MAX77705_CURRENT_CHGIN_STEP);
 		break;
 	default:
 		err = -EINVAL;
@@ -613,6 +615,24 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 
 	chg->dev = dev;
 	i2c_set_clientdata(i2c, chg);
+
+	/*
+	 * Without the MFD driver nobody services the other interrupt sources, and a
+	 * pending one (USB-C after boot) holds the shared line low: let only the
+	 * charger through the top-level mask.
+	 */
+	if (!of_device_is_compatible(dev->parent->of_node, "maxim,max77705")) {
+		struct i2c_client *top = i2c_new_dummy_device(i2c->adapter, 0x66);
+
+		if (!IS_ERR(top)) {
+			ret = i2c_smbus_read_byte_data(top, MAX77705_PMIC_REG_INTSRC_MASK);
+			if (ret >= 0)
+				i2c_smbus_write_byte_data(top, MAX77705_PMIC_REG_INTSRC_MASK,
+					(ret | MAX77705_SRC_IRQ_TOP | MAX77705_SRC_IRQ_FG |
+					 MAX77705_SRC_IRQ_USBC) & ~MAX77705_SRC_IRQ_CHG);
+			i2c_unregister_device(top);
+		}
+	}
 
 	chip_desc = devm_kmemdup(dev, &max77705_charger_irq_chip,
 				 sizeof(max77705_charger_irq_chip),
