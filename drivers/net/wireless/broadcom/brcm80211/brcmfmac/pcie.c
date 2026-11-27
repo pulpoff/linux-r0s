@@ -1126,7 +1126,18 @@ static int brcmf_pcie_ring_mb_ring_bell(void *ctx)
 		return -EIO;
 
 	brcmf_dbg(PCIE, "RING !\n");
-	brcmf_pcie_bus_console_read(devinfo, false);
+	/*
+	 * BCM4389 firmware asserts now and then without telling the host (no FWHALT mailbox
+	 * message): notice the trap flag before waiting on a response, and let the bus reset
+	 * reload the firmware.
+	 */
+	if (devinfo->ci->chip == BRCM_CC_4389_CHIP_ID && devinfo->shared.tcm_base_address &&
+	    (brcmf_pcie_read_tcm32(devinfo, devinfo->shared.tcm_base_address) &
+	     BRCMF_PCIE_SHARED_TRAP)) {
+		brcmf_pcie_bus_console_read(devinfo, true);
+		brcmf_fw_crashed(&devinfo->pdev->dev);
+		return -EIO;
+	}
 	/* Any arbitrary value will do, lets use 1 */
 	brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->h2d_mailbox_0, 1);
 
