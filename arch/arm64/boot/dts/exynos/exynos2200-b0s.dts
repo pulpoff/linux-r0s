@@ -257,6 +257,8 @@
 			/* only the rails Linux uses are listed */
 			pmic-main {
 				compatible = "samsung,s2mps25-pmic";
+				/* PMIC events via the VGPIO block: power and volume-down keys */
+				interrupts = <GIC_SPI 37 IRQ_TYPE_LEVEL_HIGH 0>;
 
 				regulators {
 					ldo28m: ldo28m {
