@@ -15,6 +15,7 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/soc/samsung,exynos-usi.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	model = "Samsung Galaxy S22 Ultra (SM-S908B)";
@@ -461,41 +462,49 @@
 };
 
 &cpu0 {
+	#cooling-cells = <2>;
 	clocks = <&acpm_ipc 2>;
 	operating-points-v2 = <&cpu_little_opp>;
 };
 
 &cpu1 {
+	#cooling-cells = <2>;
 	clocks = <&acpm_ipc 2>;
 	operating-points-v2 = <&cpu_little_opp>;
 };
 
 &cpu2 {
+	#cooling-cells = <2>;
 	clocks = <&acpm_ipc 2>;
 	operating-points-v2 = <&cpu_little_opp>;
 };
 
 &cpu3 {
+	#cooling-cells = <2>;
 	clocks = <&acpm_ipc 2>;
 	operating-points-v2 = <&cpu_little_opp>;
 };
 
 &cpu4 {
+	#cooling-cells = <2>;
 	clocks = <&acpm_ipc 3>;
 	operating-points-v2 = <&cpu_mid_opp>;
 };
 
 &cpu5 {
+	#cooling-cells = <2>;
 	clocks = <&acpm_ipc 3>;
 	operating-points-v2 = <&cpu_mid_opp>;
 };
 
 &cpu6 {
+	#cooling-cells = <2>;
 	clocks = <&acpm_ipc 3>;
 	operating-points-v2 = <&cpu_mid_opp>;
 };
 
 &cpu7 {
+	#cooling-cells = <2>;
 	clocks = <&acpm_ipc 4>;
 	operating-points-v2 = <&cpu_big_opp>;
 };
@@ -787,5 +796,95 @@
 		num-lanes = <1>;
 		max-link-speed = <2>;
 		wlan-en-gpios = <&s2mps26 18 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+/*
+ * CPU thermal limits: the TMU is ACPM's (exynos2200-acpm-tmu reads it). Over 80 C the
+ * cluster's clock steps down; 105 C shuts down.
+ */
+/ {
+	acpm_tmu: thermal-sensor {
+		compatible = "samsung,exynos2200-acpm-tmu";
+		samsung,acpm-ipc = <&acpm_ipc>;
+		#thermal-sensor-cells = <1>;
+	};
+
+	thermal-zones {
+		big-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&acpm_tmu 0>;
+
+			trips {
+				big_alert: big-alert {
+					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				big-crit {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&big_alert>;
+					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+		mid-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&acpm_tmu 1>;
+
+			trips {
+				mid_alert: mid-alert {
+					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				mid-crit {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&mid_alert>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+		little-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&acpm_tmu 2>;
+
+			trips {
+				little_alert: little-alert {
+					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				little-crit {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&little_alert>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
 	};
 };

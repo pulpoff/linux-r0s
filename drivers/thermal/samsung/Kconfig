@@ -10,3 +10,10 @@ config EXYNOS_THERMAL
 	  the TMU, reports temperature and handles cooling action if defined.
 	  This driver uses the Exynos core thermal APIs and TMU configuration
 	  data from the supported SoCs.
+
+config EXYNOS2200_ACPM_TMU
+	tristate "Exynos 2200 TMU temperatures through ACPM"
+	depends on EXYNOS_ACPM_PROTOCOL && THERMAL_OF
+	help
+	  Thermal zones for the Exynos 2200 CPU clusters, GPU and other blocks,
+	  read from the TMU through the ACPM firmware.
