@@ -55,6 +55,7 @@
 #define CMU_HSI1_BASE		0x11200000
 #define SMC_TZPC_RESTORE	0x82000410	/* (1, TZPC of HSI1, 2), after the domain is on */
 #define TZPC_HSI1		0x11210204
+#define HVC_S2MPU_BACKUP_RESTORE 0xc6000108	/* (1 = restore, domain index from the SMC) */
 #define GPF0_BASE		0x11240000	/* pinctrl_hsi1: 0 CLKREQ#, 1 PERST# */
 
 struct exynos2200_pcie {
@@ -83,6 +84,12 @@ static int e22_power_on(struct exynos2200_pcie *ep)
 		if (ret)
 			return ret;
 		arm_smccc_smc(SMC_TZPC_RESTORE, 1, TZPC_HSI1, 2, 0, 0, 0, 0, &res);
+		if (res.a0)
+			return -EIO;
+		/* the domain's S2MPU comes up blocking DMA until EL2 restores it */
+		arm_smccc_hvc(HVC_S2MPU_BACKUP_RESTORE, 1, res.a1, 0, 0, 0, 0, 0, &res);
+		if (res.a0)
+			dev_warn(ep->pci.dev, "S2MPU restore: %#lx\n", res.a0);
 	}
 	/* CMU_HSI1 user muxes to the PLL side */
 	writel(0x10, ep->cmu + 0x610);
@@ -230,7 +237,7 @@ static int e22_host_init(struct dw_pcie_rp *pp)
 
 	if (ep->wlan_en) {
 		gpiod_set_value_cansleep(ep->wlan_en, 1);
-		msleep(50);
+		msleep(200);		/* Samsung's WIFI_TURNON_DELAY */
 	}
 	ret = e22_power_on(ep);
 	if (ret)
