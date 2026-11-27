@@ -403,6 +403,15 @@ config PCI_EXYNOS
 	  hardware and therefore the driver re-uses the DesignWare core
 	  functions to implement the driver.
 
+config PCIE_EXYNOS2200
+	tristate "Samsung Exynos 2200 PCIe controller (Wi-Fi channel)"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on PCI_MSI
+	select PCIE_DW_HOST
+	help
+	  Enables channel 0 of the Exynos 2200's PCIe controller, the gen2
+	  x1 link to the Wi-Fi chip on the Galaxy S22 series.
+
 config PCIE_FU740
 	bool "SiFive FU740 PCIe controller"
 	depends on PCI_MSI
