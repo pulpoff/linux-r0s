@@ -155,13 +155,23 @@
 	gpio-keys {
 		compatible = "gpio-keys";
 
-		pinctrl-0 = <&key_volup>;
+		pinctrl-0 = <&key_volup>, <&hall_irq>;
 		pinctrl-names = "default";
 
 		volup-key {
 			label = "Volume Up";
 			linux,code = <KEY_VOLUMEUP>;
 			gpios = <&gpa3 0 GPIO_ACTIVE_LOW>;
+			wakeup-source;
+		};
+
+		/* Hall sensor (flip cover magnet): closed = lid closed */
+		hall-switch {
+			label = "Cover";
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			gpios = <&gpa1 3 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
 			wakeup-source;
 		};
 	};
@@ -788,6 +798,13 @@
 		samsung,pins = "gpa3-3";
 		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
 		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+
+	hall_irq: hall-irq-pins {
+		samsung,pins = "gpa1-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
 		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
 	};
 
