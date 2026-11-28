@@ -1885,6 +1885,17 @@ static int s3c24xx_serial_init_port(struct s3c24xx_uart_port *ourport,
 	if (ret)
 		pr_warn("uart: failed to enable baudclk\n");
 
+	/*
+	 * A UART with the USI v2 wrapper but no USI node (Exynos 2200 UART_BT):
+	 * USI_CON resets to 1, holding the UART in reset, and every register
+	 * write below would be lost. Release it here, as the USI driver would.
+	 */
+	if (of_property_read_bool(platdev->dev.of_node, "samsung,usi-v2-reset")) {
+		wr_regl(port, 0xc4, 0);		/* USI_CON: out of reset */
+		udelay(1);
+		wr_regl(port, 0xc8, BIT(1));	/* USI_OPTION: HWACG CLKREQ_ON */
+	}
+
 	/* Keep all interrupts masked and cleared */
 	switch (ourport->info->type) {
 	case TYPE_S3C6400:

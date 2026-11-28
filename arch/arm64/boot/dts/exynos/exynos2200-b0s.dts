@@ -1039,3 +1039,32 @@
 
 	};
 };
+
+/*
+ * Bluetooth: BCM4389 on UART1 (PERIC1 "UART_BT", 4-wire). BT_REG_ON is S2MPS26 GPIO 17,
+ * BT_WAKE gpc8-1, host wake gpa0-3 (Samsung's bcm43xx node).
+ */
+&{/soc@0} {
+	serial_1: serial@10840000 {
+		compatible = "samsung,exynos2200-uart", "google,gs101-uart";
+		reg = <0x10840000 0x100>;
+		clocks = <&cmu_peric1 CLK_MOUT_PERIC1_NOC_USER>,
+			 <&cmu_peric1 CLK_DOUT_PERIC1_UART_BT>;
+		clock-names = "uart", "clk_uart_baud0";
+		interrupts = <GIC_SPI 674 IRQ_TYPE_LEVEL_HIGH 0>;
+		pinctrl-0 = <&uart1_bus>;
+		pinctrl-names = "default";
+		samsung,uart-fifosize = <256>;
+		samsung,usi-v2-reset;
+
+		bluetooth {
+			compatible = "brcm,bcm4345c5";
+			shutdown-gpios = <&s2mps26 17 GPIO_ACTIVE_HIGH>;
+			device-wakeup-gpios = <&gpc8 1 GPIO_ACTIVE_HIGH>;
+			interrupt-parent = <&gpa0>;
+			interrupts = <3 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wakeup";
+			max-speed = <115200>;
+		};
+	};
+};
