@@ -1558,6 +1558,13 @@ config RZT2H_ADC
 	  To compile this driver as a module, choose M here: the
 	  module will be called rzt2h_adc.
 
+config S2MPS25_GPADC
+	tristate "Samsung S2MPS25 GPADC through ACPM"
+	depends on EXYNOS_ACPM_PROTOCOL
+	help
+	  The general purpose ADC of the Samsung S2MPS25 PMIC (Exynos 2200),
+	  read through the ACPM firmware: battery, charger and USB thermistors.
+
 config SC27XX_ADC
 	tristate "Spreadtrum SC27xx series PMICs ADC"
 	depends on MFD_SC27XX_PMIC || COMPILE_TEST

@@ -33,6 +33,7 @@
 #include "exynos-acpm-dvfs.h"
 #include "exynos-acpm-pmic.h"
 #include "exynos-acpm-tmu.h"
+#include "exynos-acpm-gpadc.h"
 
 #define ACPM_PROTOCOL_SEQNUM		GENMASK(21, 16)
 
@@ -716,6 +717,10 @@ static const struct acpm_ops exynos_acpm_driver_ops = {
 		.clear_tz_irq = acpm_tmu_clear_tz_irq,
 		.suspend = acpm_tmu_suspend,
 		.resume = acpm_tmu_resume,
+	},
+
+	.gpadc = {
+		.read = acpm_gpadc_read,
 	},
 };
 
