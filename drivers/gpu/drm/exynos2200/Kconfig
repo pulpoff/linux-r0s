@@ -20,3 +20,11 @@ config DRM_EXYNOS2200_DECON
 	  Exynos 2200 (DECON0 in command mode, DPP0): page flips with GPU
 	  rendered buffers and vblank events, replacing simpledrm. The panel
 	  and the DSI link keep the bootloader's setup.
+
+config DRM_EXYNOS2200_DP
+	tristate "Exynos 2200 DisplayPort bring-up (test)"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	select MFD_SYSCON
+	help
+	  Test driver for the Exynos 2200 DisplayPort link and the USBDP combo PHY in DP
+	  mode (USB-C DP alt mode), driven from debugfs.

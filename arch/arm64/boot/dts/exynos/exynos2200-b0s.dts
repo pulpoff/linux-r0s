@@ -1159,3 +1159,16 @@
 		};
 	};
 };
+
+/* DisplayPort link (HSI0) and the USBDP combo PHY in DP mode: bring-up test driver */
+&{/soc@0} {
+	displayport@10a80000 {
+		compatible = "samsung,exynos2200-dp";
+		reg = <0x10a80000 0x7000>, <0x10ad0000 0x1000>, <0x10ae0000 0x1000>;
+		reg-names = "link", "phy", "tca";
+		interrupts = <GIC_SPI 479 IRQ_TYPE_LEVEL_HIGH 0>;
+		clocks = <&cmu_hsi0 CLK_MOUT_CLKCMU_HSI0_DPOSC_USER>;
+		clock-names = "osc";
+		samsung,pmu-syscon = <&pmu_system_controller>;
+	};
+};
