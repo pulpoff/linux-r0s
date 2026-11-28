@@ -2174,7 +2174,10 @@ static int max77705_usbc_probe(struct i2c_client *client)
 	if (IS_ENABLED(CONFIG_DRM_AUX_HPD_BRIDGE)) {
 		struct fwnode_handle *ep;
 
+		/* SS lanes through a redriver (port 1) or straight to the PHY, AUX on port 2 */
 		ep = fwnode_graph_get_endpoint_by_id(connector, 1, 0, 0);
+		if (!ep)
+			ep = fwnode_graph_get_endpoint_by_id(connector, 2, 0, 0);
 		if (ep) {
 			fwnode_handle_put(ep);
 

@@ -131,6 +131,14 @@
 							remote-endpoint = <&usb_dwc3_hs>;
 						};
 					};
+
+					port@2 {
+						reg = <2>;
+
+						max77705_typec_sbu: endpoint {
+							remote-endpoint = <&dp_aux_switch_in>;
+						};
+					};
 				};
 			};
 		};
@@ -1128,6 +1136,26 @@
 			interrupts = <3 IRQ_TYPE_EDGE_RISING>;
 			interrupt-names = "host-wakeup";
 			max-speed = <115200>;
+		};
+	};
+};
+
+/ {
+	/*
+	 * DP AUX to the plug (Samsung's dp,aux_sw_oe / dp,sbu_sw_sel): S2MPS26 GPIO 0 enables
+	 * (active low), GPIO 1 picks the CC side.
+	 */
+	dp-aux-switch {
+		compatible = "gpio-sbu-mux";
+		enable-gpios = <&s2mps26 0 GPIO_ACTIVE_LOW>;
+		select-gpios = <&s2mps26 1 GPIO_ACTIVE_HIGH>;
+		mode-switch;
+		orientation-switch;
+
+		port {
+			dp_aux_switch_in: endpoint {
+				remote-endpoint = <&max77705_typec_sbu>;
+			};
 		};
 	};
 };
