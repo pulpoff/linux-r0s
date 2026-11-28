@@ -886,6 +886,23 @@
  * the power-down state returns success at once (demoted to standby by the firmware), which
  * cpuidle counts as rejected: Samsung's own idle driver prepares something first. Open.
  */
+/*
+ * Until a core really powers down, the power-down state is worse than useless: every entry
+ * comes back at once and the idle loop retries it ~58000 times a second per core instead of
+ * sleeping in WFI (CPU clusters 4-6 C hotter when idle). WFI only for now.
+ */
+&little_cpu_sleep {
+	status = "disabled";
+};
+
+&big_cpu_sleep {
+	status = "disabled";
+};
+
+&prime_cpu_sleep {
+	status = "disabled";
+};
+
 &{/psci} {
 	method = "hvc";
 };
