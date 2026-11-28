@@ -21,6 +21,7 @@
 
 #define FTS_CMD_SENSE_ON		0x10
 #define FTS_CMD_READ_EVENT		0x87
+#define FTS_CMD_CLEAR_ALL_EVENT		0x62
 #define FTS_CMD_REG_W			0xfa
 #define FTS_WRITE_PREFIX		0xc0
 
@@ -52,6 +53,7 @@ struct fts_spi {
 	unsigned int errors;
 	u8 tx[4 + FTS_EVENT_SIZE * FTS_MAX_EVENTS] ____cacheline_aligned;
 	u8 rx[4 + FTS_EVENT_SIZE * FTS_MAX_EVENTS];
+	u8 ev[FTS_EVENT_SIZE * FTS_MAX_EVENTS];	/* this interrupt's events */
 };
 
 static int fts_spi_write(struct fts_spi *ts, bool prefix, const u8 *data,
@@ -117,31 +119,56 @@ static void fts_spi_report(struct fts_spi *ts, const u8 *ev, unsigned long *rele
 	input_report_abs(ts->input, ABS_MT_PRESSURE, (ev[6] & 0x3f) ?: 1);
 }
 
+static void fts_spi_release_all(struct fts_spi *ts)
+{
+	unsigned int i;
+
+	for (i = 0; i < FTS_MAX_FINGERS; i++) {
+		input_mt_slot(ts->input, i);
+		input_mt_report_slot_inactive(ts->input);
+	}
+}
+
 static irqreturn_t fts_spi_irq(int irq, void *data)
 {
+	static const u8 clear_all[] = { FTS_CMD_CLEAR_ALL_EVENT };
 	struct fts_spi *ts = data;
 	unsigned long released = 0;
 	unsigned int left, i;
 	const u8 *ev;
 
+	/*
+	 * Each read pops events off the controller's FIFO: the first event, then exactly
+	 * the number it says are left (as Samsung's stm_ts_get_event()). Asking for more
+	 * returns all-zero events, which look like finger 0 pressed at (0, 0).
+	 */
 	if (fts_spi_read_events(ts, 1))
 		goto err;
-
-	ev = ts->rx + 2;
-	left = FTS_LEFT_EVENTS(ev[7]);
-	if (left) {
-		left = min(left, FTS_MAX_EVENTS - 1U);
-		/* re-read the first one together with the rest */
-		if (fts_spi_read_events(ts, left + 1))
-			goto err;
-	}
 	ts->errors = 0;
+	ev = ts->rx + 2;
+	if (!ev[0])
+		return IRQ_HANDLED;		/* FIFO empty */
+	memcpy(ts->ev, ev, FTS_EVENT_SIZE);
+
+	left = FTS_LEFT_EVENTS(ev[7]);
+	if (left > FTS_MAX_EVENTS - 1) {
+		dev_warn_ratelimited(&ts->spi->dev, "event FIFO overflow\n");
+		fts_spi_write(ts, false, clear_all, sizeof(clear_all));
+		fts_spi_release_all(ts);
+		goto sync;
+	}
+	if (left) {
+		if (fts_spi_read_events(ts, left))
+			goto err;
+		memcpy(ts->ev + FTS_EVENT_SIZE, ts->rx + 2, left * FTS_EVENT_SIZE);
+	}
 
 	for (i = 0; i <= left; i++) {
-		ev = ts->rx + 2 + i * FTS_EVENT_SIZE;
-		if (FTS_EID(ev[0]) == FTS_EID_COORDINATE)
+		ev = ts->ev + i * FTS_EVENT_SIZE;
+		if (ev[0] && FTS_EID(ev[0]) == FTS_EID_COORDINATE)
 			fts_spi_report(ts, ev, &released);
 	}
+sync:
 
 	input_mt_sync_frame(ts->input);
 	input_sync(ts->input);
