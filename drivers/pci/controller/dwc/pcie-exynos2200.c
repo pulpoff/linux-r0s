@@ -314,8 +314,17 @@ static irqreturn_t e22_irq(int irq, void *data)
 		dev_err_ratelimited(ep->pci.dev, "link down\n");
 	if (i2 & IRQ2_CPL_TIMEOUT)
 		dev_err_ratelimited(ep->pci.dev, "completion timeout\n");
-	if (i2 & IRQ2_MSI)
-		dw_handle_msi_irq(&ep->pci.pp);
+	/*
+	 * The glue latches only the rising edge of the DW MSI output: an MSI that arrives
+	 * while the status is being handled would wait for the next one. Drain until empty.
+	 */
+	if (i2 & IRQ2_MSI) {
+		int n = 16;
+
+		do
+			dw_handle_msi_irq(&ep->pci.pp);
+		while (dw_pcie_readl_dbi(&ep->pci, PCIE_MSI_INTR0_STATUS) && --n);
+	}
 	return IRQ_HANDLED;
 }
 
