@@ -15,6 +15,7 @@
 #include <linux/power/max77705_charger.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
@@ -689,6 +690,8 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	struct regmap_irq_chip *chip_desc;
 	struct device *dev;
 	struct regmap_irq_chip_data *irq_data;
+	struct device_node *irq_parent;
+	bool under_mfd;
 	int ret;
 
 	dev = &i2c->dev;
@@ -701,11 +704,14 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	i2c_set_clientdata(i2c, chg);
 
 	/*
-	 * Without the MFD driver nobody services the other interrupt sources, and a
+	 * Without the MFD (interrupt parent) nobody services the other sources, and a
 	 * pending one (USB-C after boot) holds the shared line low: let only the
 	 * charger through the top-level mask.
 	 */
-	if (!of_device_is_compatible(dev->parent->of_node, "maxim,max77705")) {
+	irq_parent = of_irq_find_parent(dev->of_node);
+	under_mfd = of_device_is_compatible(irq_parent, "maxim,max77705");
+	of_node_put(irq_parent);
+	if (!under_mfd) {
 		struct i2c_client *top = i2c_new_dummy_device(i2c->adapter, 0x66);
 
 		if (!IS_ERR(top)) {

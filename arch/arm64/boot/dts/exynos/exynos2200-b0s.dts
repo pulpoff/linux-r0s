@@ -16,6 +16,7 @@
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/soc/samsung,exynos-usi.h>
 #include <dt-bindings/thermal/thermal.h>
+#include <dt-bindings/usb/pd.h>
 
 / {
 	model = "Samsung Galaxy S22 Ultra (SM-S908B)";
@@ -67,15 +68,71 @@
 			maxim,rsns-microohm = <2000>;	/* Samsung: fg_resistor 5 = 2 mOhm */
 		};
 
-		/* MAX77705 charger; its interrupt is the whole chip's (gpa0-0, Samsung max77705,irq-gpio) */
-		charger@69 {
-			compatible = "maxim,max77705-charger";
-			reg = <0x69>;
+		/* MAX77705 top level: one interrupt line for charger, fuel gauge and CCIC (gpa0-0) */
+		max77705: pmic@66 {
+			compatible = "maxim,max77705";
+			reg = <0x66>;
 			interrupt-parent = <&gpa0>;
 			interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
 			pinctrl-0 = <&chg_irq>;
 			pinctrl-names = "default";
+			interrupt-controller;
+			#interrupt-cells = <1>;
+		};
+
+		max77705_charger: charger@69 {
+			compatible = "maxim,max77705-charger";
+			reg = <0x69>;
+			interrupt-parent = <&max77705>;
+			interrupts = <0>;
 			monitored-battery = <&battery>;
+
+			max77705_otg_vbus: usb-otg-vbus {
+				regulator-name = "usb-otg-vbus";
+				regulator-min-microvolt = <5000000>;
+				regulator-max-microvolt = <5000000>;
+			};
+		};
+
+		/*
+		 * MAX77705 CCIC (from the Tab S7+ port): CC, PD and the D+/D- switch run in its
+		 * firmware behind the mailbox at 0x25; max77705_usbc sets dwc3's role and VBUS.
+		 * Until it loads dwc3 stays a peripheral (USB gadget).
+		 */
+		typec@25 {
+			compatible = "maxim,max77705-usbc";
+			reg = <0x25>;
+			interrupt-parent = <&max77705>;
+			interrupts = <3>;
+			vbus-supply = <&max77705_otg_vbus>;
+			maxim,charger = <&max77705_charger>;
+
+			connector {
+				compatible = "usb-c-connector";
+				label = "USB-C";
+				power-role = "dual";
+				data-role = "dual";
+				try-power-role = "sink";
+				sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE |
+							PDO_FIXED_HIGHER_CAP |
+							PDO_FIXED_USB_COMM |
+							PDO_FIXED_DATA_SWAP)
+					     PDO_FIXED(9000, 1650, 0)>;
+				op-sink-microwatt = <14850000>;
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@0 {
+						reg = <0>;
+
+						max77705_typec_hs: endpoint {
+							remote-endpoint = <&usb_dwc3_hs>;
+						};
+					};
+				};
+			};
 		};
 	};
 
@@ -780,6 +837,12 @@
 	usb-role-switch;
 	role-switch-default-mode = "peripheral";
 	maximum-speed = "high-speed";
+
+	port {
+		usb_dwc3_hs: endpoint {
+			remote-endpoint = <&max77705_typec_hs>;
+		};
+	};
 };
 
 &usb_hsphy {
