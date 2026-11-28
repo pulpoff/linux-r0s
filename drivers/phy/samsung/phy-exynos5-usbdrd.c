@@ -1361,6 +1361,20 @@ static void exynos2200_usbdrd_utmi_init(struct exynos5_usbdrd_phy *phy_drd)
 	phy_init(phy_drd->hs_phy);
 }
 
+/* Synopsys USBDP combo PHY (RAM-mode SRAM firmware) bring-up, phy-exynos2200-usbdp.c */
+int exynos2200_usbdp_boot(struct device_node *np);
+
+static void exynos2200_usbdrd_pipe3_init(struct exynos5_usbdrd_phy *phy_drd)
+{
+	struct device_node *np = of_parse_phandle(phy_drd->dev->of_node,
+						  "samsung,usbdp-phy", 0);
+	int ret = exynos2200_usbdp_boot(np);
+
+	of_node_put(np);
+	if (ret)
+		dev_err(phy_drd->dev, "USBDP combo PHY boot failed: %d\n", ret);
+}
+
 static void exynos2200_usbdrd_link_init(struct exynos5_usbdrd_phy *phy_drd)
 {
 	void __iomem *regs_base = phy_drd->reg_phy;
@@ -1407,10 +1421,12 @@ exynos2200_usbdrd_link_attach_detach_pipe3_phy(struct phy_usb_instance *inst)
 	reg = readl(regs_base + EXYNOS2200_DRD_HSP_MISC);
 	if (inst->phy_cfg->id == EXYNOS5_DRDPHY_UTMI) {
 		/* calibrate only eUSB phy */
+		reg &= ~HSP_MISC_RES_TUNE;
 		reg |= FIELD_PREP(HSP_MISC_RES_TUNE, RES_TUNE_PHY1);
 		reg |= HSP_MISC_SET_REQ_IN2;
 	} else {
 		/* calibrate for dual phy */
+		reg &= ~HSP_MISC_RES_TUNE;
 		reg |= FIELD_PREP(HSP_MISC_RES_TUNE, RES_TUNE_PHY1_PHY2);
 		reg &= ~HSP_MISC_SET_REQ_IN2;
 	}
@@ -1451,6 +1467,16 @@ static int exynos2200_usbdrd_phy_init(struct phy *phy)
 	if (ret)
 		return ret;
 
+	/*
+	 * Keep the clocks (incl. the reference clock) running until .exit(): the DWC3
+	 * core soft reset after .init() needs the PHY clocks (hacen).
+	 */
+	ret = clk_bulk_prepare_enable(phy_drd->drv_data->n_core_clks, phy_drd->core_clks);
+	if (ret) {
+		clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
+		return ret;
+	}
+
 	/* Set up the link controller */
 	exynos2200_usbdrd_link_init(phy_drd);
 
@@ -1459,8 +1485,6 @@ static int exynos2200_usbdrd_phy_init(struct phy *phy)
 
 	/* UTMI or PIPE3 specific init */
 	inst->phy_cfg->phy_init(phy_drd);
-
-	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
 
 	return 0;
 }
@@ -1471,12 +1495,8 @@ static int exynos2200_usbdrd_phy_exit(struct phy *phy)
 	struct exynos5_usbdrd_phy *phy_drd = to_usbdrd_phy(inst);
 	void __iomem *regs_base = phy_drd->reg_phy;
 	u32 reg;
-	int ret;
 
-	ret = clk_bulk_prepare_enable(phy_drd->drv_data->n_clks, phy_drd->clks);
-	if (ret)
-		return ret;
-
+	/* clocks are still held from .init() */
 	reg = readl(regs_base + EXYNOS2200_DRD_UTMI);
 	reg &= ~(EXYNOS2200_UTMI_FORCE_BVALID | EXYNOS2200_UTMI_FORCE_VBUSVALID);
 	writel(reg, regs_base + EXYNOS2200_DRD_UTMI);
@@ -1486,6 +1506,7 @@ static int exynos2200_usbdrd_phy_exit(struct phy *phy)
 	 * before phy_init() would release the link again, and a link held in
 	 * reset answers with an SError.
 	 */
+	clk_bulk_disable_unprepare(phy_drd->drv_data->n_core_clks, phy_drd->core_clks);
 	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
 
 	exynos5_usbdrd_phy_isol(inst, true);
@@ -1836,6 +1857,10 @@ static const struct exynos5_usbdrd_phy_config phy_cfg_exynos2200[] = {
 		.id		= EXYNOS5_DRDPHY_UTMI,
 		.phy_isol	= exynos5_usbdrd_phy_isol,
 		.phy_init	= exynos2200_usbdrd_utmi_init,
+	}, {
+		.id		= EXYNOS5_DRDPHY_PIPE3,
+		.phy_isol	= exynos5_usbdrd_phy_isol,
+		.phy_init	= exynos2200_usbdrd_pipe3_init,
 	},
 };
 
@@ -1998,9 +2023,9 @@ static const struct exynos5_usbdrd_phy_drvdata exynos2200_usb32drd_phy = {
 	.pmu_offset_usbdrd0_phy	= EXYNOS2200_PHY_CTRL_USB20,
 	.clk_names		= exynos5_clk_names,
 	.n_clks			= ARRAY_SIZE(exynos5_clk_names),
-	/* clocks and regulators are specific to the underlying PHY blocks */
-	.core_clk_names		= NULL,
-	.n_core_clks		= 0,
+	.core_clk_names		= exynos5_core_clk_names,
+	.n_core_clks		= ARRAY_SIZE(exynos5_core_clk_names),
+	/* regulators are specific to the underlying PHY blocks */
 	.regulator_names	= NULL,
 	.n_regulators		= 0,
 };

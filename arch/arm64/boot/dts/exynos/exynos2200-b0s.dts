@@ -837,14 +837,30 @@
 };
 
 &usb32drd {
+	clocks = <&cmu_hsi0 CLK_MOUT_HSI0_NOC>, <&cmu_hsi0 CLK_MOUT_HSI0_USB32DRD>;
+	clock-names = "phy", "ref";
+	samsung,usbdp-phy = <&usbdp_phy>;
 	status = "okay";
+};
+
+/ {
+	/* Synopsys USBDP combo PHY, booted by the DRD PHY's PIPE3 instance */
+	usbdp_phy: phy@10ad0000 {
+		compatible = "samsung,exynos2200-usbdp-phy";
+		reg = <0x0 0x10ad0000 0x0 0x1000>, <0x0 0x10ae0000 0x0 0x1000>;
+		reg-names = "ctrl", "tca";
+		samsung,pmu-syscon = <&pmu_system_controller>;
+		samsung,cmu-hsi0 = <&cmu_hsi0>;
+	};
 };
 
 &usb_dwc3 {
 	dr_mode = "otg";
 	usb-role-switch;
 	role-switch-default-mode = "peripheral";
-	maximum-speed = "high-speed";
+	phys = <&usb32drd 0>, <&usb32drd 1>;
+	phy-names = "usb2-phy", "usb3-phy";
+	snps,dis_u2_susphy_quirk;
 
 	port {
 		usb_dwc3_hs: endpoint {
