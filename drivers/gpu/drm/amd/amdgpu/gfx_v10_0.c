@@ -10170,6 +10170,10 @@ static void gfx_v10_0_set_gds_init(struct amdgpu_device *adev)
 			    adev->gfx.config.max_sh_per_se *
 			    adev->gfx.config.max_shader_engines;
 
+	/* Xclipse 920: no GDS, GWS or OA (sgpu leaves all three at 0); COPY_DATA from GDS hangs the ME */
+	if (amdgpu_is_xclipse920(adev))
+		return;
+
 	adev->gds.gds_size = 0x10000;
 	adev->gds.gds_compute_max_wave_id = total_cu * 32 - 1;
 	adev->gds.gws_size = 64;
