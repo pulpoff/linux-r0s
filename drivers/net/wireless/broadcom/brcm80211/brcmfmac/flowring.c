@@ -13,6 +13,7 @@
 #include "debug.h"
 #include "bus.h"
 #include "proto.h"
+#include <brcm_hw_ids.h>
 #include "flowring.h"
 #include "msgbuf.h"
 #include "common.h"
@@ -138,12 +139,27 @@ u32 brcmf_flowring_create(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
 		hash_idx &= (BRCMF_FLOWRING_HASHSIZE - 1);
 	}
 	if (found) {
-		for (i = 0; i < flow->nrofrings; i++) {
-			if (flow->rings[i] == NULL)
-				break;
+		struct brcmf_bus *bus_if = dev_get_drvdata(flow->dev);
+
+		/*
+		 * BCM4389: hand out flowrings from the top, as Broadcom's DHD does; on the
+		 * low ids the firmware sends no tx status for data frames.
+		 */
+		if (bus_if && bus_if->chip == BRCM_CC_4389_CHIP_ID) {
+			for (i = flow->nrofrings; i > 0; i--)
+				if (flow->rings[i - 1] == NULL)
+					break;
+			if (!i)
+				return -ENOMEM;
+			i--;
+		} else {
+			for (i = 0; i < flow->nrofrings; i++) {
+				if (flow->rings[i] == NULL)
+					break;
+			}
+			if (i == flow->nrofrings)
+				return -ENOMEM;
 		}
-		if (i == flow->nrofrings)
-			return -ENOMEM;
 
 		ring = kzalloc_obj(*ring, GFP_ATOMIC);
 		if (!ring)

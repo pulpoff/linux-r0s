@@ -13,6 +13,7 @@
 #include <linux/etherdevice.h>
 
 #include <brcmu_utils.h>
+#include <brcm_hw_ids.h>
 #include <brcmu_wifi.h>
 
 #include "core.h"
@@ -340,8 +341,12 @@ brcmf_msgbuf_alloc_pktid(struct device *dev,
 	count = 0;
 	do {
 		(*idx)++;
+		/*
+		 * Packet id 0 means "no packet" to the firmware (DHD never uses it): BCM4389
+		 * stops refilling rx fragments when an rx buffer with id 0 comes round.
+		 */
 		if (*idx == pktids->array_size)
-			*idx = 0;
+			*idx = 1;
 		if (array[*idx].allocated.counter == 0)
 			if (atomic_cmpxchg(&array[*idx].allocated, 0, 1) == 0)
 				break;
@@ -545,6 +550,13 @@ static void brcmf_msgbuf_rxreorder(struct brcmf_if *ifp, struct sk_buff *skb)
 {
 }
 
+/* BCM4389: DHD's "htput" flowring size; the firmware sends no tx status on smaller rings */
+static u16 brcmf_msgbuf_flowring_items(struct brcmf_msgbuf *msgbuf)
+{
+	return msgbuf->drvr->bus_if->chip == BRCM_CC_4389_CHIP_ID ? 2048 :
+	       BRCMF_H2D_TXFLOWRING_MAX_ITEM;
+}
+
 static void
 brcmf_msgbuf_remove_flowring(struct brcmf_msgbuf *msgbuf, u16 flowid)
 {
@@ -553,7 +565,7 @@ brcmf_msgbuf_remove_flowring(struct brcmf_msgbuf *msgbuf, u16 flowid)
 
 	brcmf_dbg(MSGBUF, "Removing flowring %d\n", flowid);
 
-	dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
+	dma_sz = brcmf_msgbuf_flowring_items(msgbuf) * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
 	dma_buf = msgbuf->flowrings[flowid]->buf_addr;
 	dma_free_coherent(msgbuf->drvr->bus_if->dev, dma_sz, dma_buf,
 			  msgbuf->flowring_dma_handle[flowid]);
@@ -617,7 +629,7 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
 	int err;
 
 	flowid = work->flowid;
-	dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
+	dma_sz = brcmf_msgbuf_flowring_items(msgbuf) * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
 	dma_buf = dma_alloc_coherent(msgbuf->drvr->bus_if->dev, dma_sz,
 				     &msgbuf->flowring_dma_handle[flowid],
 				     GFP_KERNEL);
@@ -628,7 +640,7 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
 	}
 
 	brcmf_commonring_config(msgbuf->flowrings[flowid],
-				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+				brcmf_msgbuf_flowring_items(msgbuf),
 				BRCMF_H2D_TXFLOWRING_ITEMSIZE, dma_buf);
 
 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
@@ -653,7 +665,7 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
 	address = (u64)msgbuf->flowring_dma_handle[flowid];
 	create->flow_ring_addr.high_addr = cpu_to_le32(address >> 32);
 	create->flow_ring_addr.low_addr = cpu_to_le32(address & 0xffffffff);
-	create->max_items = cpu_to_le16(BRCMF_H2D_TXFLOWRING_MAX_ITEM);
+	create->max_items = cpu_to_le16(brcmf_msgbuf_flowring_items(msgbuf));
 	create->len_item = cpu_to_le16(BRCMF_H2D_TXFLOWRING_ITEMSIZE);
 
 	brcmf_dbg(MSGBUF, "Send Flow Create Req flow ID %d for peer %pM prio %d ifindex %d\n",

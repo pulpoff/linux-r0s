@@ -316,7 +316,9 @@ static irqreturn_t e22_irq(int irq, void *data)
 		dev_err_ratelimited(ep->pci.dev, "completion timeout\n");
 	/*
 	 * The glue latches only the rising edge of the DW MSI output: an MSI that arrives
-	 * while the status is being handled would wait for the next one. Drain until empty.
+	 * while the status is being handled would wait for the next one. Drain until empty;
+	 * if MSIs keep coming, mask and unmask them all: the output drops and the next rising
+	 * edge brings us back here (otherwise it stays high and no interrupt ever comes again).
 	 */
 	if (i2 & IRQ2_MSI) {
 		int n = 16;
@@ -324,6 +326,14 @@ static irqreturn_t e22_irq(int irq, void *data)
 		do
 			dw_handle_msi_irq(&ep->pci.pp);
 		while (dw_pcie_readl_dbi(&ep->pci, PCIE_MSI_INTR0_STATUS) && --n);
+		if (!n) {
+			u32 mask = dw_pcie_readl_dbi(&ep->pci, PCIE_MSI_INTR0_MASK);
+
+			dev_warn_once(ep->pci.dev, "MSIs kept coming: re-arming the glue\n");
+			dw_pcie_writel_dbi(&ep->pci, PCIE_MSI_INTR0_MASK, ~0);
+			dw_pcie_readl_dbi(&ep->pci, PCIE_MSI_INTR0_MASK);
+			dw_pcie_writel_dbi(&ep->pci, PCIE_MSI_INTR0_MASK, mask);
+		}
 	}
 	return IRQ_HANDLED;
 }
