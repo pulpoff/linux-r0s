@@ -932,6 +932,17 @@ static const struct v4l2_ioctl_ops s5p_mfc_dec_ioctl_ops = {
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
+/*
+ * Picture buffers in cached memory, vb2 cleaning and invalidating it around
+ * each decode. In the default coherent memory a CPU that reads the pictures
+ * (videoconvert, a software sink) reads uncached: memcpy still runs at about
+ * 1.5 GB/s, but a reader of single bytes took 0.5 s for a 1080p picture on the
+ * Galaxy S9. MMAP buffers only; it applies from the next VIDIOC_REQBUFS.
+ */
+static bool mfc_cached_capture;
+module_param_named(cached_capture, mfc_cached_capture, bool, 0644);
+MODULE_PARM_DESC(cached_capture, "decoded pictures in cached memory, synced around each decode (MMAP only)");
+
 static int s5p_mfc_queue_setup(struct vb2_queue *vq,
 			unsigned int *buf_count,
 			unsigned int *plane_count, unsigned int psize[],
@@ -970,6 +981,12 @@ static int s5p_mfc_queue_setup(struct vb2_queue *vq,
 			*buf_count = ctx->pb_count + MFC_MAX_EXTRA_DPB;
 		if (*buf_count > MFC_MAX_BUFFERS)
 			*buf_count = MFC_MAX_BUFFERS;
+		/*
+		 * vb2 set the queue's coherency from REQBUFS' flags just
+		 * before this call, and allocates the buffers after it
+		 */
+		if (mfc_cached_capture && vq->memory == VB2_MEMORY_MMAP)
+			vq->non_coherent_mem = 1;
 	} else {
 		mfc_err("State seems invalid. State = %d, vq->type = %d\n",
 							ctx->state, vq->type);
