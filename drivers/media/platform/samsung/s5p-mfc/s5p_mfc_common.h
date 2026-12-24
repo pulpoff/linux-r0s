@@ -234,6 +234,17 @@ struct s5p_mfc_variant {
 	const char	*clk_names[MFC_MAX_CLOCKS];
 	int		num_clocks;
 	bool		use_clock_gating;
+	/*
+	 * Samsung's phone firmware (Exynos 9810 v12, 9820 v13), not the FSD's:
+	 * the stock drivers' decode options and buffer rules (phone_fw), the
+	 * hardware version the firmware reports at SYS_INIT (0: not checked),
+	 * the lowest IOVA, which the firmware's base must be (0: anywhere),
+	 * and v13's context clearing at OPEN_INSTANCE.
+	 */
+	bool		phone_fw;
+	unsigned int	hw_version;
+	dma_addr_t	iova_start;
+	bool		clear_ctx_mem;
 };
 
 /**
@@ -791,6 +802,7 @@ void s5p_mfc_cleanup_queue(struct list_head *lh, struct vb2_queue *vq);
 #define IS_MFCV10_PLUS(dev)	((dev)->variant->version >= 0xA0)
 #define IS_MFCV12(dev)		((dev)->variant->version >= 0xC0)
 #define IS_MFCV13(dev)		((dev)->variant->version >= 0xD0)
+#define IS_MFC_PHONE_FW(dev)	((dev)->variant->phone_fw)
 #define FW_HAS_E_MIN_SCRATCH_BUF(dev) (IS_MFCV10_PLUS(dev))
 
 #define MFC_V5_BIT	BIT(0)

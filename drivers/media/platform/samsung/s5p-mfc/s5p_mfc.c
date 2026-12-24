@@ -547,12 +547,13 @@ static void s5p_mfc_handle_seq_done(struct s5p_mfc_ctx *ctx,
 
 		/*
 		 * A header buffer the firmware did not consume whole still
-		 * holds the first frame. v13 firmware stops at the end of the
-		 * headers for every codec (HEVC/VP9 too, not just H.264).
+		 * holds the first frame. Samsung's phone firmware (9810 v12,
+		 * 9820 v13) stops at the end of the headers for every codec
+		 * (HEVC/VP9 too, not just H.264).
 		 */
 		if ((ctx->codec_mode == S5P_MFC_CODEC_H264_DEC ||
 			ctx->codec_mode == S5P_MFC_CODEC_H264_MVC_DEC ||
-			IS_MFCV13(dev)) &&
+			IS_MFC_PHONE_FW(dev)) &&
 				!list_empty(&ctx->src_queue)) {
 			struct s5p_mfc_buf *src_buf;
 
@@ -1230,6 +1231,7 @@ static int s5p_mfc_configure_common_memory(struct s5p_mfc_dev *mfc_dev)
 {
 	struct device *dev = &mfc_dev->plat_dev->dev;
 	unsigned long mem_size = SZ_4M;
+	dma_addr_t iova_start;
 
 	if (IS_ENABLED(CONFIG_DMA_CMA) || exynos_is_iommu_available(dev))
 		mem_size = SZ_8M;
@@ -1242,20 +1244,24 @@ static int s5p_mfc_configure_common_memory(struct s5p_mfc_dev *mfc_dev)
 		return -ENOMEM;
 
 	/*
-	 * v13 firmware takes buffer addresses as offsets from its base, so the
-	 * base must be the lowest IOVA, and stock gives the MFC the window
-	 * [0x10000000, 0xd0000000) only. The DT reserves the IOVA outside it
-	 * (memory-region with iommu-addresses); iommu-dma allocates top-down,
-	 * so a mask that ends at 0x10000000 + mem_size pins the firmware to
-	 * the bottom of the window and every later buffer lands above it.
+	 * Samsung's phone firmware takes buffer addresses as offsets from its
+	 * base, so the base must be the lowest IOVA, and stock gives the MFC
+	 * the window [0x10000000, 0xd0000000) only. The DT reserves the IOVA
+	 * outside it (memory-region with iommu-addresses); iommu-dma allocates
+	 * top-down, so a mask that ends at iova_start + mem_size pins the
+	 * firmware to the bottom of the window and every later buffer lands
+	 * above it. The mask limits the IOVA only: the pages behind it come
+	 * from anywhere in memory (no DMA32 zone needed behind the SysMMU).
 	 */
-	if (IS_MFCV13(mfc_dev) && exynos_is_iommu_available(dev))
-		dma_set_mask_and_coherent(dev, MFC_IOVA_START_V13 + mem_size - 1);
+	iova_start = exynos_is_iommu_available(dev) ?
+		     mfc_dev->variant->iova_start : 0;
+	if (iova_start)
+		dma_set_mask_and_coherent(dev, iova_start + mem_size - 1);
 	mfc_dev->mem_virt = dma_alloc_coherent(dev, mem_size,
 					       &mfc_dev->mem_base, GFP_KERNEL);
-	if (IS_MFCV13(mfc_dev) && exynos_is_iommu_available(dev)) {
+	if (iova_start) {
 		dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
-		if (mfc_dev->mem_virt && mfc_dev->mem_base != MFC_IOVA_START_V13)
+		if (mfc_dev->mem_virt && mfc_dev->mem_base != iova_start)
 			dev_warn(dev, "firmware at IOVA %pad, not at the window start\n",
 				 &mfc_dev->mem_base);
 	}
@@ -1732,6 +1738,30 @@ static struct s5p_mfc_variant mfc_drvdata_v12 = {
 	.num_clocks	= 1,
 };
 
+/*
+ * Exynos 9810 (Galaxy S9/S9+/Note9): MFC v12.0 with Samsung's phone
+ * firmware, from the phone's own vendor partition. Mainline v12's register
+ * map and context sizes; stock's 3 MiB CPB, decode options and IOVA window.
+ */
+static struct s5p_mfc_buf_size buf_size_v12_9810 = {
+	.fw     = MAX_FW_SIZE_V12,
+	.cpb    = MAX_CPB_SIZE_EXYNOS9810,
+	.priv   = &mfc_buf_size_v12,
+};
+
+static struct s5p_mfc_variant mfc_drvdata_v12_9810 = {
+	.version        = MFC_VERSION_V12,
+	.version_bit    = MFC_V12_BIT,
+	.port_num       = MFC_NUM_PORTS_V12,
+	.buf_size       = &buf_size_v12_9810,
+	.fw_name[0]     = "s5p-mfc-v12-exynos9810.fw",
+	.clk_names	= {"mfc"},
+	.num_clocks	= 1,
+	.phone_fw	= true,
+	.hw_version	= MFC_HW_VERSION_EXYNOS9810,
+	.iova_start	= MFC_IOVA_START_EXYNOS,
+};
+
 static struct s5p_mfc_buf_size_v6 mfc_buf_size_v13 = {
 	.dev_ctx        = MFC_CTX_BUF_SIZE_V13,
 	.h264_dec_ctx   = MFC_H264_DEC_CTX_BUF_SIZE_V13,
@@ -1755,6 +1785,10 @@ static struct s5p_mfc_variant mfc_drvdata_v13 = {
 	.fw_name[0]     = "s5p-mfc-v13.fw",
 	.clk_names	= {"mfc"},
 	.num_clocks	= 1,
+	.phone_fw	= true,
+	.hw_version	= MFC_HW_VERSION_V13,
+	.iova_start	= MFC_IOVA_START_EXYNOS,
+	.clear_ctx_mem	= true,
 };
 
 static const struct of_device_id exynos_mfc_match[] = {
@@ -1782,6 +1816,9 @@ static const struct of_device_id exynos_mfc_match[] = {
 	}, {
 		.compatible = "tesla,fsd-mfc",
 		.data = &mfc_drvdata_v12,
+	}, {
+		.compatible = "samsung,exynos9810-mfc",
+		.data = &mfc_drvdata_v12_9810,
 	}, {
 		.compatible = "samsung,exynos9820-mfc",
 		.data = &mfc_drvdata_v13,

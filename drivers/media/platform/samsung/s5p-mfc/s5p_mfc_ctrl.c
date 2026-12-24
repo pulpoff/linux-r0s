@@ -285,10 +285,16 @@ int s5p_mfc_init_hw(struct s5p_mfc_dev *dev)
 
 	mfc_debug(2, "MFC F/W version : %02xyy, %02xmm, %02xdd\n",
 		(ver >> 16) & 0xFF, (ver >> 8) & 0xFF, ver & 0xFF);
-	if (IS_MFCV13(dev)) {
-		ver = mfc_read(dev, S5P_FIMV_MFC_VERSION_V13);
-		if (ver != MFC_HW_VERSION_V13)
-			mfc_err("unexpected MFC hardware version %#x\n", ver);
+	if (dev->variant->hw_version) {
+		u32 hw = mfc_read(dev, S5P_FIMV_MFC_HW_VERSION_V12);
+
+		if (hw != dev->variant->hw_version)
+			mfc_err("unexpected MFC hardware version %#x\n", hw);
+		else
+			dev_info(&dev->plat_dev->dev,
+				 "MFC %x.%x, firmware 20%02x-%02x-%02x\n",
+				 hw >> 8, hw & 0xff, (ver >> 16) & 0xff,
+				 (ver >> 8) & 0xff, ver & 0xff);
 	}
 	s5p_mfc_clock_off(dev);
 	mfc_debug_leave();

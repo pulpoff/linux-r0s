@@ -642,8 +642,8 @@ static int s5p_mfc_set_dec_stream_buffer_v6(struct s5p_mfc_ctx *ctx,
 		ctx->inst_no, buf_addr, strm_size, strm_size);
 	writel(strm_size, mfc_regs->d_stream_data_size);
 	writel(buf_addr, mfc_regs->d_cpb_buffer_addr);
-	/* v13 checks the size against the real buffer (stock: 512-aligned) */
-	if (IS_MFCV13(dev))
+	/* phone firmware checks the size against the real buffer (stock: 512-aligned) */
+	if (IS_MFC_PHONE_FW(dev))
 		writel(ALIGN(ctx->dec_src_buf_size, 512),
 		       mfc_regs->d_cpb_buffer_size);
 	else
@@ -1822,12 +1822,12 @@ static int s5p_mfc_init_decode_v6(struct s5p_mfc_ctx *ctx)
 		writel(ctx->display_delay, mfc_regs->d_display_delay);
 	}
 
-	if (IS_MFCV13(dev)) {
-		reg |= 0x4 << S5P_FIMV_D_OPT_CONCEAL_SHIFT_V13;
-		reg |= 1 << S5P_FIMV_D_OPT_REALLOC_SHIFT_V13;
-		reg |= 1 << S5P_FIMV_D_OPT_SPECIAL_PARSING_SHIFT_V13;
-		mfc_write(dev, MFC_CONCEAL_COLOR_V13,
-			  S5P_FIMV_D_FORCE_PIXEL_VAL_V13);
+	if (IS_MFC_PHONE_FW(dev)) {
+		reg |= 0x4 << S5P_FIMV_D_OPT_CONCEAL_SHIFT_V12;
+		reg |= 1 << S5P_FIMV_D_OPT_REALLOC_SHIFT_V12;
+		reg |= 1 << S5P_FIMV_D_OPT_SPECIAL_PARSING_SHIFT_V12;
+		mfc_write(dev, MFC_CONCEAL_COLOR_V12,
+			  S5P_FIMV_D_FORCE_PIXEL_VAL_V12);
 	}
 
 	if (IS_MFCV7_PLUS(dev) || IS_MFCV6_V2(dev)) {
@@ -1862,9 +1862,9 @@ static int s5p_mfc_init_decode_v6(struct s5p_mfc_ctx *ctx)
 
 
 	/* sei parse */
-	if (IS_MFCV13(dev))
+	if (IS_MFC_PHONE_FW(dev))
 		writel((ctx->sei_fp_parse & 0x1) |
-		       (1 << S5P_FIMV_D_SEI_RECOVERY_SHIFT_V13),
+		       (1 << S5P_FIMV_D_SEI_RECOVERY_SHIFT_V12),
 		       mfc_regs->d_sei_enable);
 	else
 		writel(ctx->sei_fp_parse & 0x1, mfc_regs->d_sei_enable);
