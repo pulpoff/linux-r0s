@@ -66,6 +66,8 @@
 #define S5P_FIMV_D_FORCE_PIXEL_VAL_V12		0xf0c8
 #define S5P_FIMV_D_SEI_RECOVERY_SHIFT_V12	2
 #define MFC_CONCEAL_COLOR_V12			0x8020000
+/* decoder capture rows, padded so that a GPU can import them (Panfrost: 64) */
+#define MFC_DEC_STRIDE_ALIGN_PHONE		64
 
 /*
  * MFCv13 (Exynos 9820): the v12 host interface, with the context buffer
