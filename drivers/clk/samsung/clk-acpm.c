@@ -186,7 +186,15 @@ static int acpm_clk_probe(struct platform_device *pdev)
 					     "Failed to register clock\n");
 	}
 
-	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,
+	/*
+	 * This driver is a child platform_device spawned by name from the
+	 * ACPM IPC node (via platform_device_register_data with no of_node),
+	 * so dev->of_node is NULL. The DT clock consumers reference the ACPM
+	 * IPC node itself (e.g. the CPUs' clocks = <&acpm_ipc N>), so the
+	 * provider must be registered against the parent's node - otherwise
+	 * of_clk_get() never resolves and cpufreq-dt defers forever.
+	 */
+	return devm_of_clk_add_hw_provider(dev->parent, of_clk_hw_onecell_get,
 					   clk_data);
 }
 
