@@ -8,6 +8,21 @@ config DRM_EXYNOS2200_DSIM
 	  commands, and exposes the panel brightness as a backlight. Used on
 	  the Samsung Galaxy S22 Ultra together with simpledrm.
 
+config DRM_EXYNOS2200_DCS_BL
+	tristate "Exynos 2200 panel brightness by DCS over the boot DSI link"
+	depends on DRM && ((ARCH_EXYNOS && OF) || COMPILE_TEST)
+	select BACKLIGHT_CLASS_DEVICE
+	help
+	  Panel brightness for an Exynos 2200 phone whose display S-Boot left
+	  running and simpledrm scans out (the Galaxy S22, S6E3FAC panel).
+	  Without re-initialising the DSI link, clocks or DECON, it sends the
+	  panel's DCS brightness commands through DSIM0's command FIFO and
+	  exposes them as a raw backlight under the simpledrm connector, named
+	  so that mutter matches it to the output.
+
+	  As a module it needs no DT node (insmod, then rmmod); built in, it
+	  binds to a "samsung,exynos2200-dsim-dcs-backlight" node.
+
 config DRM_EXYNOS2200_DECON
 	tristate "Exynos 2200 DECON/DPP KMS (boot display takeover)"
 	depends on DRM && (ARCH_EXYNOS || COMPILE_TEST)
