@@ -732,6 +732,18 @@
 		reg-names = "dsi", "dphy", "dphy-extra", "sys", "decon";
 	};
 
+	/*
+	 * Panel brightness by DCS through the DSI link S-Boot left running
+	 * (exynos2200_dcs_bl.c): no phandles, so fw_devlink gives it no
+	 * suppliers and the display none; DSIM is mapped, not claimed, and
+	 * DECON and the D-PHY are only read (state dump, PLL lock).
+	 */
+	backlight@19eb0000 {
+		compatible = "samsung,exynos2200-dsim-dcs-backlight";
+		reg = <0x19eb0000 0x1000>, <0x19f00000 0x1000>, <0x19ee0100 0x100>;
+		reg-names = "dsim", "decon", "dphy";
+	};
+
 	ufs_phy: phy@11104000 {
 		compatible = "samsung,exynos2200-ufs-phy";
 		reg = <0x11104000 0x4000>;
