@@ -1,0 +1,1324 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B) device tree source
+ *
+ * Board adaptation of exynos2200-b0s.dts (JeyKul/s22u-mainline), which is
+ * based on exynos2200-g0s.dts by Ivaylo Ivanov. r0s board facts (1080x2340
+ * panel, 8 GiB RAM, QCA6490 Wi-Fi, no S-Pen) from the device's stock DT and
+ * dd6ds/ubtouch_Samsung_S22.
+ *
+ * Booted through uniLoader: S-Boot never sees this tree.
+ *
+ * The display stays on the simple-framebuffer S-Boot leaves running
+ * (simpledrm): the DECON/DSIM KMS is disabled below, and the b0s-only parts
+ * (its BCM Bluetooth, the S-Pen) are left out. SoC-common blocks (CPU/DVFS,
+ * UFS, USB, ACPM, PMIC, thermal, max77705) are reused from b0s unchanged.
+ */
+
+/dts-v1/;
+#include "exynos2200.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/soc/samsung,exynos-usi.h>
+#include <dt-bindings/thermal/thermal.h>
+#include <dt-bindings/usb/pd.h>
+
+/ {
+	/*
+	 * Version marker in the model string: the kernel prints it as
+	 * "OF: fdt: Machine model: ..." right at boot. If the panel shows
+	 * "r0s-dtb-v2" this DTB (ours) is the one booted; the stock Samsung FDT
+	 * reads "Samsung R0S board based on S5E9925" instead.
+	 */
+	model = "Samsung Galaxy S22 (SM-S901B) [r0s-dtb-v2]";
+	compatible = "samsung,r0s", "samsung,exynos2200";
+	chassis-type = "handset";
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* S-Boot leaves DECON0 scanning this buffer */
+		framebuffer: framebuffer {
+			compatible = "simple-framebuffer";
+			memory-region = <&cont_splash_mem>;
+			width = <1080>;
+			height = <2340>;
+			stride = <(1080 * 4)>;
+			format = "a8r8g8b8";
+		};
+	};
+
+	/*
+	 * RTC clock (XrtcXTI); external, must be 32.768 kHz.
+	 *
+	 * TODO: Remove this once RTC clock is implemented properly as part of
+	 *       PMIC driver.
+	 */
+	rtcclk: clock-rtcclk {
+		compatible = "fixed-clock";
+		clock-output-names = "rtcclk";
+		#clock-cells = <0>;
+		clock-frequency = <32768>;
+	};
+
+	/* Power and Volume Down are PMIC keys (s2mps25); only Volume Up is a GPIO */
+	/* Samsung drives this bus with the CMGP HSI2C (USI24); bit-banged here */
+	i2c-max77705 {
+		compatible = "i2c-gpio";
+		scl-gpios = <&gpm0 0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		sda-gpios = <&gpm0 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		fuel-gauge@36 {
+			compatible = "maxim,max17047";	/* the MAX77705 gauge; that compatible has no I2C id here */
+			reg = <0x36>;
+			maxim,rsns-microohm = <2000>;	/* Samsung: fg_resistor 5 = 2 mOhm */
+		};
+
+		/* MAX77705 top level: one interrupt line for charger, fuel gauge and CCIC (gpa0-0) */
+		max77705: pmic@66 {
+			compatible = "maxim,max77705";
+			reg = <0x66>;
+			interrupt-parent = <&gpa0>;
+			interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
+			pinctrl-0 = <&chg_irq>;
+			pinctrl-names = "default";
+			interrupt-controller;
+			#interrupt-cells = <1>;
+		};
+
+		max77705_charger: charger@69 {
+			compatible = "maxim,max77705-charger";
+			reg = <0x69>;
+			interrupt-parent = <&max77705>;
+			interrupts = <0>;
+			monitored-battery = <&battery>;
+
+			max77705_otg_vbus: usb-otg-vbus {
+				regulator-name = "usb-otg-vbus";
+				regulator-min-microvolt = <5000000>;
+				regulator-max-microvolt = <5000000>;
+			};
+		};
+
+		/*
+		 * MAX77705 CCIC (from the Tab S7+ port): CC, PD and the D+/D- switch run in its
+		 * firmware behind the mailbox at 0x25; max77705_usbc sets dwc3's role and VBUS.
+		 * Until it loads dwc3 stays a peripheral (USB gadget).
+		 */
+		typec@25 {
+			compatible = "maxim,max77705-usbc";
+			reg = <0x25>;
+			interrupt-parent = <&max77705>;
+			interrupts = <3>;
+			vbus-supply = <&max77705_otg_vbus>;
+			maxim,charger = <&max77705_charger>;
+
+			connector {
+				compatible = "usb-c-connector";
+				label = "USB-C";
+				power-role = "dual";
+				data-role = "dual";
+				try-power-role = "sink";
+				sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE |
+							PDO_FIXED_HIGHER_CAP |
+							PDO_FIXED_USB_COMM |
+							PDO_FIXED_DATA_SWAP)
+					     PDO_FIXED(9000, 1650, 0)>;
+				op-sink-microwatt = <14850000>;
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@0 {
+						reg = <0>;
+
+						max77705_typec_hs: endpoint {
+							remote-endpoint = <&usb_dwc3_hs>;
+						};
+					};
+
+					port@2 {
+						reg = <2>;
+
+						max77705_typec_sbu: endpoint {
+							remote-endpoint = <&dp_aux_switch_in>;
+						};
+					};
+				};
+			};
+		};
+	};
+
+	/* Samsung's battery data: 4.4 V float, 3150 mA fast charge, 5000 mAh */
+	battery: battery {
+		compatible = "simple-battery";
+		voltage-max-design-microvolt = <4400000>;
+		charge-full-design-microamp-hours = <5000000>;
+		constant-charge-current-max-microamp = <3150000>;
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		pinctrl-0 = <&key_volup>, <&hall_irq>;
+		pinctrl-names = "default";
+
+		volup-key {
+			label = "Volume Up";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&gpa3 0 GPIO_ACTIVE_LOW>;
+			wakeup-source;
+		};
+
+		/* Hall sensor (flip cover magnet): closed = lid closed */
+		hall-switch {
+			label = "Cover";
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			gpios = <&gpa1 3 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
+			wakeup-source;
+		};
+	};
+
+	/* 8 GiB, banks as S-Boot reports them (r0s; b0s had two more high banks) */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x36c00000>,
+		      <0x0 0xc1400000 0x0 0x1ec00000>,
+		      <0x0 0xe1300000 0x0 0x1ed00000>,
+		      <0x8 0x80000000 0x0 0x80000000>,
+		      <0x9 0x00000000 0x0 0x80000000>,
+		      <0x9 0x80000000 0x0 0x80000000>;
+	};
+
+	/* TODO: Remove this once PMIC is implemented  */
+	reg_dummy: regulator-0 {
+		compatible = "regulator-fixed";
+		regulator-name = "dummy_reg";
+	};
+
+	/*
+	 * Every fixed carve-out of the stock tree is kept out of the linear
+	 * map: several belong to EL2/EL3/TEEgris and are protected by S2MPU,
+	 * so even a speculative access could fault.
+	 */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * NB: there is deliberately no reserved-memory node at 0x80000000.
+		 * b0s carried sboot-kernel-text@80000000 (no-map) to fence off the
+		 * 64 KiB S-Boot/EL2 protects as uniLoader "kernel text". But uniLoader
+		 * hands the live FDT to Linux from inside that window, so the kernel
+		 * has already memblock_reserve()d part of it via
+		 * early_init_fdt_reserve_self(); a no-map mark of an already-reserved
+		 * range fails, and "failed to reserve memory for node
+		 * 'sboot-kernel-text@80000000'" was the last clean line on the panel
+		 * (misread off the screen as "gpu-crc@80000000"). uniLoader is dead
+		 * once Linux runs, so the region is just free RAM - exactly the state
+		 * the failed no-map already left it in on a device that booted.
+		 * Dropping the node removes the only @0x80000000 reservation line
+		 * entirely, which also makes "is our DTB the one booted?" trivial to
+		 * read: our DTB produces no such line, so if it ever reappears the
+		 * kernel is on some other FDT.
+		 */
+
+		/* GPU "VRAM" carve-out (amdgpu, xclipse920_reg_init.c), below the TMR */
+		gpu-vram@88000000 {
+			reg = <0x0 0x88000000 0x0 0x7f00000>;
+			no-map;
+		};
+
+		sgpu_mem: sgpu@8ff00000 {
+			reg = <0x0 0x8ff00000 0x0 0xe0000>;
+			no-map;
+		};
+
+		kaslr@8ffff000 {
+			reg = <0x0 0x8ffff000 0x0 0x1000>;
+			no-map;
+		};
+
+		ect@90000000 {
+			reg = <0x0 0x90000000 0x0 0x3a000>;
+			no-map;
+		};
+
+		sec-debug-next@91200000 {
+			reg = <0x0 0x91200000 0x0 0x200000>;
+			no-map;
+		};
+
+		secure-camera@96000000 {
+			reg = <0x0 0x96000000 0x0 0x1ee0000>;
+			no-map;
+		};
+
+		el3mon@bff80000 {
+			reg = <0x0 0xbff80000 0x0 0x80000>;
+			no-map;
+		};
+
+		el2-code@c1400000 {
+			reg = <0x0 0xc1400000 0x0 0x200000>;
+			no-map;
+		};
+
+		s2mpu-table@c1800000 {
+			reg = <0x0 0xc1800000 0x0 0x600000>;
+			no-map;
+		};
+
+		seclog@c3000000 {
+			reg = <0x0 0xc3000000 0x0 0x80000>;
+			no-map;
+		};
+
+		wifi-msi@e7200000 {
+			reg = <0x0 0xe7200000 0x0 0x1000>;
+			no-map;
+		};
+
+		teegris@ed310000 {
+			reg = <0x0 0xed310000 0x0 0x2000>;
+			no-map;
+		};
+
+		/*
+		 * Persistent store for the kernel log, read back from TWRP after a
+		 * reboot (/sys/fs/pstore, or raw dd of this region). 0x9fe800000 is
+		 * free RAM near the top of r0s's last bank (0x980000000..
+		 * 0xa00000000), clear of the kernel (0xa8000000), ramdisk
+		 * (0xb0000000) and framebuffer (0xf6200000). console-size is 2 MiB so
+		 * the whole boot console (replayed on console registration) is kept
+		 * even when the kernel only hangs rather than panics. ecc-size = 0 so
+		 * the raw region is contiguous text: `strings` on a dd of it works
+		 * without a matching pstore ECC decoder.
+		 */
+		ramoops@9fe800000 {
+			compatible = "ramoops";
+			/*
+			 * Sits just below el2_earlymem (0x9fec00000). It used to be
+			 * at 0x9ff000000, which is INSIDE the uH EL2 region - the CPU
+			 * faults at EL2 stage-2 on any access there, so pstore writes
+			 * (and the kernel's own top-down early page-table allocation)
+			 * hung silently. Moved below the EL2 carve-out.
+			 */
+			reg = <0x9 0xfe800000 0x0 0x400000>;
+			record-size = <0x80000>;
+			console-size = <0x200000>;
+			pmsg-size = <0x20000>;
+			ecc-size = <0>;
+		};
+
+		cont_splash_mem: framebuffer@f6200000 {
+			reg = <0x0 0xf6200000 0x0 (1080 * 2340 * 4)>;
+			no-map;
+		};
+
+		log-bcm@fbc00000 {
+			reg = <0x0 0xfbc00000 0x0 0x400000>;
+			no-map;
+		};
+
+		log-ppc@fc800000 {
+			reg = <0x0 0xfc800000 0x0 0x100000>;
+			no-map;
+		};
+
+		debug_kinfo_reserved: debug-kinfo-reserved@fcfff000 {
+			reg = <0x0 0xfcfff000 0x0 0x1000>;
+			no-map;
+		};
+
+		debug-snapshot@fd000000 {
+			reg = <0x0 0xfd000000 0x0 0x10000>;
+			no-map;
+		};
+
+		log_itmon: log-itmon@fffe0000 {
+			reg = <0x0 0xfffe0000 0x0 0x20000>;
+			no-map;
+		};
+
+		cp@880000000 {
+			reg = <0x8 0x80000000 0x0 0xd800000>;
+			no-map;
+		};
+
+		abox@88d800000 {
+			reg = <0x8 0x8d800000 0x0 0x2800000>;
+			no-map;
+		};
+
+		cp1@890000000 {
+			reg = <0x8 0x90000000 0x0 0xe000000>;
+			no-map;
+		};
+
+		gnss@8a1600000 {
+			reg = <0x8 0xa1600000 0x0 0x600000>;
+			no-map;
+		};
+
+		dnc-fw@8a1c00000 {
+			reg = <0x8 0xa1c00000 0x0 0x500000>;
+			no-map;
+		};
+
+		mfc-fw@8a2400000 {
+			reg = <0x8 0xa2400000 0x0 0x800000>;
+			no-map;
+		};
+
+		sec-rdx-bootdev@8b0000000 {
+			reg = <0x8 0xb0000000 0x0 0xb600000>;
+			no-map;
+		};
+
+		/*
+		 * The Samsung uH hypervisor's "early memory" lives at the very top
+		 * of RAM. On b0s (12 GiB, RAM to 0xb00000000) that is
+		 * el2-earlymem@0xafe600000; on r0s (8 GiB, RAM to 0xa00000000) the
+		 * stock DT puts it here, at 0x9fec00000 (top 20 MiB). It MUST be
+		 * reserved no-map: without it the kernel's top-down early
+		 * page-table allocation picks 0x9fffff000 inside this region and
+		 * the first write faults at EL2 stage-2, hanging map_mem() with no
+		 * panic. Reserving it lets r0s boot on the full 8 GiB (no mem= cap).
+		 */
+		el2_earlymem@9fec00000 {
+			reg = <0x9 0xfec00000 0x0 0x1400000>;
+			no-map;
+		};
+	};
+};
+
+/ {
+	firmware {
+		acpm_ipc: power-management {
+			compatible = "samsung,exynos2200-acpm-ipc";
+			#clock-cells = <1>;	/* ACPM DVFS domains: 0 MIF, 1 INT, 2-4 CPU clusters */
+			mboxes = <&ap2apm_mailbox>;
+			shmem = <&apm_sram>;
+
+			/* only the rails Linux uses are listed */
+			pmic-main {
+				compatible = "samsung,s2mps25-pmic";
+				/* PMIC events via the VGPIO block: power and volume-down keys */
+				interrupts = <GIC_SPI 37 IRQ_TYPE_LEVEL_HIGH 0>;
+				samsung,rtc;
+
+				regulators {
+					ldo28m: ldo28m {
+						regulator-name = "tsp_io";
+						regulator-min-microvolt = <1800000>;
+						regulator-max-microvolt = <1800000>;
+						regulator-boot-on;
+					};
+				};
+			};
+
+			pmic-rf {
+				compatible = "samsung,s2mpm07-pmic";
+
+				regulators {
+					ldo11r: ldo11r {
+						regulator-name = "wacom_avdd";
+						regulator-min-microvolt = <3300000>;
+						regulator-max-microvolt = <3300000>;
+					};
+				};
+			};
+
+			s2mps26: pmic-sub {
+				compatible = "samsung,s2mps26-pmic";
+				gpio-controller;
+				#gpio-cells = <2>;
+
+				regulators {
+					ldo17s: ldo17s {
+						regulator-name = "tsp_avdd";
+						regulator-min-microvolt = <3000000>;
+						regulator-max-microvolt = <3000000>;
+						regulator-boot-on;
+					};
+				};
+			};
+		};
+	};
+};
+
+/ {
+/*
+ * CPU DVFS through ACPM (clk-acpm): the levels are the firmware's own (its frequency/voltage map
+ * in APM SRAM, tools/fvmap.py), between Samsung's DT limits. ACPM sets the voltages. The top
+ * levels stay out until the CPUs have thermal limits.
+ */
+	cpu_little_opp: opp-table-little {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-400000000 {
+			opp-hz = /bits/ 64 <400000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-576000000 {
+			opp-hz = /bits/ 64 <576000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-768000000 {
+			opp-hz = /bits/ 64 <768000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-960000000 {
+			opp-hz = /bits/ 64 <960000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-1152000000 {
+			opp-hz = /bits/ 64 <1152000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-1344000000 {
+			opp-hz = /bits/ 64 <1344000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-1536000000 {
+			opp-hz = /bits/ 64 <1536000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-1728000000 {
+			opp-hz = /bits/ 64 <1728000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-1824000000 {
+			opp-hz = /bits/ 64 <1824000000>;
+			clock-latency-ns = <500000>;
+		};
+	};
+	cpu_mid_opp: opp-table-mid {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-576000000 {
+			opp-hz = /bits/ 64 <576000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-768000000 {
+			opp-hz = /bits/ 64 <768000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-960000000 {
+			opp-hz = /bits/ 64 <960000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-1152000000 {
+			opp-hz = /bits/ 64 <1152000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-1344000000 {
+			opp-hz = /bits/ 64 <1344000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-1536000000 {
+			opp-hz = /bits/ 64 <1536000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-1728000000 {
+			opp-hz = /bits/ 64 <1728000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-1920000000 {
+			opp-hz = /bits/ 64 <1920000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-2112000000 {
+			opp-hz = /bits/ 64 <2112000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-2304000000 {
+			opp-hz = /bits/ 64 <2304000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-2400000000 {
+			opp-hz = /bits/ 64 <2400000000>;
+			clock-latency-ns = <500000>;
+		};
+		/* stock A710 maximum (S901B): 2.52 GHz, no cap */
+		opp-2520000000 {
+			opp-hz = /bits/ 64 <2520000000>;
+			clock-latency-ns = <500000>;
+		};
+	};
+	cpu_big_opp: opp-table-big {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-576000000 {
+			opp-hz = /bits/ 64 <576000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-768000000 {
+			opp-hz = /bits/ 64 <768000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-960000000 {
+			opp-hz = /bits/ 64 <960000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-1152000000 {
+			opp-hz = /bits/ 64 <1152000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-1344000000 {
+			opp-hz = /bits/ 64 <1344000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-1536000000 {
+			opp-hz = /bits/ 64 <1536000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-1728000000 {
+			opp-hz = /bits/ 64 <1728000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-1920000000 {
+			opp-hz = /bits/ 64 <1920000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-2112000000 {
+			opp-hz = /bits/ 64 <2112000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-2304000000 {
+			opp-hz = /bits/ 64 <2304000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-2400000000 {
+			opp-hz = /bits/ 64 <2400000000>;
+			clock-latency-ns = <500000>;
+		};
+		opp-2600000000 {
+			opp-hz = /bits/ 64 <2600000000>;
+			clock-latency-ns = <500000>;
+		};
+		/* stock Cortex-X2 maximum (S901B): 2.8 GHz, no cap */
+		opp-2800000000 {
+			opp-hz = /bits/ 64 <2800000000>;
+			clock-latency-ns = <500000>;
+		};
+	};
+};
+
+&cpu0 {
+	#cooling-cells = <2>;
+	clocks = <&acpm_ipc 2>;
+	operating-points-v2 = <&cpu_little_opp>;
+};
+
+&cpu1 {
+	#cooling-cells = <2>;
+	clocks = <&acpm_ipc 2>;
+	operating-points-v2 = <&cpu_little_opp>;
+};
+
+&cpu2 {
+	#cooling-cells = <2>;
+	clocks = <&acpm_ipc 2>;
+	operating-points-v2 = <&cpu_little_opp>;
+};
+
+&cpu3 {
+	#cooling-cells = <2>;
+	clocks = <&acpm_ipc 2>;
+	operating-points-v2 = <&cpu_little_opp>;
+};
+
+&cpu4 {
+	#cooling-cells = <2>;
+	clocks = <&acpm_ipc 3>;
+	operating-points-v2 = <&cpu_mid_opp>;
+};
+
+&cpu5 {
+	#cooling-cells = <2>;
+	clocks = <&acpm_ipc 3>;
+	operating-points-v2 = <&cpu_mid_opp>;
+};
+
+&cpu6 {
+	#cooling-cells = <2>;
+	clocks = <&acpm_ipc 3>;
+	operating-points-v2 = <&cpu_mid_opp>;
+};
+
+&cpu7 {
+	#cooling-cells = <2>;
+	clocks = <&acpm_ipc 4>;
+	operating-points-v2 = <&cpu_big_opp>;
+};
+
+&{/soc@0} {
+	apm_sram: sram@2060000 {
+		compatible = "mmio-sram";
+		reg = <0x2060000 0x50000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x2060000 0x50000>;
+	};
+
+	ap2apm_mailbox: mailbox@15900000 {
+		compatible = "samsung,exynos2200-mbox";
+		reg = <0x15900000 0x1000>;
+		interrupts = <GIC_SPI 41 IRQ_TYPE_LEVEL_HIGH 0>;
+		#mbox-cells = <0>;
+	};
+
+	/* G3D power sequence, debugfs-driven while it is brought up */
+	power-controller@16cd0000 {
+		compatible = "samsung,exynos2200-g3d-power";
+		reg = <0x15860000 0x10000>, <0x16c30000 0x2000>,
+		      <0x16c60000 0x1000>, <0x16c80000 0x1000>,
+		      <0x16cd0000 0x1000>, <0x16e00000 0x100000>;
+		reg-names = "pmu", "cmu", "dd", "strmux", "pwrctl", "gc";
+		memory-region = <&sgpu_mem>;
+		samsung,tzpc-addr = <0x16c10204>;
+	};
+
+	/* Xclipse 920 as an emulated PCI function for amdgpu (BAR5 GC, BAR2 doorbells) */
+	pci@16e00000 {
+		compatible = "samsung,exynos2200-gpu-pci";
+		reg = <0x16e00000 0x100000>, <0x16f00000 0x100000>;
+		reg-names = "mmio", "doorbell";
+		device_type = "pci";
+		#address-cells = <3>;
+		#size-cells = <2>;
+		#interrupt-cells = <1>;
+		bus-range = <0x00 0x00>;
+		linux,pci-probe-only = <1>;
+		ranges = <0x02000000 0x0 0x16e00000 0x16e00000 0x0 0x200000>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &gic GIC_SPI 467 IRQ_TYPE_LEVEL_HIGH 0>;
+		dma-coherent;
+	};
+
+	/* takes over the scan-out S-Boot left running (DECON0 + DPP0): KMS, page flips */
+	display-controller@19f00000 {
+		compatible = "samsung,exynos2200-decon";
+		reg = <0x19f00000 0x10000>, <0x1ad00000 0x1000>;
+		reg-names = "decon", "dpp0-dma";
+		interrupts = <GIC_SPI 370 IRQ_TYPE_LEVEL_HIGH 0>;
+		interrupt-names = "frame_done";
+		memory-region = <&cont_splash_mem>;
+	};
+
+	/* takes over the DSI link S-Boot left running; panel brightness */
+	dsi@19eb0000 {
+		compatible = "samsung,exynos2200-dsim";
+		reg = <0x19eb0000 0x300>,
+		      <0x19ee0100 0x700>,
+		      <0x19ee0000 0x100>,
+		      <0x19e21000 0x10>,
+		      <0x19f00000 0x1000>;
+		reg-names = "dsi", "dphy", "dphy-extra", "sys", "decon";
+	};
+
+	ufs_phy: phy@11104000 {
+		compatible = "samsung,exynos2200-ufs-phy";
+		reg = <0x11104000 0x4000>;
+		reg-names = "phy-pma";
+		samsung,pmu-syscon = <&pmu_system_controller>;
+		#phy-cells = <0>;
+	};
+
+	ufs: ufs@11100000 {
+		compatible = "samsung,exynos2200-ufs";
+		reg = <0x11100000 0x200>,
+		      <0x11101100 0x200>,
+		      <0x11180000 0x8000>,
+		      <0x111a0000 0xa014>;
+		reg-names = "hci", "vs_hci", "unipro", "ufsp";
+		interrupts = <GIC_SPI 553 IRQ_TYPE_LEVEL_HIGH 0>;
+		clocks = <&cmu_ufs CLK_MOUT_UFS_NOC_USER>,
+			 <&cmu_ufs CLK_MOUT_UFS_UFS_EMBD_USER>;
+		clock-names = "core_clk", "sclk_unipro_main";
+		freq-table-hz = <0 0>, <0 0>;
+		phys = <&ufs_phy>;
+		phy-names = "ufs-phy";
+		samsung,sysreg = <&syscon_ufs 0x700>;
+		dma-coherent;
+	};
+};
+
+&pinctrl_peric2 {
+	spi2_bus: spi2-bus-pins {
+		samsung,pins = "gpp2-0", "gpp2-1", "gpp2-2";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+
+	spi2_cs: spi2-cs-pins {
+		samsung,pins = "gpp2-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+};
+
+/*
+ * usi10 / hsi2c_20 and the Wacom S Pen digitizer were a b0s (S22 Ultra)
+ * leftover: the plain S22 (r0s) has no S Pen, and the stock r0s DT has no
+ * such node. Removed - a probe of an absent chip on a floating / repurposed
+ * gpa3-3 level-low IRQ is a boot-hang risk. usi10/hsi2c_20 fall back to their
+ * dtsi default (disabled).
+ */
+
+&usi2 {
+	samsung,mode = <USI_MODE_SPI>;
+	status = "okay";
+
+	spi_2: spi@11d40000 {
+		compatible = "samsung,exynos2200-spi", "google,gs101-spi";
+		fifo-depth = <256>;
+		reg = <0x11d40000 0xc0>;
+		interrupts = <GIC_SPI 708 IRQ_TYPE_LEVEL_HIGH 0>;
+		clocks = <&cmu_peric2 CLK_MOUT_PERIC2_NOC_USER>,
+			 <&cmu_peric2 CLK_DOUT_PERIC2_USI02>;
+		clock-names = "spi", "spi_busclk0";
+		pinctrl-0 = <&spi2_bus &spi2_cs>;
+		pinctrl-names = "default";
+		cs-gpios = <&gpp2 3 GPIO_ACTIVE_LOW>;
+		num-cs = <1>;
+		samsung,spi-src-clk = <0>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		touchscreen@0 {
+			compatible = "st,fts2ba61y";
+			reg = <0>;
+			vdd-supply = <&ldo28m>;
+			avdd-supply = <&ldo17s>;
+			spi-max-frequency = <10000000>;
+			interrupt-parent = <&gpa1>;
+			interrupts = <2 IRQ_TYPE_LEVEL_LOW>;
+			pinctrl-0 = <&touch_irq>;
+			pinctrl-names = "default";
+			touchscreen-size-x = <4096>;
+			touchscreen-size-y = <4096>;
+		};
+	};
+};
+
+&cmu_hsi0 {
+	clocks = <&xtcxo>,
+		 <&rtcclk>,
+		 <&cmu_top CLK_DOUT_CMU_HSI0_NOC>,
+		 <&cmu_top CLK_DOUT_CMU_HSI0_DPGTC>,
+		 <&cmu_top CLK_DOUT_CMU_HSI0_DPOSC>,
+		 <&cmu_top CLK_DOUT_CMU_HSI0_USB32DRD>;
+	clock-names = "oscclk", "rtcclk", "noc", "dpgtc", "dposc", "usb";
+};
+
+&ext_26m {
+	clock-frequency = <26000000>;
+};
+
+&ext_200m {
+	clock-frequency = <200000000>;
+};
+
+&mct_peris {
+	status = "okay";
+};
+
+&pinctrl_alive {
+	/* pen_irq (gpa3-3) removed with the Wacom S Pen node: r0s has no S Pen. */
+	hall_irq: hall-irq-pins {
+		samsung,pins = "gpa1-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+
+	touch_irq: touch-irq-pins {
+		samsung,pins = "gpa1-2";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+
+	chg_irq: chg-irq-pins {
+		samsung,pins = "gpa0-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+	};
+
+	key_volup: key-volup-pins {
+		samsung,pins = "gpa3-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_F>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV4>;
+	};
+};
+
+&pmu_system_controller {
+	/*
+	 * Reboot reason S-Boot reads from PMU PANIC_INFORM (0x80c). On stock the
+	 * active restart handler is samsung,sec-reboot (it hooks arm_pm_restart and
+	 * only calls exynos-reboot with "sw reset", so exynos-reboot's 0x810 path is
+	 * never reached); sec_reboot writes SEC_RESET_REASON_* (prefix 0x12345670)
+	 * to PANIC_INFORM: recovery 0x12345674, normal/unknown 0x12345670. Only these
+	 * two are mapped on purpose: download (0x12345671) and bootloader/download-mode
+	 * (0x1234567d) are deliberately left out so nothing can auto-land the phone in
+	 * download mode. "reboot recovery" and a normal reboot write these; VibeOS's
+	 * initramfs also arms 0x12345674 here early in the boot so an unexpected reset
+	 * lands in TWRP, and resets it to 0x12345670 once the session is up.
+	 * sec-reboot also sets a magic in MAGIC_INFORM (0x808), which this tree does
+	 * not write.
+	 */
+	reboot-mode {
+		compatible = "syscon-reboot-mode";
+		offset = <0x80c>;
+		mode-normal = <0x12345670>;
+		mode-recovery = <0x12345674>;
+	};
+};
+
+&ppi_cluster0 {
+	affinity = <&cpu0 &cpu1>;
+};
+
+&usb {
+	/* TODO: Replace these once PMIC is implemented  */
+	vdd10-supply = <&reg_dummy>;
+	vdd33-supply = <&reg_dummy>;
+
+	status = "okay";
+};
+
+&usb32drd {
+	clocks = <&cmu_hsi0 CLK_MOUT_HSI0_NOC>, <&cmu_hsi0 CLK_MOUT_HSI0_USB32DRD>;
+	clock-names = "phy", "ref";
+	/*
+	 * HS-only for the first USB bring-up: the SS USBDP combo PHY (usbdp_phy,
+	 * with its RAM-mode SRAM firmware load) is left unwired so dwc3 requests
+	 * only the eUSB2 HS PHY. An ACM debug console is USB2, so USB3 is not
+	 * needed, and dropping it removes a whole probe path from the variables.
+	 * Re-add "samsung,usbdp-phy = <&usbdp_phy>;" and the usb3-phy below for SS.
+	 */
+	status = "okay";
+};
+
+/ {
+	/* Synopsys USBDP combo PHY, booted by the DRD PHY's PIPE3 instance */
+	usbdp_phy: phy@10ad0000 {
+		compatible = "samsung,exynos2200-usbdp-phy";
+		reg = <0x0 0x10ad0000 0x0 0x1000>, <0x0 0x10ae0000 0x0 0x1000>;
+		reg-names = "ctrl", "tca";
+		samsung,pmu-syscon = <&pmu_system_controller>;
+		samsung,cmu-hsi0 = <&cmu_hsi0>;
+	};
+};
+
+&usb_dwc3 {
+	/*
+	 * Forced peripheral for the first bring-up. b0s runs dr_mode="otg" with a
+	 * usb-role-switch driven by the max77705 Type-C PD firmware; until that
+	 * driver is up the role is undetermined and nothing enumerates. Pinning
+	 * dr_mode="peripheral" (no role-switch) makes dwc3 a gadget the moment it
+	 * probes, independent of the PMIC/Type-C stack. The eUSB2 link init already
+	 * force-sets BVALID/VBUSVALID in the PHY, so the gadget pulls up D+ and the
+	 * host enumerates on cable connect. maximum-speed caps it at USB2 (HS PHY
+	 * only). The port/endpoint below is kept only so the Type-C connector graph
+	 * still resolves; with no usb-role-switch, dwc3 ignores it.
+	 */
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	phys = <&usb32drd 0>;
+	phy-names = "usb2-phy";
+	snps,dis_u2_susphy_quirk;
+
+	port {
+		usb_dwc3_hs: endpoint {
+			remote-endpoint = <&max77705_typec_hs>;
+		};
+	};
+};
+
+&usb_hsphy {
+	/* TODO: Replace these once PMIC is implemented  */
+	vdda12-supply = <&reg_dummy>;
+	vdd-supply = <&reg_dummy>;
+
+	status = "okay";
+};
+
+&xtcxo {
+	clock-frequency = <76800000>;
+};
+
+/*
+ * PSCI through Samsung's EL2 hypervisor, as the stock kernel does. Either way CPU_SUSPEND to
+ * the power-down state returns success at once (demoted to standby by the firmware), which
+ * cpuidle counts as rejected: Samsung's own idle driver prepares something first. Open.
+ */
+/*
+ * Until a core really powers down, the power-down state is worse than useless: every entry
+ * comes back at once and the idle loop retries it ~58000 times a second per core instead of
+ * sleeping in WFI (CPU clusters 4-6 C hotter when idle). WFI only for now.
+ */
+&little_cpu_sleep {
+	status = "disabled";
+};
+
+&big_cpu_sleep {
+	status = "disabled";
+};
+
+&prime_cpu_sleep {
+	status = "disabled";
+};
+
+&{/psci} {
+	method = "hvc";
+};
+
+/* PCIe channel 0: gen2 x1 to the BCM4389 Wi-Fi (HSI1 power domain, handled by the driver) */
+/ {
+	pcie@113b0000 {
+		compatible = "samsung,exynos2200-pcie";
+		reg = <0x0 0x113b0000 0x0 0x2000>, <0x0 0x113c0000 0x0 0x5000>,
+		      <0x0 0x113e0000 0x0 0x3000>, <0x0 0x113f0000 0x0 0xd000>,
+		      <0x0 0x11221050 0x0 0x10>, <0x0 0x11800000 0x0 0x381000>,
+		      <0x0 0x113d0000 0x0 0x5000>, <0x0 0x28000000 0x0 0x2000>;
+		reg-names = "app", "soc", "phy", "phyudbg", "sysreg", "dbi", "pcs", "config";
+		interrupts = <GIC_SPI 494 IRQ_TYPE_LEVEL_HIGH 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		device_type = "pci";
+		bus-range = <0x00 0xff>;
+		ranges = <0x82000000 0x0 0x20000000 0x0 0x20000000 0x0 0x8000000>;
+		num-lanes = <1>;
+		max-link-speed = <2>;
+		wlan-en-gpios = <&s2mps26 18 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+/*
+ * CPU thermal limits: the TMU is ACPM's (exynos2200-acpm-tmu reads it). Over 80 C the
+ * cluster's clock steps down; 105 C shuts down.
+ */
+/ {
+	acpm_tmu: thermal-sensor {
+		compatible = "samsung,exynos2200-acpm-tmu";
+		samsung,acpm-ipc = <&acpm_ipc>;
+		#thermal-sensor-cells = <1>;
+	};
+
+	thermal-zones {
+		big-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&acpm_tmu 0>;
+
+			trips {
+				big_alert: big-alert {
+					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				big-crit {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&big_alert>;
+					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+		mid-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&acpm_tmu 1>;
+
+			trips {
+				mid_alert: mid-alert {
+					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				mid-crit {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&mid_alert>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+		little-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&acpm_tmu 2>;
+
+			trips {
+				little_alert: little-alert {
+					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				little-crit {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&little_alert>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};
+
+/*
+ * Thermistors on the S2MPS25 GPADC (Samsung's battery DT: adc-temp 14, adc-chg-temp 4,
+ * adc-usb-temp 13), with Samsung's ADC-to-temperature tables (reversed: ADC descending).
+ */
+/ {
+	pmic_gpadc: adc {
+		compatible = "samsung,s2mps25-gpadc";
+		samsung,acpm-ipc = <&acpm_ipc>;
+		samsung,acpm-channel = <11>;
+		#io-channel-cells = <1>;
+	};
+
+	battery_therm: battery-thermistor {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pmic_gpadc 14>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = <(-20000) 3706
+			(-15000) 3601
+			(-10000) 3473
+			(-5000) 3324
+			0 3146
+			5000 2942
+			10000 2723
+			15000 2494
+			20000 2258
+			25000 2026
+			30000 1802
+			35000 1587
+			40000 1384
+			45000 1203
+			50000 1042
+			55000 896
+			60000 773
+			65000 663
+			70000 571
+			75000 489
+			80000 422
+			85000 367
+			90000 318>;
+	};
+
+	charger_therm: charger-thermistor {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pmic_gpadc 4>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = <(-20000) 3486
+			(-15000) 3410
+			(-10000) 3276
+			(-5000) 3111
+			0 2928
+			5000 2716
+			10000 2491
+			15000 2213
+			20000 1960
+			25000 1752
+			30000 1560
+			35000 1372
+			40000 1191
+			45000 1009
+			50000 865
+			55000 730
+			60000 590
+			65000 498
+			70000 413
+			75000 344
+			80000 285
+			85000 232
+			90000 198>;
+	};
+
+	usb_therm: usb-thermistor {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pmic_gpadc 13>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table = <(-20000) 3636
+			(-15000) 3527
+			(-10000) 3408
+			(-5000) 3252
+			0 3087
+			5000 2887
+			10000 2679
+			15000 2443
+			20000 2208
+			25000 1974
+			30000 1756
+			35000 1547
+			40000 1353
+			45000 1169
+			50000 1001
+			55000 860
+			60000 730
+			65000 621
+			70000 530
+			75000 443
+			80000 365
+			85000 298
+			90000 249>;
+	};
+};
+
+&{/thermal-zones} {
+	battery-thermal {
+		polling-delay-passive = <0>;
+		polling-delay = <5000>;
+		thermal-sensors = <&battery_therm>;
+
+	};
+
+	charger-thermal {
+		polling-delay-passive = <0>;
+		polling-delay = <5000>;
+		thermal-sensors = <&charger_therm>;
+
+	};
+
+	usb-thermal {
+		polling-delay-passive = <0>;
+		polling-delay = <5000>;
+		thermal-sensors = <&usb_therm>;
+
+	};
+};
+
+/*
+ * Bluetooth: BCM4389 on UART1 (PERIC1 "UART_BT", 4-wire). BT_REG_ON is S2MPS26 GPIO 17,
+ * BT_WAKE gpc8-1, host wake gpa0-3 (Samsung's bcm43xx node).
+ */
+&{/soc@0} {
+	serial_1: serial@10840000 {
+		compatible = "samsung,exynos2200-uart", "google,gs101-uart";
+		reg = <0x10840000 0x100>;
+		clocks = <&cmu_peric1 CLK_MOUT_PERIC1_NOC_USER>,
+			 <&cmu_peric1 CLK_DOUT_PERIC1_UART_BT>;
+		clock-names = "uart", "clk_uart_baud0";
+		interrupts = <GIC_SPI 674 IRQ_TYPE_LEVEL_HIGH 0>;
+		pinctrl-0 = <&uart1_bus>;
+		pinctrl-names = "default";
+		samsung,uart-fifosize = <256>;
+		samsung,usi-v2-reset;
+
+		bluetooth {
+			compatible = "brcm,bcm4345c5";
+			shutdown-gpios = <&s2mps26 17 GPIO_ACTIVE_HIGH>;
+			device-wakeup-gpios = <&gpc8 1 GPIO_ACTIVE_HIGH>;
+			interrupt-parent = <&gpa0>;
+			interrupts = <3 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wakeup";
+			max-speed = <115200>;
+		};
+	};
+};
+
+/ {
+	/*
+	 * DP AUX to the plug (Samsung's dp,aux_sw_oe / dp,sbu_sw_sel): S2MPS26 GPIO 0 enables
+	 * (active low), GPIO 1 picks the CC side.
+	 */
+	dp-aux-switch {
+		compatible = "gpio-sbu-mux";
+		enable-gpios = <&s2mps26 0 GPIO_ACTIVE_LOW>;
+		select-gpios = <&s2mps26 1 GPIO_ACTIVE_HIGH>;
+		mode-switch;
+		orientation-switch;
+
+		port {
+			dp_aux_switch_in: endpoint {
+				remote-endpoint = <&max77705_typec_sbu>;
+			};
+		};
+	};
+};
+
+/* DisplayPort link (HSI0) and the USBDP combo PHY in DP mode: bring-up test driver */
+&{/soc@0} {
+	displayport@10a80000 {
+		compatible = "samsung,exynos2200-dp";
+		reg = <0x10a80000 0x7000>, <0x10ad0000 0x1000>, <0x10ae0000 0x1000>;
+		reg-names = "link", "phy", "tca";
+		interrupts = <GIC_SPI 479 IRQ_TYPE_LEVEL_HIGH 0>;
+		clocks = <&cmu_hsi0 CLK_MOUT_CLKCMU_HSI0_DPOSC_USER>;
+		clock-names = "osc";
+		samsung,pmu-syscon = <&pmu_system_controller>;
+	};
+};
+
+/*
+ * r0s overrides: the b0s-specific or r0s-absent hardware stays off. The
+ * console and the desktop run on the S-Boot simple-framebuffer (simpledrm),
+ * not on the DECON/DSIM KMS.
+ */
+&{/soc@0/display-controller@19f00000} {
+	status = "disabled";
+};
+
+&{/soc@0/dsi@19eb0000} {
+	status = "disabled";
+};
+
+/* r0s Wi-Fi is Qualcomm QCA6490 (ath11k over PCIe), not the b0s BCM4389 */
+&{/pcie@113b0000} {
+	status = "disabled";
+};
+
+/* r0s touchscreen: STM FTS2BA61Y on SPI2, confirmed from the stock r0s DT
+ * (compatible stm,stm_ts_spi, firmware tsp_stm/fts2ba61y_r0.bin, irq gpa1-2,
+ * cs gpp2-3, rails tsp_io=ldo28m / tsp_avdd=ldo17s) - same IC as b0s.
+ * Enabled: SPI2 (usi2) + touchscreen@0 drive the stm-fts-spi driver. */
+&usi2 {
+	status = "okay";
+};
+
+/* r0s Bluetooth is part of the QCA6490 combo, not the b0s BCM4345 on UART1 */
+&serial_1 {
+	/delete-node/ bluetooth;
+};
