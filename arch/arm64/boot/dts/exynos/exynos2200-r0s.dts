@@ -1340,7 +1340,20 @@
 	status = "okay";
 };
 
-/* r0s Bluetooth is part of the QCA6490 combo, not the b0s BCM4345 on UART1 */
+/*
+ * r0s Bluetooth is the QCA6490's (WCN6855 family, hci_qca) on the same UART1, not the b0s BCM:
+ * Samsung's bt_qca6490 node has BT_EN on S2MPS26 GPIO 17 and turns vreg_wlan on with it.
+ * BT_WAKE (gpc8-1) and HOST_WAKE (gpa0-3) stay unused: hci_qca puts the chip in in-band sleep.
+ * The address is in /efs/bluetooth/bt_addr; without local-bd-address hci0 comes up
+ * unconfigured until userspace gives it one (btmgmt public-addr).
+ */
 &serial_1 {
 	/delete-node/ bluetooth;
+
+	bluetooth {
+		compatible = "qcom,wcn6855-bt";
+		enable-gpios = <&s2mps26 17 GPIO_ACTIVE_HIGH>;
+		vddio-supply = <&vreg_wlan>;
+		max-speed = <3000000>;
+	};
 };
