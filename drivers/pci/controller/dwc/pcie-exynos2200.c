@@ -4,8 +4,10 @@
  *
  * DesignWare core with Samsung's glue ("ELBI"), a Samsung PHY (PMA + PCS) and the HSI1 power
  * domain. The power-on, PHY and link sequences follow Samsung's pcie-exynos-rc.c and
- * pcie-exynosS5E9925-rc-cal.c (channel 0, chip revision 1, Broadcom endpoint). L1 substates and
- * the "IA" sequencer that handles them are not used.
+ * pcie-exynosS5E9925-rc-cal.c (channel 0, chip revision 1). The PHY and PCS take a few
+ * endpoint-specific values: Broadcom (BCM4389, S22 Ultra) by default, Qualcomm (QCA6490, S22)
+ * with "samsung,qcom-endpoint" (Samsung's ep-device-type EP_QC_WIFI). L1 substates and the "IA"
+ * sequencer that handles them are not used.
  */
 
 #include <linux/arm-smccc.h>
@@ -17,6 +19,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
 
 #include "pcie-designware.h"
 
@@ -63,6 +66,8 @@ struct exynos2200_pcie {
 	void __iomem *elbi, *soc, *phy, *udbg, *pcs, *sysreg;
 	void __iomem *pmu, *cmu, *gpf;
 	struct gpio_desc *wlan_en;
+	struct regulator *wlan_supply;
+	bool qcom_ep;
 };
 
 #define to_e22(x)	dev_get_drvdata((x)->dev)
@@ -140,12 +145,16 @@ static const u16 pma_tbl1[][2] = {
 	{0x1448, 0x10},
 };
 
-static const u32 pcs_tbl[][2] = {
+static const u32 pcs_tbl0[][2] = {
 	{0x154, 0x000700dd}, {0x190, 0x100b0604}, {0x150, 0x000300d5}, {0x100, 0x16400000},
 	{0x104, 0x08600000}, {0x114, 0x18700000}, {0x178, 0x00000080}, {0x17c, 0x00000018},
 	{0x154, 0x000700d5}, {0x114, 0x18500000}, {0x124, 0x60700000}, {0x174, 0x00000007},
-	{0x178, 0x00000100}, {0x17c, 0x00000700}, {0x158, 0x000640a5}, {0x15c, 0x000640a5},
-	{0x154, 0x000700d5}, {0x110, 0x01600202},
+	{0x178, 0x00000100},
+};
+
+/* after the endpoint's timer 3 count (0x17c) */
+static const u32 pcs_tbl1[][2] = {
+	{0x158, 0x000640a5}, {0x15c, 0x000640a5}, {0x154, 0x000700d5},
 };
 
 static int e22_phy_init(struct exynos2200_pcie *ep)
@@ -185,13 +194,24 @@ static int e22_phy_init(struct exynos2200_pcie *ep)
 	rmw(ep->phy + 0x358, 0xff, 0x10);
 	for (i = 0; i < ARRAY_SIZE(pma_tbl1); i++)
 		writel(pma_tbl1[i][1], ep->phy + pma_tbl1[i][0]);
-	/* Broadcom endpoint */
-	rmw(ep->phy + 0x1b20, 0x7, 0x2);
-	rmw(ep->phy + 0x1340, 0x7, 0x3);
-	writel(0x3c, ep->phy + 0x2c);
+	if (ep->qcom_ep) {
+		writel(0x1, ep->phy + 0x1818);
+		writel(0x8, ep->phy + 0x1808);
+	} else {
+		rmw(ep->phy + 0x1b20, 0x7, 0x2);
+		rmw(ep->phy + 0x1340, 0x7, 0x3);
+		writel(0x3c, ep->phy + 0x2c);
+	}
 	writel(0x2, ep->phy + 0x580);
-	for (i = 0; i < ARRAY_SIZE(pcs_tbl); i++)
-		writel(pcs_tbl[i][1], ep->pcs + pcs_tbl[i][0]);
+	if (ep->qcom_ep)
+		writel(0x2, ep->phy + 0x1b1c);
+	for (i = 0; i < ARRAY_SIZE(pcs_tbl0); i++)
+		writel(pcs_tbl0[i][1], ep->pcs + pcs_tbl0[i][0]);
+	writel(ep->qcom_ep ? 0x10 : 0x700, ep->pcs + 0x17c);
+	for (i = 0; i < ARRAY_SIZE(pcs_tbl1); i++)
+		writel(pcs_tbl1[i][1], ep->pcs + pcs_tbl1[i][0]);
+	if (!ep->qcom_ep)
+		writel(0x01600202, ep->pcs + 0x110);
 
 	writel(1, ep->elbi + ELBI_PMA_RST1);
 	udelay(10);
@@ -235,13 +255,27 @@ static int e22_host_init(struct dw_pcie_rp *pp)
 	struct exynos2200_pcie *ep = to_e22(pci);
 	int ret;
 
+	/*
+	 * The S22's QCA6490 has its own supply switch (Samsung's "vreg_wlan", shared with the
+	 * Bluetooth half), on before WLAN_EN as in Samsung's cnss2 (1 ms after it settles).
+	 */
+	if (ep->wlan_supply) {
+		ret = regulator_enable(ep->wlan_supply);
+		if (ret)
+			return dev_err_probe(pci->dev, ret, "wlan supply\n");
+		usleep_range(1000, 1100);
+	}
 	if (ep->wlan_en) {
 		gpiod_set_value_cansleep(ep->wlan_en, 1);
 		msleep(200);		/* Samsung's WIFI_TURNON_DELAY */
 	}
 	ret = e22_power_on(ep);
-	if (ret)
+	if (ret) {
+		gpiod_set_value_cansleep(ep->wlan_en, 0);
+		if (ep->wlan_supply)
+			regulator_disable(ep->wlan_supply);
 		return ret;
+	}
 	e22_phy_init(ep);
 
 	writel(0, ep->elbi + ELBI_QCH);
@@ -249,6 +283,8 @@ static int e22_host_init(struct dw_pcie_rp *pp)
 	rmw(ep->pmu + PMU_PHY_CTRL1, BIT(5), 0);
 	rmw(ep->pmu + PMU_PHY_CTRL1, BIT(5), BIT(5));
 
+	if (ep->qcom_ep)
+		usleep_range(10000, 12000);	/* Samsung's EP_QC_WIFI wait before PERST# */
 	rmw(ep->gpf + 0x4, 0, BIT(1));		/* PERST# high */
 	msleep(21);
 	rmw(ep->elbi + ELBI_EXIT_L1, 0, 0x11);
@@ -377,6 +413,14 @@ static int exynos2200_pcie_probe(struct platform_device *pdev)
 	ep->wlan_en = devm_gpiod_get_optional(dev, "wlan-en", GPIOD_OUT_LOW);
 	if (IS_ERR(ep->wlan_en))
 		return dev_err_probe(dev, PTR_ERR(ep->wlan_en), "wlan-en\n");
+	ep->wlan_supply = devm_regulator_get_optional(dev, "wlan");
+	if (IS_ERR(ep->wlan_supply)) {
+		if (PTR_ERR(ep->wlan_supply) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(ep->wlan_supply), "wlan supply\n");
+		ep->wlan_supply = NULL;
+	}
+	ep->qcom_ep = of_property_read_bool(dev->of_node, "samsung,qcom-endpoint");
+	dev_info(dev, "%s endpoint\n", ep->qcom_ep ? "Qualcomm" : "Broadcom");
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
