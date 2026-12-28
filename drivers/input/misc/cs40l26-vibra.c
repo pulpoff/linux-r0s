@@ -151,6 +151,7 @@
 #define CS40L26_STATE_ATTEMPTS		5
 #define CS40L26_SHUTDOWN_ATTEMPTS	10
 #define CS40L26_IDLE_MS			2000	/* stock's autosuspend delay */
+#define CS40L26_STABLE_TRIES		5
 #define CS40L26_MAX_EFFECTS		16
 
 /*
@@ -258,6 +259,7 @@ struct cs40l26 {
 	unsigned int devid, revid;
 	struct cs40l26_effect effects[CS40L26_MAX_EFFECTS];
 	bool awake;			/* PREVENT_HIBERNATE sent */
+	bool waking;			/* sending it: a NAK now is the chip waking */
 	bool playing;
 	bool error;
 	ktime_t req_t, start_t;		/* the playing effect: requested, started */
@@ -273,10 +275,23 @@ struct cs40l26 {
 	unsigned int q_base, q_len, q_rd;	/* the firmware's message queue, read once */
 	unsigned int slot_hz, slot_level, slot_units, timeout_ms, invert;	/* what the chip holds */
 	struct {			/* host-side counters (sysfs stats), lockless */
-		unsigned long starts, retries, polls, wakes, lat_sum_us, lat_min_us, lat_max_us;
+		unsigned long starts, retries, polls, wakes, wake_retries, lat_sum_us, lat_min_us, lat_max_us;
 		u32 lat[CS40L26_LAT_RING];
 	} st;
 };
+
+/*
+ * A retried transfer: a NAK or a bus error. While PREVENT_HIBERNATE is sent the chip may be
+ * hibernating, and NAKs the transfers until it is awake (stock retries them, cs40l26.c:79-140):
+ * those are counted apart.
+ */
+static void cs40l26_retried(struct cs40l26 *h)
+{
+	if (h->waking)
+		WRITE_ONCE(h->st.wake_retries, h->st.wake_retries + 1);
+	else
+		WRITE_ONCE(h->st.retries, h->st.retries + 1);
+}
 
 static int cs40l26_read(struct cs40l26 *h, unsigned int reg, unsigned int *val)
 {
@@ -286,7 +301,7 @@ static int cs40l26_read(struct cs40l26 *h, unsigned int reg, unsigned int *val)
 		ret = regmap_read(h->regmap, reg, val);
 		if (!ret)
 			return 0;
-		WRITE_ONCE(h->st.retries, h->st.retries + 1);
+		cs40l26_retried(h);
 		usleep_range(CS40L26_RETRY_US, CS40L26_RETRY_US + 100);
 	}
 
@@ -302,7 +317,7 @@ static int cs40l26_write(struct cs40l26 *h, unsigned int reg, unsigned int val)
 		ret = regmap_write(h->regmap, reg, val);
 		if (!ret)
 			return 0;
-		WRITE_ONCE(h->st.retries, h->st.retries + 1);
+		cs40l26_retried(h);
 		usleep_range(CS40L26_RETRY_US, CS40L26_RETRY_US + 100);
 	}
 
@@ -322,6 +337,52 @@ static int cs40l26_update(struct cs40l26 *h, unsigned int reg, unsigned int mask
 	val = (old & ~mask) | (val & mask);
 	if (out)
 		*out = val;
+	return val == old ? 0 : cs40l26_write(h, reg, val);
+}
+
+/*
+ * Before PREVENT_HIBERNATE the ROM hibernates on its own timer, whatever the bus does, and a
+ * read it drops into hibernation during can come back with the rest of its bits 1: the chip
+ * lets SDA go, and in a read only the host ACKs, so i2c-algo-bit cannot see it (haptics3u's
+ * soaks: TST_DAC_MSM_CONFIG 0x01330000 read once as 0x013303ff, HALO_STATE 2 as 0x00003fff,
+ * the next transfer NAKed). A NAK is an error and is retried. At this bus's speed a read takes
+ * about 4 ms, so the probe reads each register until two reads in a row agree, and writes
+ * back only such a value. After an acknowledged PREVENT_HIBERNATE the chip stays awake.
+ */
+static int cs40l26_read_stable(struct cs40l26 *h, unsigned int reg, unsigned int *val)
+{
+	unsigned int a, b;
+	int ret, i;
+
+	ret = cs40l26_read(h, reg, &a);
+	for (i = 0; !ret && i < CS40L26_STABLE_TRIES; i++) {
+		ret = cs40l26_read(h, reg, &b);
+		if (ret)
+			break;
+		if (a == b) {
+			*val = a;
+			return 0;
+		}
+		dev_warn(h->dev, "0x%x read 0x%08x, then 0x%08x\n", reg, a, b);
+		a = b;
+	}
+	if (!ret) {
+		dev_err(h->dev, "0x%x: no two reads in a row agree\n", reg);
+		ret = -EIO;
+	}
+	return ret;
+}
+
+static int cs40l26_update_stable(struct cs40l26 *h, unsigned int reg, unsigned int mask,
+				 unsigned int val)
+{
+	unsigned int old;
+	int ret;
+
+	ret = cs40l26_read_stable(h, reg, &old);
+	if (ret)
+		return ret;
+	val = (old & ~mask) | (val & mask);
 	return val == old ? 0 : cs40l26_write(h, reg, val);
 }
 
@@ -427,7 +488,9 @@ static int cs40l26_pre_config(struct cs40l26 *h)
 	unsigned int val, lower, upper, timeout_ms, state;
 	int ret, i;
 
+	h->waking = true;
 	ret = cs40l26_prevent_hibernate(h, CS40L26_A1_PM_CUR_STATE);
+	h->waking = false;
 	if (ret)
 		return ret;
 	h->awake = true;
@@ -642,7 +705,7 @@ static int cs40l26_raw_read(struct cs40l26 *h, unsigned int reg, u8 *buf, size_t
 		ret = regmap_raw_read(h->regmap, reg, buf, len);
 		if (!ret)
 			return 0;
-		WRITE_ONCE(h->st.retries, h->st.retries + 1);
+		cs40l26_retried(h);
 		usleep_range(CS40L26_RETRY_US, CS40L26_RETRY_US + 100);
 	}
 	dev_err(h->dev, "no answer reading %zu bytes at 0x%x: %d\n", len, reg, ret);
@@ -1178,7 +1241,9 @@ static int cs40l26_wake(struct cs40l26 *h)
 	cancel_delayed_work(&h->idle_work);
 	if (h->awake)
 		return 0;
+	h->waking = true;
 	ret = cs40l26_prevent_hibernate(h, h->state_reg);
+	h->waking = false;
 	if (!ret) {
 		h->awake = true;
 		WRITE_ONCE(h->st.wakes, h->st.wakes + 1);
@@ -1539,8 +1604,9 @@ static DEVICE_ATTR_RO(firmware_mode);
 
 /*
  * Host-side counters, for bus tests: effects started, I2C transfers retried (a NAK or a bus
- * error each), mailbox polls before the DSP's ack, wakes from hibernation, and the time from
- * the play request to the trigger written.
+ * error each) other than while waking the chip, mailbox polls before the DSP's ack, wakes
+ * from hibernation, the transfers retried while waking it, and the time from the play
+ * request to the trigger written.
  */
 static ssize_t stats_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -1548,8 +1614,9 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 	unsigned long n = READ_ONCE(h->st.starts);
 
 	return sysfs_emit(buf,
-			  "starts %lu retries %lu polls %lu wakes %lu latency_us min %lu avg %lu max %lu\n",
+			  "starts %lu retries %lu polls %lu wakes %lu wake_retries %lu latency_us min %lu avg %lu max %lu\n",
 			  n, READ_ONCE(h->st.retries), READ_ONCE(h->st.polls), READ_ONCE(h->st.wakes),
+			  READ_ONCE(h->st.wake_retries),
 			  READ_ONCE(h->st.lat_min_us), n ? READ_ONCE(h->st.lat_sum_us) / n : 0,
 			  READ_ONCE(h->st.lat_max_us));
 }
@@ -1678,10 +1745,10 @@ static int cs40l26_probe(struct i2c_client *client)
 	}
 	usleep_range(CS40L26_CONTROL_PORT_READY_US, CS40L26_CONTROL_PORT_READY_US + 100);
 
-	ret = cs40l26_read(h, CS40L26_DEVID, &h->devid);
+	ret = cs40l26_read_stable(h, CS40L26_DEVID, &h->devid);
 	if (ret)
 		return dev_err_probe(dev, ret, "no answer\n");
-	ret = cs40l26_read(h, CS40L26_REVID, &h->revid);
+	ret = cs40l26_read_stable(h, CS40L26_REVID, &h->revid);
 	if (ret)
 		return ret;
 	h->devid &= CS40L26_DEVID_MASK;
@@ -1695,7 +1762,7 @@ static int cs40l26_probe(struct i2c_client *client)
 	if (h->revid != 0xa1 && h->revid != 0xb0)
 		return dev_err_probe(dev, -ENODEV, "revision 0x%02x\n", h->revid);
 
-	ret = cs40l26_read(h, CS40L26_BST_IPK_CTL, &val);
+	ret = cs40l26_read_stable(h, CS40L26_BST_IPK_CTL, &val);
 	if (ret)
 		return ret;
 	if (val > CS40L26_BST_IPK_STOCK)
@@ -1721,13 +1788,13 @@ static int cs40l26_probe(struct i2c_client *client)
 			break;
 		usleep_range(CS40L26_RETRY_US, CS40L26_RETRY_US + 100);
 	}
-	ret = cs40l26_read(h, CS40L26_XM_FW_ID, &id);
+	ret = cs40l26_read_stable(h, CS40L26_XM_FW_ID, &id);
 	if (!ret)
-		ret = cs40l26_read(h, CS40L26_XM_FW_REV, &rev);
+		ret = cs40l26_read_stable(h, CS40L26_XM_FW_REV, &rev);
 	if (!ret)
-		ret = cs40l26_read(h, CS40L26_REFCLK_INPUT, &refclk);
+		ret = cs40l26_read_stable(h, CS40L26_REFCLK_INPUT, &refclk);
 	if (!ret)
-		ret = cs40l26_read(h, CS40L26_TST_DAC_MSM_CONFIG, &dac);
+		ret = cs40l26_read_stable(h, CS40L26_TST_DAC_MSM_CONFIG, &dac);
 	if (ret)
 		return ret;
 	dev_info(dev, "%s: HALO state %u after %d reads (first %u), firmware ID 0x%06x rev 0x%06x, REFCLK_INPUT 0x%x, TST_DAC_MSM_CONFIG 0x%08x\n",
@@ -1760,15 +1827,15 @@ static int cs40l26_probe(struct i2c_client *client)
 				     id, rev);
 
 	/* the stock probe's writes before any effect (cs40l26.c:5953-5980) */
-	ret = cs40l26_update(h, CS40L26_REFCLK_INPUT, CS40L26_PLL_REFCLK_OPEN_LOOP,
-			     CS40L26_PLL_REFCLK_OPEN_LOOP, NULL);
+	ret = cs40l26_update_stable(h, CS40L26_REFCLK_INPUT, CS40L26_PLL_REFCLK_OPEN_LOOP,
+				    CS40L26_PLL_REFCLK_OPEN_LOOP);
 	if (!ret)
 		ret = cs40l26_write(h, CS40L26_A1_EVENT_MAP_1, CS40L26_EVENT_MAP_GPI_DISABLE);
 	if (!ret)
 		ret = cs40l26_write(h, CS40L26_A1_EVENT_MAP_2, CS40L26_EVENT_MAP_GPI_DISABLE);
 	if (!ret)
-		ret = cs40l26_update(h, CS40L26_TST_DAC_MSM_CONFIG, CS40L26_SPK_DEFAULT_HIZ,
-				     CS40L26_SPK_DEFAULT_HIZ, NULL);
+		ret = cs40l26_update_stable(h, CS40L26_TST_DAC_MSM_CONFIG, CS40L26_SPK_DEFAULT_HIZ,
+					    CS40L26_SPK_DEFAULT_HIZ);
 	if (ret)
 		return ret;
 
