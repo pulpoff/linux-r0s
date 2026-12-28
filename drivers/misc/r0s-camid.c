@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * r0s-camid: power one Galaxy S22 (r0s) camera sensor up in stock's order, read
+ * its chip ID over I2C, and power it down again in stock's order.
+ *
+ * Everything comes from the DT node, written from stock's sensor module node
+ * (camera/vendor/mcd/rsv/s5e9925-r0s_camera.dtsi and module_*.dtsi of Samsung's
+ * s5e9925 kernel; the live stock DT agrees):
+ *
+ *   i2c-bus            the sensor's I2C bus
+ *   vibeos,i2c-addr    the sensor's address
+ *   vibeos,supplies    supply names; each has a <name>-supply phandle, and
+ *   vibeos,supply-microvolt  the voltage stock gives it: a supply that is set
+ *                      to anything else is not switched on (refused)
+ *   reset-gpios        the reset line; "reset:1/0" drives it high/low (raw
+ *                      level, as stock's PIN_OUTPUT, setup-is-module.c:313-320)
+ *   clocks, vibeos,mclk-hz  the sensor clock and its rate; "mclk:on" refuses a
+ *                      rate the clock cannot give exactly
+ *   vibeos,pin-gpios, vibeos,pin-names   the pins whose function, pull and drive
+ *                      the "pins:NAME" steps set: stock's pin states (the MCLK
+ *                      pin's, the I2C bus pins' on_i2c / off_i2c)
+ *   vibeos,pinconf-names, vibeos,pinconf-N   named sets of <pin func pud drv>,
+ *                      written in that order through the pin controller's own
+ *                      driver (pinctrl_gpio_set_config(), the Samsung driver's
+ *                      PINCFG_TYPE_FUNC/PUD/DRV, under its bank lock). Not pinctrl
+ *                      states: the Samsung driver only knows the pin functions of
+ *                      the boot DT, so an overlay cannot add a function state.
+ *   vibeos,power-on, vibeos,power-on-delay-us     the steps and the delay after
+ *   vibeos,power-off, vibeos,power-off-delay-us   each, as stock's sequences
+ *                      (step kinds: supply:NAME, reset:1|0, pins:NAME, mclk:on|off)
+ *   vibeos,id-regs     <address bytes> pairs read after power-on, each tried up
+ *                      to 5 times 10 ms apart (stock sensor_cis_check_rev(),
+ *                      cis/is-cis.c:274-311)
+ *
+ * Probe only collects these and logs the plan: it switches nothing. Writing 1
+ * to the "run" attribute runs power-on, the ID reads and power-off once; the
+ * "result" attribute and the log say what came back. If a power-on step fails,
+ * power-off runs for what was switched on. Every step is bounded: regulator
+ * enables wait their enable time, the I2C transfers time out in the bus driver,
+ * the clock gate polls at most 100 us.
+ */
+
+#include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
+#include <linux/gpio/driver.h>
+#include <linux/i2c.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/pinctrl/consumer.h>
+#include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+
+#define CAMID_MAX_SUPPLIES	12
+#define CAMID_MAX_STEPS		24
+#define CAMID_MAX_IDREGS	4
+#define CAMID_ID_TRIES		5
+#define CAMID_MAX_PINS		4
+#define CAMID_MAX_PINCONFS	6
+#define CAMID_MAX_PINCFG	4
+
+/* drivers/pinctrl/samsung/pinctrl-samsung.h: enum pincfg_type, PINCFG_PACK() */
+#define SAMSUNG_PINCFG_TYPE_FUNC	0
+#define SAMSUNG_PINCFG_TYPE_DAT		1
+#define SAMSUNG_PINCFG_TYPE_PUD		2
+#define SAMSUNG_PINCFG_TYPE_DRV		3
+#define SAMSUNG_PINCFG_PACK(t, v)	(((unsigned long)(v) << 8) | (t))
+
+enum camid_kind { ST_SUPPLY, ST_RESET, ST_PINS, ST_MCLK };
+
+struct camid_pincfg {
+	u32 pin, func, pud, drv;
+};
+
+struct camid_pinconf {
+	const char *name;
+	int n;
+	struct camid_pincfg cfg[CAMID_MAX_PINCFG];
+};
+
+struct camid_step {
+	enum camid_kind kind;
+	const char *text;
+	int arg;			/* supply or pinconf index, or 1 (on/high) / 0 (off/low) */
+	u32 delay_us;
+};
+
+struct camid {
+	struct device *dev;
+	struct mutex lock;
+	const char *label;
+	struct i2c_adapter *adap;
+	u16 addr;
+	int npins, npinconf;
+	struct gpio_desc *pin[CAMID_MAX_PINS];
+	const char *pin_name[CAMID_MAX_PINS];
+	struct camid_pinconf pinconf[CAMID_MAX_PINCONFS];
+	int nsup;
+	const char *sup_name[CAMID_MAX_SUPPLIES];
+	struct regulator *sup[CAMID_MAX_SUPPLIES];
+	u32 sup_uv[CAMID_MAX_SUPPLIES];
+	bool sup_on[CAMID_MAX_SUPPLIES];
+	struct gpio_desc *reset;
+	struct clk *mclk;
+	u32 mclk_hz;
+	bool mclk_on, reset_set;
+	bool pins_set[CAMID_MAX_PINCONFS];
+	int non, noff;
+	struct camid_step on[CAMID_MAX_STEPS], off[CAMID_MAX_STEPS];
+	int nid;
+	u32 id_reg[CAMID_MAX_IDREGS], id_len[CAMID_MAX_IDREGS];
+	char result[192];
+};
+
+static void camid_delay(u32 us)
+{
+	if (!us)
+		return;
+	if (us < 1000)
+		udelay(us);
+	else
+		usleep_range(us, us + 100);
+}
+
+static int camid_supply_index(struct camid *c, const char *name)
+{
+	int i;
+
+	for (i = 0; i < c->nsup; i++)
+		if (!strcmp(c->sup_name[i], name))
+			return i;
+	return -ENOENT;
+}
+
+static int camid_pinconf_index(struct camid *c, const char *name)
+{
+	int i;
+
+	for (i = 0; i < c->npinconf; i++)
+		if (!strcmp(c->pinconf[i].name, name))
+			return i;
+	return -ENOENT;
+}
+
+/* one pin's function, pull and drive, in that order, as a pinctrl state of the Samsung driver */
+static int camid_pin_set(struct camid *c, const struct camid_pincfg *p)
+{
+	static const u32 type[] = { SAMSUNG_PINCFG_TYPE_FUNC, SAMSUNG_PINCFG_TYPE_PUD,
+				    SAMSUNG_PINCFG_TYPE_DRV };
+	struct gpio_desc *d = c->pin[p->pin];
+	struct gpio_device *gdev = gpiod_to_gpio_device(d);
+	struct gpio_chip *gc = gpio_device_get_chip(gdev);
+	unsigned int off = desc_to_gpio(d) - gpio_device_get_base(gdev);
+	u32 val[] = { p->func, p->pud, p->drv }, now[3];
+	int i, ret;
+
+	for (i = 0; i < 3; i++) {
+		ret = pinctrl_gpio_set_config(gc, off, SAMSUNG_PINCFG_PACK(type[i], val[i]));
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < 3; i++) {
+		unsigned long cfg = SAMSUNG_PINCFG_PACK(type[i], 0);
+
+		ret = pinctrl_gpio_get_config(gc, off, &cfg);
+		now[i] = ret ? 0xff : cfg >> 8;
+	}
+	dev_info(c->dev, "  %s: func %u pud %u drv %u (reads %u %u %u)\n", c->pin_name[p->pin],
+		 p->func, p->pud, p->drv, now[0], now[1], now[2]);
+	return 0;
+}
+
+static int camid_pins(struct camid *c, int idx)
+{
+	struct camid_pinconf *pc = &c->pinconf[idx];
+	int i, ret;
+
+	for (i = 0; i < pc->n; i++) {
+		ret = camid_pin_set(c, &pc->cfg[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int camid_parse_pins(struct camid *c)
+{
+	struct device *dev = c->dev;
+	struct device_node *np = dev->of_node;
+	char prop[24];
+	int i, j, n;
+
+	n = gpiod_count(dev, "vibeos,pin");
+	if (n <= 0 || n > CAMID_MAX_PINS || of_property_count_strings(np, "vibeos,pin-names") != n)
+		return dev_err_probe(dev, -EINVAL, "vibeos,pin-gpios / vibeos,pin-names\n");
+	c->npins = n;
+	for (i = 0; i < n; i++) {
+		of_property_read_string_index(np, "vibeos,pin-names", i, &c->pin_name[i]);
+		c->pin[i] = devm_gpiod_get_index(dev, "vibeos,pin", i, GPIOD_ASIS);
+		if (IS_ERR(c->pin[i]))
+			return dev_err_probe(dev, PTR_ERR(c->pin[i]), "pin %s\n", c->pin_name[i]);
+	}
+	n = of_property_count_strings(np, "vibeos,pinconf-names");
+	if (n <= 0 || n > CAMID_MAX_PINCONFS)
+		return dev_err_probe(dev, -EINVAL, "vibeos,pinconf-names\n");
+	c->npinconf = n;
+	for (i = 0; i < n; i++) {
+		struct camid_pinconf *pc = &c->pinconf[i];
+		u32 v[4 * CAMID_MAX_PINCFG];
+		int cnt;
+
+		of_property_read_string_index(np, "vibeos,pinconf-names", i, &pc->name);
+		snprintf(prop, sizeof(prop), "vibeos,pinconf-%d", i);
+		cnt = of_property_count_u32_elems(np, prop);
+		if (cnt <= 0 || cnt % 4 || cnt > 4 * CAMID_MAX_PINCFG)
+			return dev_err_probe(dev, -EINVAL, "%s\n", prop);
+		of_property_read_u32_array(np, prop, v, cnt);
+		pc->n = cnt / 4;
+		for (j = 0; j < pc->n; j++) {
+			struct camid_pincfg *p = &pc->cfg[j];
+
+			p->pin = v[4 * j];
+			p->func = v[4 * j + 1];
+			p->pud = v[4 * j + 2];
+			p->drv = v[4 * j + 3];
+			/* 4-bit CON/PUD/DRV fields of the Exynos 2200 banks; func 0xf is EINT */
+			if (p->pin >= c->npins || p->func > 3 || p->pud > 3 || p->drv > 0xf)
+				return dev_err_probe(dev, -EINVAL, "%s[%d]\n", prop, j);
+		}
+	}
+	return 0;
+}
+
+static int camid_parse_steps(struct camid *c, const char *prop, const char *dprop,
+			     struct camid_step *steps, int *n, bool on)
+{
+	struct device *dev = c->dev;
+	struct device_node *np = dev->of_node;
+	int i, cnt, dcnt;
+
+	cnt = of_property_count_strings(np, prop);
+	dcnt = of_property_count_u32_elems(np, dprop);
+	if (cnt <= 0 || cnt > CAMID_MAX_STEPS || dcnt != cnt)
+		return dev_err_probe(dev, -EINVAL, "%s: %d steps, %s: %d delays\n",
+				     prop, cnt, dprop, dcnt);
+	for (i = 0; i < cnt; i++) {
+		struct camid_step *s = &steps[i];
+		const char *t, *arg;
+
+		of_property_read_string_index(np, prop, i, &t);
+		of_property_read_u32_index(np, dprop, i, &s->delay_us);
+		if (s->delay_us > 20000)
+			return dev_err_probe(dev, -EINVAL, "%s[%d]: delay %u us > 20 ms\n",
+					     prop, i, s->delay_us);
+		s->text = t;
+		arg = strchr(t, ':');
+		if (!arg)
+			return dev_err_probe(dev, -EINVAL, "%s[%d] '%s': no ':'\n", prop, i, t);
+		arg++;
+		if (!strncmp(t, "supply:", 7)) {
+			s->kind = ST_SUPPLY;
+			s->arg = camid_supply_index(c, arg);
+			if (s->arg < 0)
+				return dev_err_probe(dev, -EINVAL, "%s[%d]: no supply %s\n", prop, i, arg);
+		} else if (!strncmp(t, "mclk:", 5)) {
+			s->kind = ST_MCLK;
+			if (strcmp(arg, on ? "on" : "off"))
+				return dev_err_probe(dev, -EINVAL, "%s[%d] '%s': only '%s' here\n",
+						     prop, i, t, on ? "on" : "off");
+			s->arg = on;
+		} else if (!strncmp(t, "reset:", 6)) {
+			s->kind = ST_RESET;
+			if (strcmp(arg, "0") && strcmp(arg, "1"))
+				return dev_err_probe(dev, -EINVAL, "%s[%d] '%s'\n", prop, i, t);
+			s->arg = arg[0] == '1';
+		} else if (!strncmp(t, "pins:", 5)) {
+			s->kind = ST_PINS;
+			s->arg = camid_pinconf_index(c, arg);
+			if (s->arg < 0)
+				return dev_err_probe(dev, -EINVAL, "%s[%d]: no pinconf %s\n", prop, i, arg);
+		} else {
+			return dev_err_probe(dev, -EINVAL, "%s[%d] '%s': unknown step\n", prop, i, t);
+		}
+	}
+	*n = cnt;
+	return 0;
+}
+
+static int camid_step_on(struct camid *c, struct camid_step *s)
+{
+	struct device *dev = c->dev;
+	long rate;
+	int ret, uv;
+
+	switch (s->kind) {
+	case ST_SUPPLY:
+		uv = regulator_get_voltage(c->sup[s->arg]);
+		if (uv != c->sup_uv[s->arg]) {
+			dev_err(dev, "%s: %s is set to %d uV, stock's is %u uV: refused\n",
+				s->text, c->sup_name[s->arg], uv, c->sup_uv[s->arg]);
+			return -EINVAL;
+		}
+		ret = regulator_enable(c->sup[s->arg]);
+		if (ret)
+			return ret;
+		c->sup_on[s->arg] = true;
+		dev_info(dev, "%s: on at %d uV (enabled %d)\n", s->text, uv,
+			 regulator_is_enabled(c->sup[s->arg]));
+		return 0;
+	case ST_RESET:
+		ret = gpiod_direction_output_raw(c->reset, s->arg);
+		c->reset_set = true;
+		dev_info(dev, "%s: reset line %s (%d)\n", s->text, s->arg ? "high" : "low", ret);
+		return ret;
+	case ST_PINS:
+		dev_info(dev, "%s:\n", s->text);
+		c->pins_set[s->arg] = true;
+		return camid_pins(c, s->arg);
+	case ST_MCLK:
+		rate = clk_round_rate(c->mclk, c->mclk_hz);
+		if (rate != c->mclk_hz) {
+			dev_err(dev, "%s: the clock gives %ld Hz for %u Hz: refused\n",
+				s->text, rate, c->mclk_hz);
+			return -EINVAL;
+		}
+		ret = clk_set_rate(c->mclk, c->mclk_hz);
+		if (ret)
+			return ret;
+		ret = clk_prepare_enable(c->mclk);
+		if (ret)
+			return ret;
+		c->mclk_on = true;
+		dev_info(dev, "%s: %lu Hz\n", s->text, clk_get_rate(c->mclk));
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/*
+ * A power-off pin set is wanted when power-on wrote any pin it covers. The pins
+ * written by power-on are those of the pin sets its steps applied.
+ */
+static bool camid_off_pins_wanted(struct camid *c, int idx)
+{
+	struct camid_pinconf *off = &c->pinconf[idx];
+	int i, j, k;
+
+	for (i = 0; i < c->npinconf; i++) {
+		if (!c->pins_set[i])
+			continue;
+		for (j = 0; j < c->pinconf[i].n; j++)
+			for (k = 0; k < off->n; k++)
+				if (c->pinconf[i].cfg[j].pin == off->cfg[k].pin)
+					return true;
+	}
+	return false;
+}
+
+/* power-off step: only for what power-on switched */
+static void camid_step_off(struct camid *c, struct camid_step *s)
+{
+	struct device *dev = c->dev;
+	int ret;
+
+	switch (s->kind) {
+	case ST_SUPPLY:
+		if (!c->sup_on[s->arg])
+			return;
+		ret = regulator_disable(c->sup[s->arg]);
+		if (!ret)
+			c->sup_on[s->arg] = false;
+		dev_info(dev, "%s: off (%d, enabled %d)\n", s->text, ret,
+			 regulator_is_enabled(c->sup[s->arg]));
+		break;
+	case ST_RESET:
+		if (!c->reset_set)
+			return;
+		ret = gpiod_direction_output_raw(c->reset, s->arg);
+		dev_info(dev, "%s: reset line %s (%d)\n", s->text, s->arg ? "high" : "low", ret);
+		break;
+	case ST_PINS:
+		/* the off set of a pin group runs only if power-on set the group's on set */
+		if (!camid_off_pins_wanted(c, s->arg))
+			return;
+		dev_info(dev, "%s:\n", s->text);
+		ret = camid_pins(c, s->arg);
+		if (ret)
+			dev_err(dev, "%s failed (%d)\n", s->text, ret);
+		break;
+	case ST_MCLK:
+		if (!c->mclk_on)
+			return;
+		clk_disable_unprepare(c->mclk);
+		c->mclk_on = false;
+		dev_info(dev, "%s\n", s->text);
+		break;
+	}
+	camid_delay(s->delay_us);
+}
+
+static int camid_read(struct camid *c, u32 reg, u32 len, u32 *val)
+{
+	u8 a[2] = { reg >> 8, reg & 0xff }, d[4] = { 0 };
+	struct i2c_msg msg[2] = {
+		{ .addr = c->addr, .flags = 0, .len = 2, .buf = a },
+		{ .addr = c->addr, .flags = I2C_M_RD, .len = len, .buf = d },
+	};
+	int ret, i;
+
+	ret = i2c_transfer(c->adap, msg, 2);
+	if (ret != 2)
+		return ret < 0 ? ret : -EIO;
+	*val = 0;
+	for (i = 0; i < len; i++)
+		*val = (*val << 8) | d[i];
+	return 0;
+}
+
+static void camid_power_off(struct camid *c)
+{
+	int i;
+
+	for (i = 0; i < c->noff; i++)
+		camid_step_off(c, &c->off[i]);
+	c->reset_set = false;
+	memset(c->pins_set, 0, sizeof(c->pins_set));
+	for (i = 0; i < c->nsup; i++)
+		if (c->sup_on[i])
+			dev_err(c->dev, "%s still on after power-off: not in vibeos,power-off\n",
+				c->sup_name[i]);
+}
+
+static int camid_run(struct camid *c)
+{
+	struct device *dev = c->dev;
+	int i, t, ret = 0, len = 0;
+	u32 val;
+
+	dev_info(dev, "%s: power-on\n", c->label);
+	for (i = 0; i < c->non; i++) {
+		ret = camid_step_on(c, &c->on[i]);
+		if (ret) {
+			dev_err(dev, "%s: step %d '%s' failed (%d): power-off\n",
+				c->label, i, c->on[i].text, ret);
+			len = scnprintf(c->result, sizeof(c->result), "power-on step '%s' failed (%d)",
+					c->on[i].text, ret);
+			goto off;
+		}
+		camid_delay(c->on[i].delay_us);
+	}
+
+	len = scnprintf(c->result, sizeof(c->result), "%s @%#x:", c->label, c->addr);
+	for (i = 0; i < c->nid; i++) {
+		for (t = 1; t <= CAMID_ID_TRIES; t++) {
+			ret = camid_read(c, c->id_reg[i], c->id_len[i], &val);
+			if (!ret)
+				break;
+			if (t < CAMID_ID_TRIES)
+				usleep_range(10000, 10100);
+		}
+		if (ret) {
+			dev_err(dev, "%s: reg 0x%04x: no answer after %d tries (%d)\n",
+				c->label, c->id_reg[i], CAMID_ID_TRIES, ret);
+			len += scnprintf(c->result + len, sizeof(c->result) - len,
+					 " 0x%04x=no-answer(%d)", c->id_reg[i], ret);
+			break;
+		}
+		dev_info(dev, "%s: reg 0x%04x = 0x%0*x (try %d)\n", c->label, c->id_reg[i],
+			 2 * (int)c->id_len[i], val, t);
+		len += scnprintf(c->result + len, sizeof(c->result) - len, " 0x%04x=0x%0*x",
+				 c->id_reg[i], 2 * (int)c->id_len[i], val);
+	}
+off:
+	dev_info(dev, "%s: power-off\n", c->label);
+	camid_power_off(c);
+	dev_info(dev, "result: %s\n", c->result);
+	return ret;
+}
+
+static ssize_t run_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct camid *c = dev_get_drvdata(dev);
+	bool go;
+	int ret;
+
+	ret = kstrtobool(buf, &go);
+	if (ret)
+		return ret;
+	if (!go)
+		return count;
+	mutex_lock(&c->lock);
+	ret = camid_run(c);
+	mutex_unlock(&c->lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(run);
+
+static ssize_t result_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct camid *c = dev_get_drvdata(dev);
+	ssize_t n;
+
+	mutex_lock(&c->lock);
+	n = sysfs_emit(buf, "%s\n", c->result);
+	mutex_unlock(&c->lock);
+	return n;
+}
+static DEVICE_ATTR_RO(result);
+
+static struct attribute *camid_attrs[] = {
+	&dev_attr_run.attr,
+	&dev_attr_result.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(camid);
+
+static void camid_put_adapter(void *data)
+{
+	i2c_put_adapter(data);
+}
+
+static int camid_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *np = dev->of_node, *bus;
+	struct camid *c;
+	u32 addr, idr[2 * CAMID_MAX_IDREGS];
+	int i, n, ret;
+
+	c = devm_kzalloc(dev, sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return -ENOMEM;
+	c->dev = dev;
+	mutex_init(&c->lock);
+	if (of_property_read_string(np, "vibeos,name", &c->label))
+		c->label = dev_name(dev);
+	strscpy(c->result, "not run", sizeof(c->result));
+
+	bus = of_parse_phandle(np, "i2c-bus", 0);
+	if (!bus)
+		return dev_err_probe(dev, -EINVAL, "no i2c-bus\n");
+	c->adap = of_get_i2c_adapter_by_node(bus);
+	of_node_put(bus);
+	if (!c->adap)
+		return dev_err_probe(dev, -EPROBE_DEFER, "i2c bus not there yet\n");
+	ret = devm_add_action_or_reset(dev, camid_put_adapter, c->adap);
+	if (ret)
+		return ret;
+	if (of_property_read_u32(np, "vibeos,i2c-addr", &addr) || addr > 0x7f)
+		return dev_err_probe(dev, -EINVAL, "vibeos,i2c-addr\n");
+	c->addr = addr;
+
+	ret = camid_parse_pins(c);
+	if (ret)
+		return ret;
+
+	n = of_property_count_strings(np, "vibeos,supplies");
+	if (n <= 0 || n > CAMID_MAX_SUPPLIES ||
+	    of_property_count_u32_elems(np, "vibeos,supply-microvolt") != n)
+		return dev_err_probe(dev, -EINVAL, "vibeos,supplies / vibeos,supply-microvolt\n");
+	c->nsup = n;
+	for (i = 0; i < n; i++) {
+		of_property_read_string_index(np, "vibeos,supplies", i, &c->sup_name[i]);
+		of_property_read_u32_index(np, "vibeos,supply-microvolt", i, &c->sup_uv[i]);
+		c->sup[i] = devm_regulator_get(dev, c->sup_name[i]);
+		if (IS_ERR(c->sup[i]))
+			return dev_err_probe(dev, PTR_ERR(c->sup[i]), "supply %s\n", c->sup_name[i]);
+	}
+
+	c->reset = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
+	if (IS_ERR(c->reset))
+		return dev_err_probe(dev, PTR_ERR(c->reset), "reset-gpios\n");
+	c->mclk = devm_clk_get(dev, NULL);
+	if (IS_ERR(c->mclk))
+		return dev_err_probe(dev, PTR_ERR(c->mclk), "clock\n");
+	if (of_property_read_u32(np, "vibeos,mclk-hz", &c->mclk_hz) || !c->mclk_hz)
+		return dev_err_probe(dev, -EINVAL, "vibeos,mclk-hz\n");
+
+	n = of_property_count_u32_elems(np, "vibeos,id-regs");
+	if (n <= 0 || n % 2 || n > 2 * CAMID_MAX_IDREGS)
+		return dev_err_probe(dev, -EINVAL, "vibeos,id-regs\n");
+	of_property_read_u32_array(np, "vibeos,id-regs", idr, n);
+	c->nid = n / 2;
+	for (i = 0; i < c->nid; i++) {
+		c->id_reg[i] = idr[2 * i];
+		c->id_len[i] = idr[2 * i + 1];
+		if (c->id_reg[i] > 0xffff || c->id_len[i] < 1 || c->id_len[i] > 4)
+			return dev_err_probe(dev, -EINVAL, "vibeos,id-regs[%d]\n", i);
+	}
+
+	ret = camid_parse_steps(c, "vibeos,power-on", "vibeos,power-on-delay-us", c->on, &c->non, true);
+	if (ret)
+		return ret;
+	ret = camid_parse_steps(c, "vibeos,power-off", "vibeos,power-off-delay-us", c->off, &c->noff, false);
+	if (ret)
+		return ret;
+
+	dev_info(dev, "%s: sensor @%#x on %s, clock at %lu Hz now (wants %u), reset line %s\n",
+		 c->label, c->addr, dev_name(&c->adap->dev), clk_get_rate(c->mclk), c->mclk_hz,
+		 gpiod_get_raw_value(c->reset) ? "high" : "low");
+	for (i = 0; i < c->nsup; i++)
+		dev_info(dev, "supply %s: %d uV (stock %u), enabled %d\n", c->sup_name[i],
+			 regulator_get_voltage(c->sup[i]), c->sup_uv[i],
+			 regulator_is_enabled(c->sup[i]));
+	for (i = 0; i < c->non; i++)
+		dev_info(dev, "power-on  %2d: %-18s then %u us\n", i, c->on[i].text, c->on[i].delay_us);
+	for (i = 0; i < c->noff; i++)
+		dev_info(dev, "power-off %2d: %-18s then %u us\n", i, c->off[i].text, c->off[i].delay_us);
+	platform_set_drvdata(pdev, c);
+	return 0;
+}
+
+static void camid_remove(struct platform_device *pdev)
+{
+	struct camid *c = platform_get_drvdata(pdev);
+
+	mutex_lock(&c->lock);
+	camid_power_off(c);
+	mutex_unlock(&c->lock);
+}
+
+static const struct of_device_id camid_of_match[] = {
+	{ .compatible = "vibeos,r0s-camid" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, camid_of_match);
+
+static struct platform_driver camid_driver = {
+	.driver = {
+		.name = "r0s-camid",
+		.of_match_table = camid_of_match,
+		.dev_groups = camid_groups,
+	},
+	.probe = camid_probe,
+	.remove = camid_remove,
+};
+module_platform_driver(camid_driver);
+
+MODULE_DESCRIPTION("Galaxy S22 camera sensor power-up and chip ID test");
+MODULE_LICENSE("GPL");

@@ -568,6 +568,14 @@ config MCHP_LAN966X_PCI
 	    - lan966x-miim (MDIO_MSCC_MIIM)
 	    - lan966x-switch (LAN966X_SWITCH)
 
+config R0S_CAMID
+	tristate "Galaxy S22 camera sensor power-up and chip ID test"
+	depends on I2C && OF && REGULATOR && COMMON_CLK && GPIOLIB && PINCTRL
+	help
+	  Powers one camera sensor of the Galaxy S22 (r0s) up in the order
+	  of Samsung's kernel, reads its chip ID and powers it down again,
+	  all as its DT node describes. A bring-up tool, not a camera driver.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"
