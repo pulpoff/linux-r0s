@@ -1600,20 +1600,36 @@ static const char * const chub_sensor_name[SENSOR_TYPES] = {
 /*
  * Bulk (28) is the firmware's own batching sensor, there without any chip: a list of bulk alone
  * means the hub's probes found none of its chips (the IMU, the magnetometer, the barometer, the
- * light and proximity sensor).
+ * light and proximity sensor). The names go out a few to a note (chub_note's line is 192 bytes);
+ * a bit above stock's list (SENSOR_MAX 53) is given by number.
  */
 static void chub_note_scanning(struct chub *ch)
 {
-	char buf[256];
-	int i, n = 0;
+	char buf[128];
+	int i, n = 0, part = 0;
 
-	buf[0] = 0;
-	for (i = 0; i < SENSOR_TYPES; i++)
-		if (ch->scanning & BIT_ULL(i))
-			n += scnprintf(buf + n, sizeof(buf) - n, " %s",
-				       chub_sensor_name[i] ?: "?");
-	chub_note(ch, "the hub's sensors:%s%s", n ? buf : " none",
-		  ch->scanning == BIT_ULL(28) ? " (bulk alone: no chip answered the hub's probe)" : "");
+	if (ch->scanning == BIT_ULL(28)) {
+		chub_note(ch, "the hub's sensors: bulk (bulk alone: no chip answered the hub's probe)");
+		return;
+	}
+	if (!ch->scanning) {
+		chub_note(ch, "the hub's sensors: none");
+		return;
+	}
+	for (i = 0; i < 64; i++) {
+		if (!(ch->scanning & BIT_ULL(i)))
+			continue;
+		if (i < SENSOR_TYPES && chub_sensor_name[i])
+			n += scnprintf(buf + n, sizeof(buf) - n, " %s", chub_sensor_name[i]);
+		else
+			n += scnprintf(buf + n, sizeof(buf) - n, " bit%d", i);
+		if (n > 90) {
+			chub_note(ch, "the hub's sensors (%d):%s", ++part, buf);
+			n = 0;
+		}
+	}
+	if (n)
+		chub_note(ch, "the hub's sensors (%d):%s", ++part, buf);
 }
 
 static int chub_ssp_init(struct chub *ch)
