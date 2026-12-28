@@ -165,8 +165,9 @@ static int camid_pin_set(struct camid *c, const struct camid_pincfg *p)
 	for (i = 0; i < 3; i++) {
 		unsigned long cfg = SAMSUNG_PINCFG_PACK(type[i], 0);
 
+		/* pinctrl_gpio_get_config() returns the value alone (pinconf_to_config_argument()) */
 		ret = pinctrl_gpio_get_config(gc, off, &cfg);
-		now[i] = ret ? 0xff : cfg >> 8;
+		now[i] = ret ? 0xff : cfg;
 	}
 	dev_info(c->dev, "  %s: func %u pud %u drv %u (reads %u %u %u)\n", c->pin_name[p->pin],
 		 p->func, p->pud, p->drv, now[0], now[1], now[2]);
@@ -313,7 +314,8 @@ static int camid_step_on(struct camid *c, struct camid_step *s)
 	case ST_RESET:
 		ret = gpiod_direction_output_raw(c->reset, s->arg);
 		c->reset_set = true;
-		dev_info(dev, "%s: reset line %s (%d)\n", s->text, s->arg ? "high" : "low", ret);
+		dev_info(dev, "%s: reset line %s (%d), reads %d\n", s->text, s->arg ? "high" : "low",
+			 ret, gpiod_get_raw_value(c->reset));
 		return ret;
 	case ST_PINS:
 		dev_info(dev, "%s:\n", s->text);
@@ -379,7 +381,8 @@ static void camid_step_off(struct camid *c, struct camid_step *s)
 		if (!c->reset_set)
 			return;
 		ret = gpiod_direction_output_raw(c->reset, s->arg);
-		dev_info(dev, "%s: reset line %s (%d)\n", s->text, s->arg ? "high" : "low", ret);
+		dev_info(dev, "%s: reset line %s (%d), reads %d\n", s->text, s->arg ? "high" : "low",
+			 ret, gpiod_get_raw_value(c->reset));
 		break;
 	case ST_PINS:
 		/* the off set of a pin group runs only if power-on set the group's on set */
