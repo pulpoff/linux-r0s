@@ -360,11 +360,34 @@ static const struct regmap_config max77705_usbc_regmap_config = {
 	.writeable_reg = max77705_usbc_writeable_reg,
 };
 
+/*
+ * Lower sink limits for bring-up tests: read at load (0444) and clamped to
+ * the policy above, so they can only lower it.
+ */
+static unsigned int max_mv = MAX77705_PD_MAX_MV;
+module_param(max_mv, uint, 0444);
+MODULE_PARM_DESC(max_mv, "highest fixed PDO voltage sunk, mV (5000-9000)");
+
+static unsigned int max_ma = MAX77705_PD_MAX_MA;
+module_param(max_ma, uint, 0444);
+MODULE_PARM_DESC(max_ma, "highest input current taken from a PD source, mA (500-3000)");
+
+static unsigned int max77705_max_mv(void)
+{
+	return clamp(max_mv, 5000U, (unsigned int)MAX77705_PD_MAX_MV);
+}
+
+static unsigned int max77705_max_ma(void)
+{
+	return clamp(max_ma, MAX77705_ILIM_SAFE_UA / 1000U,
+		     (unsigned int)MAX77705_PD_MAX_MA);
+}
+
 static bool max77705_pdo_acceptable(u32 pdo)
 {
 	return pdo_type(pdo) == PDO_TYPE_FIXED &&
 	       pdo_fixed_voltage(pdo) >= 5000 &&
-	       pdo_fixed_voltage(pdo) <= MAX77705_PD_MAX_MV;
+	       pdo_fixed_voltage(pdo) <= max77705_max_mv();
 }
 
 /*
@@ -569,7 +592,7 @@ static int max77705_usbc_set_ilim(struct max77705_usbc *u, int ua)
 static int max77705_pdo_ilim_ua(u32 pdo)
 {
 	unsigned int mv = pdo_fixed_voltage(pdo);
-	unsigned int ma = min(pdo_max_current(pdo), MAX77705_PD_MAX_MA);
+	unsigned int ma = min(pdo_max_current(pdo), max77705_max_ma());
 
 	ma = min(ma, MAX77705_PD_MAX_MW * 1000 / mv);
 	return ma * 1000;
@@ -1974,8 +1997,8 @@ static int max77705_usbc_get_snk_pdos(struct max77705_usbc *u,
 
 	for (i = 0; i < cnt; i++) {
 		if (!max77705_pdo_acceptable(pdos[i])) {
-			dev_warn(u->dev, "sink-pdos: dropping 0x%08x (fixed, 5-9 V only)\n",
-				 pdos[i]);
+			dev_warn(u->dev, "sink-pdos: dropping 0x%08x (fixed, 5000-%u mV only)\n",
+				 pdos[i], max77705_max_mv());
 			continue;
 		}
 		u->snk_pdos[n++] = pdos[i];
@@ -2141,6 +2164,11 @@ static int max77705_usbc_probe(struct i2c_client *client)
 	connector = device_get_named_child_node(dev, "connector");
 	if (!connector)
 		return dev_err_probe(dev, -ENODEV, "no connector node\n");
+
+	if (max77705_max_mv() < MAX77705_PD_MAX_MV ||
+	    max77705_max_ma() < MAX77705_PD_MAX_MA)
+		dev_info(dev, "sink limits lowered: %u mV, %u mA\n",
+			 max77705_max_mv(), max77705_max_ma());
 
 	ret = max77705_usbc_get_snk_pdos(u, connector);
 	if (ret)
