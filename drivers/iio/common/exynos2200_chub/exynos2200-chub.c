@@ -148,6 +148,29 @@
 #define DUMPGPR_GP0R			0x10
 #define DUMPGPR_NUM			16
 
+/* the alive MCT (dt:4682 chub_mct_alive_base 0x15890000 + dt:4694 chub_mct_frc_offset 0x110) */
+#define MCT_FRC_L			0x0
+#define MCT_FRC_U			0x4
+#define MCT_RATE			25600000	/* dt:16313 timer clock-frequency */
+
+/*
+ * What this image's own fault handler leaves in SRAM (the CHUB_FW_SHA256 image only; read from
+ * its code, not from stock's source). The vector table's HardFault/MemManage/BusFault/UsageFault
+ * entry (0x46189) stores MSP, PSP, SP, EXC_RETURN, SHCSR, CFSR, HFSR, MMFAR, BFAR, NVIC ISER0-1,
+ * ISPR0-1, IABR0-1, CPACR, FPCCR, FPCAR, FPDSCR, then 35 words of the SCB from 0xe000ed00, at
+ * 0x17e800. Its logHardFault (RTOSInit_CMSIS.c:910, 0x3d014) stores the stacked r0-r3, r4-r11,
+ * r12, sp, lr, pc and the mark 0xbb00bb00 at 0x134cb0, then loops at 0x3d092. Stock copies the
+ * whole SRAM on a hub error (chub_dbg_dump_ram, nh chub_dbg.c:393-404): these reads are a part.
+ */
+#define HUB_FAULT_REC			0x17e800
+#define HUB_FAULT_WORDS			(19 + 35)
+#define HUB_CRASH_REC			0x134cb0
+#define HUB_CRASH_WORDS			17
+#define HUB_CRASH_MAGIC			0xbb00bb00
+#define HUB_SCAN_START			0xf9000	/* past the CHUB2AP pool (ends < 0xf8fa0) */
+#define HUB_STACK_BOTTOM		0xfb000	/* ram_start: the main stack's lowest word */
+#define HUB_STACK_TOP			0xfd000	/* the image's initial MSP, vector 0 */
+
 /* SRAM layout (nh ipc_chub.h, ipc_common.h) */
 #define SRAM_SIZE			0x180000
 #define FW_HEADER_OFFSET		0x200
@@ -258,9 +281,16 @@ static char *fw_sha256 = CHUB_FW_SHA256;
 module_param(fw_sha256, charp, 0444);
 MODULE_PARM_DESC(fw_sha256, "the image's sha256 (hex); the boot refuses any other");
 
-static bool mct_boottime;
+/*
+ * Stock's DT selects the alive MCT for the hub's boot time (use_alive_mct, dt:4699): the image
+ * subtracts bootargs.boottime from the alive MCT count as a tick offset, and logs an error when
+ * the count is below it. That log reads the time again, so the hub recurses with its interrupts
+ * masked until its stack runs through the IPC area: C1b's crash, with the kernel's nanoseconds
+ * (stock's other branch) as the offset. Off only to reproduce that.
+ */
+static bool mct_boottime = true;
 module_param(mct_boottime, bool, 0444);
-MODULE_PARM_DESC(mct_boottime, "read the alive MCT for the boot time, as stock does (default: the kernel's boot time, stock's other branch)");
+MODULE_PARM_DESC(mct_boottime, "the hub's boot time from the alive MCT, as stock's DT selects (default 1; 0 = kernel ns, which this image crashes on)");
 
 /*
  * The hub's clock for its boot arguments: stock passes clk_get_rate("chub_bus"), the node's
@@ -1222,35 +1252,82 @@ bad:
 	return -EINVAL;
 }
 
-static void chub_set_boottime(struct chub *ch)
+/* the alive MCT's counter, upper word first as stock reads it (nh ipc_chub.c:108-109) */
+static u64 chub_mct_read(struct chub *ch)
 {
-	void __iomem *bt = ch->sram + FW_HEADER_OFFSET + offsetof(struct chub_bootargs, boottime);
+	u32 hi, lo;
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		hi = readl(ch->mct + MCT_FRC_U);
+		lo = readl(ch->mct + MCT_FRC_L);
+		if (hi == readl(ch->mct + MCT_FRC_U))
+			break;
+	}
+	return (u64)hi << 32 | lo;
+}
+
+/*
+ * Step a, before anything is powered: stock's boot time is the alive MCT less the kernel's boot
+ * time in its ticks, and the hub needs its own reads of the counter to stay above that. So the
+ * counter must run, at stock's rate, and be past the kernel's boot time (else the gap wraps).
+ */
+static int chub_mct_check(struct chub *ch)
+{
 	struct device_node *np;
 	u32 rate = 0;
+	u64 t0, t1, tick;
+
+	if (!mct_boottime) {
+		chub_note(ch, "a: mct_boottime=0: the hub gets the kernel's boot time in ns (C1b's crash)");
+		return 0;
+	}
+	if (!ch->mct) {
+		chub_note(ch, "a: no mct_alive window in the overlay: not booting");
+		return -ENODEV;
+	}
+	np = of_find_compatible_node(NULL, NULL, "arm,armv8-timer");
+	of_property_read_u32(np, "clock-frequency", &rate);
+	of_node_put(np);
+	t0 = chub_mct_read(ch);
+	udelay(100);
+	t1 = chub_mct_read(ch);
+	tick = mul_u64_u32_div(ktime_get_boottime_ns(), MCT_RATE, NSEC_PER_SEC);
+	chub_note(ch, "a: alive MCT %llu, +%llu in 100 us; timer %u Hz; kernel boot time %llu ticks",
+		  t1, t1 - t0, rate, tick);
+	if (rate != MCT_RATE || t1 <= t0 || t1 - t0 > MCT_RATE / 1000 || t1 <= tick) {
+		chub_note(ch, "a: the alive MCT can't give the hub its boot time (%s): not booting",
+			  rate != MCT_RATE ? "timer rate" : t1 <= t0 ? "not running" :
+			  t1 <= tick ? "behind the kernel" : "too fast");
+		return -ENODEV;
+	}
+	return 0;
+}
+
+static int chub_set_boottime(struct chub *ch)
+{
+	void __iomem *bt = ch->sram + FW_HEADER_OFFSET + offsetof(struct chub_bootargs, boottime);
 	u64 mct, tick;
 
-	if (!mct_boottime || !ch->mct) {
+	if (!mct_boottime) {
 		/* stock's branch without use_alive_mct (nh ipc_chub.c:123-126) */
 		tick = ktime_get_boottime_ns();
 		writeq(tick, bt);
 		chub_note(ch, "boot time: kernel boot time %llu ns (alive MCT not read)", tick);
-		return;
+		return 0;
 	}
 	/* ipc_set_chub_boottime (nh ipc_chub.c:73-128): the alive MCT less the boot time in its ticks */
-	np = of_find_compatible_node(NULL, NULL, "arm,armv8-timer");
-	of_property_read_u32(np, "clock-frequency", &rate);
-	of_node_put(np);
-	if (rate != 25600000) {		/* stock dt:16313 */
-		tick = ktime_get_boottime_ns();
-		writeq(tick, bt);
-		chub_note(ch, "boot time: kernel boot time %llu ns (timer clock-frequency %u)", tick, rate);
-		return;
+	mct = chub_mct_read(ch);
+	tick = mul_u64_u32_div(ktime_get_boottime_ns(), MCT_RATE, NSEC_PER_SEC);
+	if (mct <= tick) {
+		chub_note(ch, "boot time: alive MCT %llu behind the kernel's %llu ticks",
+			  mct, tick);
+		return -EIO;
 	}
-	mct = (u64)readl(ch->mct + 0x4) << 32;
-	mct |= readl(ch->mct);
-	tick = mul_u64_u32_div(ktime_get_boottime_ns(), rate, NSEC_PER_SEC);
 	writeq(mct - tick, bt);
-	chub_note(ch, "boot time: alive MCT %llu, gap %llu", mct, mct - tick);
+	chub_note(ch, "boot time: alive MCT %llu, gap %llu (read back %llu)",
+		  mct, mct - tick, readq(bt));
+	return 0;
 }
 
 /* the hub CPU's PC: stock's chub_dbg_dump_gpr enables the dump, then reads (chub_dbg.c:96-103) */
@@ -1302,6 +1379,74 @@ static void chub_dump_hub(struct chub *ch)
 	chub_note(ch, "SRAM: boot args chubclk %u, bootmode/runtimelog %08x",
 		  readl(ch->sram + FW_HEADER_OFFSET + offsetof(struct chub_bootargs, chubclk)),
 		  readl(ch->sram + FW_HEADER_OFFSET + offsetof(struct chub_bootargs, bootmode)));
+}
+
+/*
+ * After a failed boot, while the domain is still on: this image's crash records (see
+ * HUB_FAULT_REC), how far down its main stack has been written (SRAM is zeroed before the image
+ * is copied, so the lowest nonzero word from HUB_SCAN_START up is that mark; below
+ * HUB_STACK_BOTTOM it has run into the IPC area), and, if the log ring's indexes are not
+ * valid any more, the first entries of the ring in index order.
+ */
+static void chub_dump_crash(struct chub *ch)
+{
+	void __iomem *l = ch->sram + ch->ipc_start;
+	u32 c[HUB_CRASH_WORDS], f[HUB_FAULT_WORDS], a, n;
+	int i;
+
+	for (i = 0; i < HUB_CRASH_WORDS; i++)
+		c[i] = readl(ch->sram + HUB_CRASH_REC + i * 4);
+	if (c[16] != HUB_CRASH_MAGIC) {
+		chub_note(ch, "hub crash record: none (mark %08x)", c[16]);
+	} else {
+		chub_note(ch, "hub crash: pc %08x lr %08x sp %08x r12 %08x",
+			  c[15], c[14], c[13], c[12]);
+		chub_note(ch, "hub crash: r0 %08x r1 %08x r2 %08x r3 %08x r4 %08x r5 %08x r6 %08x r7 %08x",
+			  c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
+		chub_note(ch, "hub crash: r8 %08x r9 %08x r10 %08x r11 %08x",
+			  c[8], c[9], c[10], c[11]);
+		for (i = 0; i < HUB_FAULT_WORDS; i++)
+			f[i] = readl(ch->sram + HUB_FAULT_REC + i * 4);
+		chub_note(ch, "hub fault: msp %08x psp %08x sp %08x exc_return %08x",
+			  f[0], f[1], f[2], f[3]);
+		chub_note(ch, "hub fault: shcsr %08x cfsr %08x hfsr %08x mmfar %08x bfar %08x",
+			  f[4], f[5], f[6], f[7], f[8]);
+		chub_note(ch, "hub fault: iser %08x %08x ispr %08x %08x iabr %08x %08x",
+			  f[9], f[10], f[11], f[12], f[13], f[14]);
+		chub_note(ch, "hub fault: cpacr %08x fpccr %08x fpcar %08x fpdscr %08x",
+			  f[15], f[16], f[17], f[18]);
+		for (i = 0; i < 35; i += 7)
+			chub_note(ch, "hub scb +0x%02x: %08x %08x %08x %08x %08x %08x %08x",
+				  i * 4, f[19 + i], f[20 + i], f[21 + i], f[22 + i],
+				  f[23 + i], f[24 + i], f[25 + i]);
+	}
+
+	for (a = HUB_SCAN_START; a < HUB_STACK_TOP && !readl(ch->sram + a); a += 4)
+		;
+	chub_note(ch, "hub stack: lowest written word at 0x%05x (main stack 0x%05x-0x%05x%s)", a,
+		  HUB_STACK_BOTTOM, HUB_STACK_TOP,
+		  a < HUB_STACK_BOTTOM ? ": run into the IPC area" : "");
+
+	if (readl(l + LOG_OFF(eq)) < LOGBUF_NUM && readl(l + LOG_OFF(dq)) < LOGBUF_NUM)
+		return;
+	for (i = 0, n = 0; i < LOGBUF_NUM && n < 24; i++) {
+		void __iomem *e = l + LOG_OFF(log) + i * sizeof(struct chub_logbuf_content);
+		char txt[LOGBUF_DATA_SIZE + 1];
+		int k;
+
+		memcpy_fromio(txt, e, LOGBUF_DATA_SIZE);
+		txt[LOGBUF_DATA_SIZE] = 0;
+		for (k = 0; txt[k]; k++)
+			if (!isprint(txt[k]))
+				txt[k] = ' ';
+		strim(txt);
+		if (!txt[0])
+			continue;
+		chub_note(ch, "hub ring [%3d] %s", i, txt);
+		n++;
+	}
+	chub_note(ch, "hub ring: %u entries shown (indexes not valid: eq %08x dq %08x)", n,
+		  readl(l + LOG_OFF(eq)), readl(l + LOG_OFF(dq)));
 }
 
 static int chub_alive(struct chub *ch)
@@ -1559,6 +1704,9 @@ static int chub_boot_locked(struct chub *ch)
 		chub_note(ch, "a: CHUB is not in the cold state (domain off, CPU held, no reset option): not booting");
 		return -EBUSY;
 	}
+	ret = chub_mct_check(ch);
+	if (ret)
+		return ret;
 
 	ret = chub_load_fw(ch, &img, &isize);
 	if (ret)
@@ -1657,7 +1805,9 @@ static int chub_boot_locked(struct chub *ch)
 		  readl(ch->sram + FW_HEADER_OFFSET + offsetof(struct chub_bootargs, bootmode)));
 	chub_note(ch, "h: cipc magic %08x", readl(ch->sram + ch->ipc_start + CIPC_START_OFFSET));
 	writel(1, ch->dumpgpr + DUMPGPR_CTRL);	/* IPC_HW_WRITE_DUMPGPR_CTRL, chub_bootup.c:495 */
-	chub_set_boottime(ch);
+	ret = chub_set_boottime(ch);
+	if (ret)
+		goto fail;
 	vfree(img);
 	img = NULL;
 
@@ -1716,6 +1866,8 @@ static int chub_boot_locked(struct chub *ch)
 fail:
 	chub_note(ch, "boot failed: %d", ret);
 	vfree(img);
+	if (ch->cpu_released && READ_ONCE(ch->hw_on) && chub_domain_on(ch))
+		chub_dump_crash(ch);
 	chub_drain_log(ch);
 	if (stop_on_fail && (ch->hw_on || ch->cpu_released || chub_domain_on(ch))) {
 		chub_stop_locked(ch, "boot failed");
