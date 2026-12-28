@@ -209,6 +209,8 @@ struct cs40l26_req {
 #define CS40L26_LAT_RING		256	/* the latest start latencies kept for sysfs */
 #define CS40L26_VERIFY_CHUNK		32	/* bytes a readback transfer, as stock's CL_DSP_MAX_WLEN */
 #define CS40L26_VERIFY_WRITES		3	/* times a block that read back wrong is written again */
+#define CS40L26_VERIFY_RUNS		16	/* runs of words both views wrote, logged */
+#define CS40L26_PACKED_GROUPS		8	/* XM groups that may show the packed map */
 #define CS40L26_STOP_DELAY_MS		9	/* stock DELAY_BEFORE_STOP_PLAYBACK_US 8500 */
 #define CS40L26_STOP_WAIT_MAX_MS	200
 
@@ -620,16 +622,32 @@ static const struct cs_dsp_region cs40l26_dsp_regions[] = {
  * stopped. The addresses are cs_dsp_load's (cs_dsp.c:1642, written :1674)
  * and cs_dsp_load_coeff's (:2354-2368, written :2404), through
  * cs_dsp_halo_region_to_reg (:603-618). XM and YM are each reached through
- * two views, packed (3 bytes a 24-bit word, one after the other) and
- * unpacked (a 32-bit register a word, its top byte unused), and PM through
- * its packed view (5 bytes a word). Each byte of a memory is checked against
- * the block that wrote it last, through either view. Nothing else writes the memories before
- * post_run: cs_dsp_run syncs only controls the host has set (:2932), and
- * none is. The HALO program and data memories read back over the control port
- * (the readable ranges of the other HALO drivers: cs35l41-lib.c:349,
+ * two views, packed (four 24-bit words in three registers) and unpacked (a
+ * 32-bit register a word, its top byte unused), and PM through its packed
+ * view (5 bytes a word). Each byte of a memory is checked against the block
+ * that wrote it last, through either view. Nothing else writes the memories
+ * before post_run: cs_dsp_run syncs only controls the host has set (:2932),
+ * and none is. The HALO program and data memories read back over the control
+ * port (the readable ranges of the other HALO drivers: cs35l41-lib.c:349,
  * cs35l56-shared.c:176). Over a bit-banged bus a flipped bit would otherwise
  * run as code or tuning.
+ *
+ * A packed group holds its first word in the low bits: register 0 has word 0
+ * in its bits 23:0 and bits 7:0 of word 1 in 31:24, register 1 bits 23:8 of
+ * word 1 in 15:0 and bits 15:0 of word 2 in 31:16, register 2 bits 23:16 of
+ * word 2 in 7:0 and word 3 in 31:8. cs_dsp needs no such map (each block goes
+ * through one view) and no driver has one, so it is read off the chip: the
+ * wmfw sets A2H's XM (alg 0x040110, base word 0x70) through the packed view,
+ * cs40l26-a2h.bin then sets its words 1-2 (MAGSILENT, MAGMIN) through the
+ * unpacked view, and the first byte of the group's register 0 never reads as
+ * the wmfw has it, so it is a byte of word 1. cs40l26_packed_check proves the
+ * map on the chip before the readback relies on it. Below, a memory byte is
+ * 3 * word + (0 for bits 23:16, 1 for 15:8, 2 for 7:0); the twelve bytes of a
+ * group, as the big-endian bus carries them, are these words and bytes:
  */
+static const u8 cs40l26_packed_word[12] = { 1, 0, 0, 0, 2, 2, 1, 1, 3, 3, 3, 2 };
+static const u8 cs40l26_packed_byte[12] = { 2, 0, 1, 2, 1, 2, 0, 1, 0, 1, 2, 0 };
+
 struct cs40l26_blk {
 	unsigned int reg, len;
 	const u8 *data;
@@ -657,15 +675,39 @@ static bool cs40l26_unpacked(const struct cs_dsp_region *mem)
 	return mem->type == WMFW_ADSP2_XM || mem->type == WMFW_ADSP2_YM;
 }
 
-/* the memory's bytes, counted as in its packed view, that a block writes: [*lo, *hi) */
+/* the memory byte that byte pos of a view holds; -1 for an unpacked register's top byte */
+static int cs40l26_mbyte(const struct cs_dsp_region *mem, unsigned int pos)
+{
+	switch (mem->type) {
+	case WMFW_ADSP2_XM:
+	case WMFW_ADSP2_YM:
+		return pos % 4 ? pos / 4 * 3 + pos % 4 - 1 : -1;
+	case WMFW_HALO_XM_PACKED:
+	case WMFW_HALO_YM_PACKED:
+		return pos / 12 * 12 + cs40l26_packed_word[pos % 12] * 3 +
+		       cs40l26_packed_byte[pos % 12];
+	default:
+		return pos;	/* PM: written through its packed view only */
+	}
+}
+
+/* the memory bytes a block can write lie in [*lo, *hi): its whole words, or packed groups */
 static void cs40l26_span(const struct cs40l26_blk *b, unsigned int *lo, unsigned int *hi)
 {
 	unsigned int off = b->reg - b->mem->base;
 
-	if (cs40l26_unpacked(b->mem)) {
+	switch (b->mem->type) {
+	case WMFW_ADSP2_XM:
+	case WMFW_ADSP2_YM:
 		*lo = off / 4 * 3;
 		*hi = DIV_ROUND_UP(off + b->len, 4) * 3;
-	} else {
+		break;
+	case WMFW_HALO_XM_PACKED:
+	case WMFW_HALO_YM_PACKED:
+		*lo = off / 12 * 12;
+		*hi = DIV_ROUND_UP(off + b->len, 12) * 12;
+		break;
+	default:
 		*lo = off;
 		*hi = off + b->len;
 	}
@@ -789,9 +831,8 @@ struct cs40l26_vfy {
 
 /*
  * The first byte of a readback chunk that differs from the file, among the
- * bytes block i wrote last; -1 if none. An unpacked register's top byte is
- * not memory, and a word of it counts only if block i wrote all three of its
- * bytes last.
+ * memory bytes block i wrote last; -1 if none. An unpacked register's top
+ * byte is not memory.
  */
 static int cs40l26_cmp(const struct cs40l26_vfy *v, unsigned int i, unsigned int w,
 		       const u8 *buf, unsigned int len)
@@ -801,20 +842,24 @@ static int cs40l26_cmp(const struct cs40l26_vfy *v, unsigned int i, unsigned int
 	unsigned int off = b->reg - b->mem->base, k;
 
 	for (k = 0; k < len; k++) {
-		unsigned int pos = off + w + k;
+		int s = cs40l26_mbyte(b->mem, off + w + k);
 
-		if (cs40l26_unpacked(b->mem)) {
-			unsigned int s = pos / 4 * 3;
-
-			if (pos % 4 == 0 || own[s] != i || own[s + 1] != i || own[s + 2] != i)
-				continue;
-		} else if (own[pos] != i) {
+		if (s < 0 || own[s] != i)
 			continue;
-		}
 		if (buf[k] != b->data[w + k])
 			return k;
 	}
 	return -1;
+}
+
+static const char * const cs40l26_mem_names[] = { "XM", "YM", "PM" };
+
+/* the word of a memory that byte pos of a block's view is part of */
+static unsigned int cs40l26_word(const struct cs_dsp_region *mem, unsigned int pos)
+{
+	int s = cs40l26_mbyte(mem, pos);
+
+	return max(s, 0) / (cs40l26_mem(mem) == CS40L26_PM ? 5 : 3);
 }
 
 /*
@@ -852,11 +897,27 @@ static int cs40l26_rewrite(struct cs40l26 *h, struct cs40l26_vfy *v, unsigned in
 	return 0;
 }
 
-/* who wrote each byte last; logs the first bytes a later block wrote through the other view */
+/* words that a block wrote and a later block wrote again through the other view */
+struct cs40l26_run {
+	unsigned int m, p, i, first, last;
+};
+
+static void cs40l26_run_log(struct cs40l26 *h, const struct cs40l26_vfy *v,
+			    const struct cs40l26_run *r, unsigned int *runs)
+{
+	if (r->p == UINT_MAX)
+		return;
+	if ((*runs)++ < CS40L26_VERIFY_RUNS)
+		dev_info(h->dev, "%s words 0x%x-0x%x: block %u (0x%x), then block %u (0x%x) through the other view, checked there\n",
+			 cs40l26_mem_names[r->m], r->first, r->last, r->p, v->b[r->p].reg,
+			 r->i, v->b[r->i].reg);
+}
+
+/* who wrote each memory byte last; logs the words written through both views */
 static int cs40l26_owners(struct cs40l26 *h, struct cs40l26_vfy *v, unsigned int *cross)
 {
-	static const char * const names[] = { "XM", "YM", "PM" };
-	unsigned int size[CS40L26_MEMS] = { }, i, s, lo, hi, logged = 0, last = UINT_MAX;
+	unsigned int size[CS40L26_MEMS] = { }, i, k, lo, hi, runs = 0;
+	struct cs40l26_run run = { .p = UINT_MAX };
 
 	for (i = 0; i < v->n; i++) {
 		cs40l26_span(&v->b[i], &lo, &hi);
@@ -870,39 +931,115 @@ static int cs40l26_owners(struct cs40l26 *h, struct cs40l26_vfy *v, unsigned int
 	}
 	*cross = 0;
 	for (i = 0; i < v->n; i++) {
-		unsigned int m = cs40l26_mem(v->b[i].mem);
+		const struct cs40l26_blk *b = &v->b[i];
+		unsigned int m = cs40l26_mem(b->mem), off = b->reg - b->mem->base;
 		u16 *own = v->own[m];
 
-		cs40l26_span(&v->b[i], &lo, &hi);
-		for (s = lo; s < hi; s++) {
-			u16 p = own[s];
+		for (k = 0; k < b->len; k++) {
+			int s = cs40l26_mbyte(b->mem, off + k);
+			unsigned int word;
+			u16 p;
 
-			if (p != U16_MAX && cs40l26_unpacked(v->b[p].mem) != cs40l26_unpacked(v->b[i].mem)) {
-				unsigned int word = s / (m == CS40L26_PM ? 5 : 3);
-
-				(*cross)++;
-				if (logged < 4 && word != last) {
-					dev_info(h->dev, "%s word 0x%x: block %u (0x%x) and later block %u (0x%x)\n",
-						 names[m], word, p, v->b[p].reg, i, v->b[i].reg);
-					logged++;
-					last = word;
-				}
-			}
+			if (s < 0)
+				continue;
+			p = own[s];
 			own[s] = i;
+			if (p == U16_MAX ||
+			    cs40l26_unpacked(v->b[p].mem) == cs40l26_unpacked(b->mem))
+				continue;
+			(*cross)++;
+			word = cs40l26_word(b->mem, off + k);
+			if (run.m == m && run.p == p && run.i == i &&
+			    word + 1 >= run.first && word <= run.last + 1) {
+				run.first = min(run.first, word);
+				run.last = max(run.last, word);
+				continue;
+			}
+			cs40l26_run_log(h, v, &run, &runs);
+			run = (struct cs40l26_run) { m, p, i, word, word };
 		}
 	}
+	cs40l26_run_log(h, v, &run, &runs);
+	if (runs > CS40L26_VERIFY_RUNS)
+		dev_info(h->dev, "%u more runs of words written through both views\n",
+			 runs - CS40L26_VERIFY_RUNS);
 	return 0;
+}
+
+/*
+ * The packed map, proven on the chip: a group of XM read through both views
+ * must match it, and must not also match the other order (the first word in
+ * the high bits), which a group of equal or zero words would. The first groups
+ * are the firmware's header, which cs_dsp has read through the unpacked view
+ * (cs_dsp_halo_setup_algs, cs_dsp.c:2165-2169). Reads only.
+ */
+static int cs40l26_packed_check(struct cs40l26 *h)
+{
+	u8 p[12], u[16];
+	unsigned int g, b, tries;
+	bool low = false, high;
+	int ret;
+
+	for (g = 0; g < CS40L26_PACKED_GROUPS; g++) {
+		for (tries = 0; tries < 3 && !low; tries++) {
+			ret = cs40l26_raw_read(h, CS40L26_DSP_XM_PACKED + g * 12, p, sizeof(p));
+			if (!ret)
+				ret = cs40l26_raw_read(h, CS40L26_DSP_XM_UNPACKED24 + g * 16,
+						       u, sizeof(u));
+			if (ret)
+				return ret;
+			low = true;
+			for (b = 0; b < 12; b++)
+				low &= p[b] == u[cs40l26_packed_word[b] * 4 + 1 +
+						  cs40l26_packed_byte[b]];
+		}
+		if (!low) {
+			dev_err(h->dev, "packed XM at 0x%x reads %*ph and unpacked %*ph, not as the readback maps them\n",
+				CS40L26_DSP_XM_PACKED + g * 12, 12, p, 16, u);
+			return -EIO;
+		}
+		high = true;
+		for (b = 0; b < 12; b++)
+			high &= p[b] == u[b / 3 * 4 + 1 + b % 3];
+		if (!high) {
+			dev_info(h->dev, "packed XM words 0x%x-0x%x read %*ph, unpacked %*ph: first word in the low bits\n",
+				 g * 4, g * 4 + 3, 12, p, 16, u);
+			return 0;
+		}
+		low = false;
+	}
+	dev_err(h->dev, "packed XM words 0-0x%x read the same in either order: the map is not shown\n",
+		CS40L26_PACKED_GROUPS * 4 - 1);
+	return -EIO;
+}
+
+/* the core while the readback runs: its control register, the firmware's state and heartbeat */
+static void cs40l26_core_read(struct cs40l26 *h, unsigned int *val)
+{
+	static const char * const names[] = { "HALO_STATE", "HALO_HEARTBEAT" };
+	struct cs_dsp_coeff_ctl *ctl;
+	int i;
+
+	if (cs40l26_read(h, CS40L26_DSP1_CCM_CORE_CONTROL, &val[0]))
+		val[0] = UINT_MAX;
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		ctl = cs40l26_ctl(h, names[i], CS40L26_FW_ID);
+		if (!ctl || cs40l26_read(h, cs40l26_ctl_addr(ctl), &val[i + 1]))
+			val[i + 1] = UINT_MAX;
+	}
 }
 
 static int cs40l26_verify(struct cs40l26 *h)
 {
 	struct cs40l26_vfy v = { .n = cs40l26_blocks(h, NULL) };
 	unsigned int i, w, bytes = 0, cross = 0, rereads = 0, rewrites = 0, tries;
+	unsigned int core[2][3];
 	u8 *again = NULL;
 	int ret, k, r;
 
 	if (v.n >= U16_MAX)
 		return -E2BIG;
+	cs40l26_core_read(h, core[0]);
 	v.b = kvcalloc(v.n, sizeof(*v.b), GFP_KERNEL);
 	v.mark = bitmap_zalloc(v.n, GFP_KERNEL);
 	v.buf = kmalloc(CS40L26_VERIFY_CHUNK, GFP_KERNEL);
@@ -911,6 +1048,9 @@ static int cs40l26_verify(struct cs40l26 *h)
 		ret = -ENOMEM;
 		goto out;
 	}
+	ret = cs40l26_packed_check(h);
+	if (ret)
+		goto out;
 	cs40l26_blocks(h, v.b);
 	ret = cs40l26_owners(h, &v, &cross);
 	for (i = 0; i < v.n && !ret; i++) {
@@ -918,7 +1058,8 @@ static int cs40l26_verify(struct cs40l26 *h)
 retry:
 		for (w = 0; w < v.b[i].len; w += CS40L26_VERIFY_CHUNK) {
 			unsigned int len = min_t(unsigned int, v.b[i].len - w, CS40L26_VERIFY_CHUNK);
-			unsigned int a = v.b[i].reg + w;
+			unsigned int a = v.b[i].reg + w, word;
+			const char *name;
 
 			ret = cs40l26_raw_read(h, a, v.buf, len);
 			if (ret)
@@ -926,6 +1067,8 @@ retry:
 			k = cs40l26_cmp(&v, i, w, v.buf, len);
 			if (k < 0)
 				continue;
+			name = cs40l26_mem_names[cs40l26_mem(v.b[i].mem)];
+			word = cs40l26_word(v.b[i].mem, a - v.b[i].mem->base + k);
 			/* read twice more: a read that went wrong, or what the memory holds */
 			for (r = 0; r < 2; r++) {
 				ret = cs40l26_raw_read(h, a, again, len);
@@ -935,21 +1078,23 @@ retry:
 					break;
 			}
 			if (r == 2) {
-				dev_warn(h->dev, "readback at 0x%x was %*ph, the file has %*ph; read twice more as the file\n",
-					 a + (k & ~3), 4, v.buf + (k & ~3), 4, v.b[i].data + w + (k & ~3));
+				dev_warn(h->dev, "readback at 0x%x (%s word 0x%x) was %*ph, the file has %*ph; read twice more as the file\n",
+					 a + (k & ~3), name, word, 4, v.buf + (k & ~3), 4,
+					 v.b[i].data + w + (k & ~3));
 				rereads++;
 				continue;
 			}
 			if (tries == CS40L26_VERIFY_WRITES) {
 				dev_err(h->dev,
-					"readback at 0x%x is %*ph, the file has %*ph, after %u writes again: DSP not started\n",
-					a + (k & ~3), 4, again + (k & ~3), 4, v.b[i].data + w + (k & ~3), tries);
+					"readback at 0x%x (%s word 0x%x) is %*ph, the file has %*ph, after %u writes again: DSP not started\n",
+					a + (k & ~3), name, word, 4, again + (k & ~3), 4,
+					v.b[i].data + w + (k & ~3), tries);
 				ret = -EIO;
 				goto out;
 			}
-			dev_warn(h->dev, "readback at 0x%x is %*ph, the file has %*ph, read again %*ph\n",
-				 a + (k & ~3), 4, v.buf + (k & ~3), 4, v.b[i].data + w + (k & ~3),
-				 4, again + (k & ~3));
+			dev_warn(h->dev, "readback at 0x%x (%s word 0x%x) is %*ph, the file has %*ph, read again %*ph\n",
+				 a + (k & ~3), name, word, 4, v.buf + (k & ~3), 4,
+				 v.b[i].data + w + (k & ~3), 4, again + (k & ~3));
 			tries++;
 			rewrites++;
 			ret = cs40l26_rewrite(h, &v, i);
@@ -964,6 +1109,11 @@ retry:
 			 "firmware and tuning read back: %u blocks, %u bytes, as written (%u bytes written later through the other view, checked there; %u reads read again; %u blocks written again)\n",
 			 v.n, bytes, cross, rereads, rewrites);
 out:
+	cs40l26_core_read(h, core[1]);
+	dev_info(h->dev, "core during the readback: CCM_CORE_CONTROL 0x%x then 0x%x, HALO_STATE 0x%x then 0x%x, HALO_HEARTBEAT 0x%x then 0x%x\n",
+		 core[0][0], core[1][0], core[0][1], core[1][1], core[0][2], core[1][2]);
+	if (memcmp(core[0], core[1], sizeof(core[0])))
+		dev_warn(h->dev, "the core's control, state or heartbeat changed during the readback\n");
 	for (i = 0; i < CS40L26_MEMS; i++)
 		kvfree(v.own[i]);
 	kfree(again);
