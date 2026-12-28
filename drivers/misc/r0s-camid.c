@@ -27,17 +27,29 @@
  *                      the boot DT, so an overlay cannot add a function state.
  *   vibeos,power-on, vibeos,power-on-delay-us     the steps and the delay after
  *   vibeos,power-off, vibeos,power-off-delay-us   each, as stock's sequences
- *                      (step kinds: supply:NAME, reset:1|0, pins:NAME, mclk:on|off)
+ *                      (step kinds: supply:NAME, reset:1|0, pins:NAME, mclk:on|off;
+ *                      in power-on also probe:LABEL, one read of the first id-reg,
+ *                      tried once, whose answer or NACK is only recorded)
  *   vibeos,id-regs     <address bytes> pairs read after power-on, each tried up
  *                      to 5 times 10 ms apart (stock sensor_cis_check_rev(),
- *                      cis/is-cis.c:274-311)
+ *                      cis/is-cis.c:274-311). Reads only. The read buffer is
+ *                      filled with 0xa5 first, so a transfer that reports success
+ *                      without data shows as 0xa5.
+ *   vibeos,id-passes, vibeos,id-pass-delay-us   optional: read the id-regs that
+ *                      many times (1-3), that long apart (at most 200 ms)
+ *   vibeos,otp-writes, vibeos,otp-wait-us, vibeos,otp-regs   optional: the
+ *                      <address value> 8-bit writes of stock's revision check
+ *                      (OTP page select and read start), the wait after them
+ *                      (at most 20 ms) and the <address bytes> reads then made.
+ *                      Used only by the "otp" attribute.
  *
  * Probe only collects these and logs the plan: it switches nothing. Writing 1
- * to the "run" attribute runs power-on, the ID reads and power-off once; the
- * "result" attribute and the log say what came back. If a power-on step fails,
- * power-off runs for what was switched on. Every step is bounded: regulator
- * enables wait their enable time, the I2C transfers time out in the bus driver,
- * the clock gate polls at most 100 us.
+ * to the "run" attribute runs power-on, the ID read passes and power-off once;
+ * writing 1 to "otp" runs power-on, one ID pass, the OTP writes and reads, and
+ * power-off. The "result" attribute and the log say what came back. If a
+ * power-on step fails, power-off runs for what was switched on. Every step is
+ * bounded: regulator enables wait their enable time, the I2C transfers time out
+ * in the bus driver, the clock gate polls at most 100 us.
  */
 
 #include <linux/clk.h>
@@ -52,11 +64,15 @@
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/sprintf.h>
+#include <linux/stdarg.h>
 #include <linux/string.h>
 
 #define CAMID_MAX_SUPPLIES	12
 #define CAMID_MAX_STEPS		24
-#define CAMID_MAX_IDREGS	4
+#define CAMID_MAX_IDREGS	16
+#define CAMID_MAX_PASSES	3
+#define CAMID_MAX_OTP		4
 #define CAMID_ID_TRIES		5
 #define CAMID_MAX_PINS		4
 #define CAMID_MAX_PINCONFS	6
@@ -69,7 +85,7 @@
 #define SAMSUNG_PINCFG_TYPE_DRV		3
 #define SAMSUNG_PINCFG_PACK(t, v)	(((unsigned long)(v) << 8) | (t))
 
-enum camid_kind { ST_SUPPLY, ST_RESET, ST_PINS, ST_MCLK };
+enum camid_kind { ST_SUPPLY, ST_RESET, ST_PINS, ST_MCLK, ST_PROBE };
 
 struct camid_pincfg {
 	u32 pin, func, pud, drv;
@@ -112,8 +128,23 @@ struct camid {
 	struct camid_step on[CAMID_MAX_STEPS], off[CAMID_MAX_STEPS];
 	int nid;
 	u32 id_reg[CAMID_MAX_IDREGS], id_len[CAMID_MAX_IDREGS];
-	char result[192];
+	u32 id_passes, id_pass_delay_us;
+	int notpw, notpr;
+	u32 otpw_reg[CAMID_MAX_OTP], otpw_val[CAMID_MAX_OTP];
+	u32 otpr_reg[CAMID_MAX_OTP], otpr_len[CAMID_MAX_OTP];
+	u32 otp_wait_us;
+	int rlen;
+	char result[1024];
 };
+
+static __printf(2, 3) void camid_res(struct camid *c, const char *fmt, ...)
+{
+	va_list args;
+
+	va_start(args, fmt);
+	c->rlen += vscnprintf(c->result + c->rlen, sizeof(c->result) - c->rlen, fmt, args);
+	va_end(args);
+}
 
 static void camid_delay(u32 us)
 {
@@ -277,6 +308,12 @@ static int camid_parse_steps(struct camid *c, const char *prop, const char *dpro
 			if (strcmp(arg, "0") && strcmp(arg, "1"))
 				return dev_err_probe(dev, -EINVAL, "%s[%d] '%s'\n", prop, i, t);
 			s->arg = arg[0] == '1';
+		} else if (!strncmp(t, "probe:", 6)) {
+			if (!on)
+				return dev_err_probe(dev, -EINVAL, "%s[%d] '%s': only in power-on\n",
+						     prop, i, t);
+			s->kind = ST_PROBE;
+			s->arg = 0;
 		} else if (!strncmp(t, "pins:", 5)) {
 			s->kind = ST_PINS;
 			s->arg = camid_pinconf_index(c, arg);
@@ -289,6 +326,8 @@ static int camid_parse_steps(struct camid *c, const char *prop, const char *dpro
 	*n = cnt;
 	return 0;
 }
+
+static int camid_read(struct camid *c, u32 reg, u32 len, u32 *val);
 
 static int camid_step_on(struct camid *c, struct camid_step *s)
 {
@@ -337,6 +376,22 @@ static int camid_step_on(struct camid *c, struct camid_step *s)
 		c->mclk_on = true;
 		dev_info(dev, "%s: %lu Hz\n", s->text, clk_get_rate(c->mclk));
 		return 0;
+	case ST_PROBE: {
+		u32 val;
+
+		/* one try, recorded only: a NACK here is an answer, not a failure */
+		ret = camid_read(c, c->id_reg[0], c->id_len[0], &val);
+		if (ret) {
+			dev_info(dev, "%s: reg 0x%04x: no answer (%d)\n", s->text, c->id_reg[0], ret);
+			camid_res(c, " [%s 0x%04x=no-answer(%d)]", s->text, c->id_reg[0], ret);
+		} else {
+			dev_info(dev, "%s: reg 0x%04x = 0x%0*x\n", s->text, c->id_reg[0],
+				 2 * (int)c->id_len[0], val);
+			camid_res(c, " [%s 0x%04x=0x%0*x]", s->text, c->id_reg[0],
+				  2 * (int)c->id_len[0], val);
+		}
+		return 0;
+	}
 	}
 	return -EINVAL;
 }
@@ -400,13 +455,15 @@ static void camid_step_off(struct camid *c, struct camid_step *s)
 		c->mclk_on = false;
 		dev_info(dev, "%s\n", s->text);
 		break;
+	case ST_PROBE:
+		return;
 	}
 	camid_delay(s->delay_us);
 }
 
 static int camid_read(struct camid *c, u32 reg, u32 len, u32 *val)
 {
-	u8 a[2] = { reg >> 8, reg & 0xff }, d[4] = { 0 };
+	u8 a[2] = { reg >> 8, reg & 0xff }, d[4] = { 0xa5, 0xa5, 0xa5, 0xa5 };
 	struct i2c_msg msg[2] = {
 		{ .addr = c->addr, .flags = 0, .len = 2, .buf = a },
 		{ .addr = c->addr, .flags = I2C_M_RD, .len = len, .buf = d },
@@ -436,26 +493,14 @@ static void camid_power_off(struct camid *c)
 				c->sup_name[i]);
 }
 
-static int camid_run(struct camid *c)
+/* one pass over the id-regs; stops at the first register that does not answer */
+static int camid_id_pass(struct camid *c, int pass)
 {
 	struct device *dev = c->dev;
-	int i, t, ret = 0, len = 0;
+	int i, t, ret = 0;
 	u32 val;
 
-	dev_info(dev, "%s: power-on\n", c->label);
-	for (i = 0; i < c->non; i++) {
-		ret = camid_step_on(c, &c->on[i]);
-		if (ret) {
-			dev_err(dev, "%s: step %d '%s' failed (%d): power-off\n",
-				c->label, i, c->on[i].text, ret);
-			len = scnprintf(c->result, sizeof(c->result), "power-on step '%s' failed (%d)",
-					c->on[i].text, ret);
-			goto off;
-		}
-		camid_delay(c->on[i].delay_us);
-	}
-
-	len = scnprintf(c->result, sizeof(c->result), "%s @%#x:", c->label, c->addr);
+	camid_res(c, " | pass %d:", pass);
 	for (i = 0; i < c->nid; i++) {
 		for (t = 1; t <= CAMID_ID_TRIES; t++) {
 			ret = camid_read(c, c->id_reg[i], c->id_len[i], &val);
@@ -465,17 +510,96 @@ static int camid_run(struct camid *c)
 				usleep_range(10000, 10100);
 		}
 		if (ret) {
-			dev_err(dev, "%s: reg 0x%04x: no answer after %d tries (%d)\n",
-				c->label, c->id_reg[i], CAMID_ID_TRIES, ret);
-			len += scnprintf(c->result + len, sizeof(c->result) - len,
-					 " 0x%04x=no-answer(%d)", c->id_reg[i], ret);
-			break;
+			dev_err(dev, "%s: pass %d reg 0x%04x: no answer after %d tries (%d)\n",
+				c->label, pass, c->id_reg[i], CAMID_ID_TRIES, ret);
+			camid_res(c, " 0x%04x=no-answer(%d)", c->id_reg[i], ret);
+			return ret;
 		}
-		dev_info(dev, "%s: reg 0x%04x = 0x%0*x (try %d)\n", c->label, c->id_reg[i],
-			 2 * (int)c->id_len[i], val, t);
-		len += scnprintf(c->result + len, sizeof(c->result) - len, " 0x%04x=0x%0*x",
-				 c->id_reg[i], 2 * (int)c->id_len[i], val);
+		dev_info(dev, "%s: pass %d reg 0x%04x = 0x%0*x (try %d)\n", c->label, pass,
+			 c->id_reg[i], 2 * (int)c->id_len[i], val, t);
+		camid_res(c, " 0x%04x=0x%0*x", c->id_reg[i], 2 * (int)c->id_len[i], val);
 	}
+	return 0;
+}
+
+static int camid_write8(struct camid *c, u32 reg, u32 val)
+{
+	u8 b[3] = { reg >> 8, reg & 0xff, val };
+	struct i2c_msg msg = { .addr = c->addr, .flags = 0, .len = 3, .buf = b };
+	int ret = i2c_transfer(c->adap, &msg, 1);
+
+	return ret == 1 ? 0 : ret < 0 ? ret : -EIO;
+}
+
+/* stock's revision check: the OTP writes, the wait, the reads (each read tried up to 5 times) */
+static int camid_otp(struct camid *c)
+{
+	struct device *dev = c->dev;
+	int i, t, ret;
+	u32 val;
+
+	camid_res(c, " | otp:");
+	for (i = 0; i < c->notpw; i++) {
+		ret = camid_write8(c, c->otpw_reg[i], c->otpw_val[i]);
+		dev_info(dev, "%s: otp write 0x%04x = 0x%02x (%d)\n", c->label, c->otpw_reg[i],
+			 c->otpw_val[i], ret);
+		camid_res(c, " w0x%04x=0x%02x(%d)", c->otpw_reg[i], c->otpw_val[i], ret);
+		if (ret)
+			return ret;
+	}
+	camid_delay(c->otp_wait_us);
+	for (i = 0; i < c->notpr; i++) {
+		for (t = 1; t <= CAMID_ID_TRIES; t++) {
+			ret = camid_read(c, c->otpr_reg[i], c->otpr_len[i], &val);
+			if (!ret)
+				break;
+			if (t < CAMID_ID_TRIES)
+				usleep_range(10000, 10100);
+		}
+		if (ret) {
+			camid_res(c, " 0x%04x=no-answer(%d)", c->otpr_reg[i], ret);
+			return ret;
+		}
+		dev_info(dev, "%s: otp reg 0x%04x = 0x%0*x (try %d)\n", c->label, c->otpr_reg[i],
+			 2 * (int)c->otpr_len[i], val, t);
+		camid_res(c, " 0x%04x=0x%0*x", c->otpr_reg[i], 2 * (int)c->otpr_len[i], val);
+	}
+	return 0;
+}
+
+static int camid_run(struct camid *c, bool otp)
+{
+	struct device *dev = c->dev;
+	int i, ret = 0, passes = otp ? 1 : c->id_passes;
+
+	c->rlen = 0;
+	c->result[0] = 0;
+	camid_res(c, "%s @0x%02x%s:", c->label, c->addr, otp ? " (otp)" : "");
+	dev_info(dev, "%s: power-on\n", c->label);
+	for (i = 0; i < c->non; i++) {
+		ret = camid_step_on(c, &c->on[i]);
+		if (ret) {
+			dev_err(dev, "%s: step %d '%s' failed (%d): power-off\n",
+				c->label, i, c->on[i].text, ret);
+			camid_res(c, " power-on step '%s' failed (%d)", c->on[i].text, ret);
+			goto off;
+		}
+		camid_delay(c->on[i].delay_us);
+	}
+
+	for (i = 1; i <= passes; i++) {
+		if (i > 1) {
+			if (c->id_pass_delay_us >= 20000)
+				msleep(c->id_pass_delay_us / 1000);
+			else
+				camid_delay(c->id_pass_delay_us);
+		}
+		ret = camid_id_pass(c, i);
+		if (ret)
+			goto off;
+	}
+	if (otp)
+		ret = camid_otp(c);
 off:
 	dev_info(dev, "%s: power-off\n", c->label);
 	camid_power_off(c);
@@ -496,11 +620,32 @@ static ssize_t run_store(struct device *dev, struct device_attribute *attr,
 	if (!go)
 		return count;
 	mutex_lock(&c->lock);
-	ret = camid_run(c);
+	ret = camid_run(c, false);
 	mutex_unlock(&c->lock);
 	return ret ? ret : count;
 }
 static DEVICE_ATTR_WO(run);
+
+static ssize_t otp_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct camid *c = dev_get_drvdata(dev);
+	bool go;
+	int ret;
+
+	ret = kstrtobool(buf, &go);
+	if (ret)
+		return ret;
+	if (!go)
+		return count;
+	if (!c->notpw)
+		return -EINVAL;
+	mutex_lock(&c->lock);
+	ret = camid_run(c, true);
+	mutex_unlock(&c->lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(otp);
 
 static ssize_t result_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -516,6 +661,7 @@ static DEVICE_ATTR_RO(result);
 
 static struct attribute *camid_attrs[] = {
 	&dev_attr_run.attr,
+	&dev_attr_otp.attr,
 	&dev_attr_result.attr,
 	NULL
 };
@@ -531,7 +677,7 @@ static int camid_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct device_node *np = dev->of_node, *bus;
 	struct camid *c;
-	u32 addr, idr[2 * CAMID_MAX_IDREGS];
+	u32 addr, idr[2 * CAMID_MAX_IDREGS], ov[2 * CAMID_MAX_OTP];
 	int i, n, ret;
 
 	c = devm_kzalloc(dev, sizeof(*c), GFP_KERNEL);
@@ -541,7 +687,7 @@ static int camid_probe(struct platform_device *pdev)
 	mutex_init(&c->lock);
 	if (of_property_read_string(np, "vibeos,name", &c->label))
 		c->label = dev_name(dev);
-	strscpy(c->result, "not run", sizeof(c->result));
+	c->rlen = strscpy(c->result, "not run", sizeof(c->result));
 
 	bus = of_parse_phandle(np, "i2c-bus", 0);
 	if (!bus)
@@ -594,6 +740,39 @@ static int camid_probe(struct platform_device *pdev)
 		if (c->id_reg[i] > 0xffff || c->id_len[i] < 1 || c->id_len[i] > 4)
 			return dev_err_probe(dev, -EINVAL, "vibeos,id-regs[%d]\n", i);
 	}
+	c->id_passes = 1;
+	of_property_read_u32(np, "vibeos,id-passes", &c->id_passes);
+	of_property_read_u32(np, "vibeos,id-pass-delay-us", &c->id_pass_delay_us);
+	if (c->id_passes < 1 || c->id_passes > CAMID_MAX_PASSES || c->id_pass_delay_us > 200000)
+		return dev_err_probe(dev, -EINVAL, "vibeos,id-passes / vibeos,id-pass-delay-us\n");
+
+	n = of_property_count_u32_elems(np, "vibeos,otp-writes");
+	if (n > 0) {
+		if (n % 2 || n > 2 * CAMID_MAX_OTP)
+			return dev_err_probe(dev, -EINVAL, "vibeos,otp-writes\n");
+		of_property_read_u32_array(np, "vibeos,otp-writes", ov, n);
+		c->notpw = n / 2;
+		for (i = 0; i < c->notpw; i++) {
+			c->otpw_reg[i] = ov[2 * i];
+			c->otpw_val[i] = ov[2 * i + 1];
+			if (c->otpw_reg[i] > 0xffff || c->otpw_val[i] > 0xff)
+				return dev_err_probe(dev, -EINVAL, "vibeos,otp-writes[%d]\n", i);
+		}
+		n = of_property_count_u32_elems(np, "vibeos,otp-regs");
+		if (n <= 0 || n % 2 || n > 2 * CAMID_MAX_OTP)
+			return dev_err_probe(dev, -EINVAL, "vibeos,otp-regs\n");
+		of_property_read_u32_array(np, "vibeos,otp-regs", ov, n);
+		c->notpr = n / 2;
+		for (i = 0; i < c->notpr; i++) {
+			c->otpr_reg[i] = ov[2 * i];
+			c->otpr_len[i] = ov[2 * i + 1];
+			if (c->otpr_reg[i] > 0xffff || c->otpr_len[i] < 1 || c->otpr_len[i] > 4)
+				return dev_err_probe(dev, -EINVAL, "vibeos,otp-regs[%d]\n", i);
+		}
+		of_property_read_u32(np, "vibeos,otp-wait-us", &c->otp_wait_us);
+		if (c->otp_wait_us > 20000)
+			return dev_err_probe(dev, -EINVAL, "vibeos,otp-wait-us\n");
+	}
 
 	ret = camid_parse_steps(c, "vibeos,power-on", "vibeos,power-on-delay-us", c->on, &c->non, true);
 	if (ret)
@@ -613,6 +792,15 @@ static int camid_probe(struct platform_device *pdev)
 		dev_info(dev, "power-on  %2d: %-18s then %u us\n", i, c->on[i].text, c->on[i].delay_us);
 	for (i = 0; i < c->noff; i++)
 		dev_info(dev, "power-off %2d: %-18s then %u us\n", i, c->off[i].text, c->off[i].delay_us);
+	for (i = 0; i < c->nid; i++)
+		dev_info(dev, "id read %2d: reg 0x%04x, %u byte(s), %u pass(es) %u us apart\n", i,
+			 c->id_reg[i], c->id_len[i], c->id_passes, c->id_pass_delay_us);
+	for (i = 0; i < c->notpw; i++)
+		dev_info(dev, "otp write %d: reg 0x%04x = 0x%02x (only on 'otp')\n", i,
+			 c->otpw_reg[i], c->otpw_val[i]);
+	for (i = 0; i < c->notpr; i++)
+		dev_info(dev, "otp read %d: reg 0x%04x, %u byte(s), %u us after the writes\n", i,
+			 c->otpr_reg[i], c->otpr_len[i], c->otp_wait_us);
 	platform_set_drvdata(pdev, c);
 	return 0;
 }
