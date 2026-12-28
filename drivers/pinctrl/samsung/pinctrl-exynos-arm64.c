@@ -206,9 +206,10 @@ static const struct samsung_pin_ctrl exynos2200_pin_ctrl[] = {
 		.suspend	= exynos_pinctrl_suspend,
 		.resume		= exynos_pinctrl_resume,
 	}, {
-		/* pin-controller instance 2 HSI1 data */
+		/* pin-controller instance 2 HSI1 data: the domain is off without PCIe */
 		.pin_banks	= exynos2200_pin_banks2,
 		.nr_banks	= ARRAY_SIZE(exynos2200_pin_banks2),
+		.skip_sleep_save = true,
 	}, {
 		/* pin-controller instance 3 UFS data */
 		.pin_banks	= exynos2200_pin_banks3,
@@ -245,9 +246,10 @@ static const struct samsung_pin_ctrl exynos2200_pin_ctrl[] = {
 		.suspend	= exynos_pinctrl_suspend,
 		.resume		= exynos_pinctrl_resume,
 	}, {
-		/* pin-controller instance 8 VTS data */
+		/* pin-controller instance 8 VTS data: the domain is off without VTS */
 		.pin_banks	= exynos2200_pin_banks8,
 		.nr_banks	= ARRAY_SIZE(exynos2200_pin_banks8),
+		.skip_sleep_save = true,
 	},
 };
 

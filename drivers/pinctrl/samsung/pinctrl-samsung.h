@@ -276,6 +276,9 @@ struct samsung_retention_data {
  *	device suspend, see samsung_pinctrl_suspend()
  * @resume: platform specific resume callback, executed during pin controller
  *	device suspend, see samsung_pinctrl_resume()
+ * @skip_sleep_save: no register save and restore around system sleep, for a
+ *	controller in a power domain that may be off then (reading it would
+ *	stall the bus); its owner sets the pins up when it powers the domain.
  *
  * External wakeup interrupts must define at least eint_wkup_init,
  * retention_data and suspend in order for proper suspend/resume to work.
@@ -291,6 +294,7 @@ struct samsung_pin_ctrl {
 	void		(*pud_value_init)(struct samsung_pinctrl_drv_data *drvdata);
 	void		(*suspend)(struct samsung_pin_bank *bank);
 	void		(*resume)(struct samsung_pin_bank *bank);
+	bool		skip_sleep_save;
 };
 
 /**
@@ -316,6 +320,7 @@ struct samsung_pin_ctrl {
  *	device suspend, see samsung_pinctrl_suspend()
  * @resume: platform specific resume callback, executed during pin controller
  *	device suspend, see samsung_pinctrl_resume()
+ * @skip_sleep_save: see struct samsung_pin_ctrl
  */
 struct samsung_pinctrl_drv_data {
 	struct list_head		node;
@@ -341,6 +346,7 @@ struct samsung_pinctrl_drv_data {
 
 	void (*suspend)(struct samsung_pin_bank *bank);
 	void (*resume)(struct samsung_pin_bank *bank);
+	bool skip_sleep_save;
 };
 
 /**
