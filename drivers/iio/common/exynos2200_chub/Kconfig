@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config EXYNOS2200_CHUB
+	tristate "Exynos 2200 context hub (CHUB) sensors"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on ARM64 && HAVE_ARM_SMCCC
+	depends on MFD_SYSCON && OF
+	select CRYPTO_LIB_SHA256
+	help
+	  The sensor hub of the Exynos 2200 (s5e9925) SoC, a Cortex-M in
+	  the SoC that owns the motion, magnetic, light, proximity and
+	  pressure sensors of the Galaxy S22. The driver boots the hub with
+	  Samsung's firmware from the phone's own vendor partition (copied
+	  to /run/vibeos-fw/sensorhub), talks to it through its mailbox and
+	  SRAM queues, and exposes the accelerometer and the gyroscope as
+	  IIO devices.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called exynos2200-chub.
