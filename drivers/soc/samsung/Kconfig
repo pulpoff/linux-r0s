@@ -83,6 +83,15 @@ config EXYNOS2200_G3D_POWER
 	  Debugfs-driven power-on of the Exynos 2200 GPU block (PMU sequence
 	  and TZPC restore), for bringing up the Xclipse 920.
 
+config EXYNOS2200_GNSS
+	tristate "Exynos 2200 GNSS (Kepler) interface"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on HAVE_ARM_SMCCC && MFD_SYSCON
+	help
+	  Power, firmware load and the shared-memory IPC of the GNSS
+	  receiver inside the Exynos 2200, with the /dev/gnss_ipc ioctl
+	  ABI of Samsung's gnssif driver for the phone's own GNSS daemon.
+
 config EXYNOS2200_SLEEP_GUARD
 	tristate "Exynos 2200 suspend-to-idle guard"
 	depends on ARCH_EXYNOS || COMPILE_TEST
