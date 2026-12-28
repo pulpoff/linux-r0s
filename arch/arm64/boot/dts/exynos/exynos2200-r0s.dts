@@ -419,6 +419,25 @@
 				samsung,rtc;
 
 				regulators {
+					/*
+					 * VDD_NFC 1.8 V: the NFC controller's PVDD and the
+					 * rear light sensor's bus supply (stock dt-r0s.dts
+					 * LDO23 "vdd_ldo23", 23407-23414; pn547 and
+					 * nfc_platform nfc_pvdd-supply, als_rear
+					 * vbus_1p8-supply). Stock's NFC driver turns it on
+					 * at probe (pn547,late_pvdd_en) and leaves it on;
+					 * nxp-nci has no supply of its own, so it stays on.
+					 * Without a node the regulator core would not know
+					 * it, and with one but no consumer it would turn it
+					 * off as unused.
+					 */
+					ldo23m: ldo23m {
+						regulator-name = "vdd_nfc_1p8";
+						regulator-min-microvolt = <1800000>;
+						regulator-max-microvolt = <1800000>;
+						regulator-always-on;
+					};
+
 					ldo28m: ldo28m {
 						regulator-name = "tsp_io";
 						regulator-min-microvolt = <1800000>;
@@ -1343,4 +1362,49 @@
 /* r0s Bluetooth is part of the QCA6490 combo, not the b0s BCM4345 on UART1 */
 &serial_1 {
 	/delete-node/ bluetooth;
+};
+
+/*
+ * NFC: NXP SN220 (stock "pn547" node, the name only) at 0x28 on CMGP USI2's
+ * HSI2C 28 (stock dt-r0s.dts hsi2c@14F40000, 3252-3301: 400 kHz, pins
+ * gpm4-0 SCL / gpm4-1 SDA, hsi2c28-bus 17759-17765), beside the rear light
+ * sensor TSL2510 at 0x29 (no driver here). IRQ gpa2-3 (pn547,irq-gpio),
+ * rising as most nxp-nci boards have it; VEN the sub PMIC's GPIO 10
+ * (pn547,ven-gpio <s2mps26-gpio 10>, nfc_en 21588-21595: an output); no
+ * firmware-download pin (the SN2xx downloads in NCI mode, never asked here);
+ * CLK_REQ gpa4-0 in its function 2 with a pull-down (nfc_clk_req
+ * 19797-19802; clkctrl-reg 0: no AP clock register, the request goes to the
+ * clock logic by the pin's function). PVDD is ldo23m above. The chip runs
+ * the firmware and configuration in its own memory: no firmware file is
+ * given to it, and the eSE behind it (stock ese_spi@0 "p61", 10081-10092,
+ * on its own SPI) is not described.
+ */
+&pinctrl_alive {
+	nfc_clk_req: nfc-clk-req-pins {
+		samsung,pins = "gpa4-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+};
+
+&usi_cmgp2 {
+	samsung,mode = <USI_MODE_I2C>;
+	/* as USI10's: the clock stays requested across a rebind */
+	samsung,clkreq-on;
+	status = "okay";
+};
+
+&hsi2c_28 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	nfc@28 {
+		compatible = "nxp,nxp-nci-i2c";
+		reg = <0x28>;
+		interrupt-parent = <&gpa2>;
+		interrupts = <3 IRQ_TYPE_EDGE_RISING>;
+		enable-gpios = <&s2mps26 10 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&nfc_clk_req>;
+	};
 };
