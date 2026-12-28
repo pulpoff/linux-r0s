@@ -568,6 +568,20 @@ config MCHP_LAN966X_PCI
 	    - lan966x-miim (MDIO_MSCC_MIIM)
 	    - lan966x-switch (LAN966X_SWITCH)
 
+config EXYNOS2200_CP
+	tristate "Exynos 2200 Shannon S5000AP modem (CP) boot and IPC (bring-up)"
+	depends on ARM64 && HAVE_ARM_SMCCC
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on MFD_SYSCON && NET && WWAN && OF_RESERVED_MEM
+	help
+	  Boots the Shannon S5000AP modem inside the Exynos 2200 (Galaxy S22)
+	  through the /dev/umts_boot0 ioctls of Samsung's modem_v1 interface,
+	  and gives its IPC channels, the remote file system channel, an AT
+	  port and rmnet0. Probe boots nothing. For bring-up; the boot does
+	  not complete yet.
+
+	  If unsure, say N.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"
