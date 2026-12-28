@@ -76,6 +76,13 @@ config EXYNOS_ARM64_COMMON_CLK
 	bool "Samsung Exynos ARMv8-family clock controller support" if COMPILE_TEST
 	depends on COMMON_CLK_SAMSUNG
 
+config EXYNOS2200_CIS_CLK
+	tristate "Exynos 2200 camera sensor master clock gates"
+	depends on COMMON_CLK_SAMSUNG && OF
+	help
+	  The Q-channel clock requests that let CMU_TOP's camera sensor
+	  clocks CIS_CLK0-3 out to the sensors on Exynos 2200 (Galaxy S22).
+
 config EXYNOS_AUDSS_CLK_CON
 	tristate "Samsung Exynos AUDSS clock controller support"
 	depends on COMMON_CLK_SAMSUNG
