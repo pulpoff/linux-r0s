@@ -243,6 +243,10 @@ static int initial = -1;
 module_param(initial, int, 0444);
 MODULE_PARM_DESC(initial, "level 0..255 to send once at load (-1: send nothing until the first write)");
 
+static bool blank_off;
+module_param(blank_off, bool, 0644);
+MODULE_PARM_DESC(blank_off, "blanked: DCS 28h display off after the dimmest level; unblank: 29h first");
+
 struct dcsbl {
 	struct device *dev;
 	void __iomem *dsim;
@@ -254,6 +258,7 @@ struct dcsbl {
 	unsigned int timeouts;
 	bool stuck;			/* a FIFO wait timed out, not seen empty since */
 	bool dead;			/* max_timeouts reached: nothing is queued any more */
+	bool display_off;		/* 28h sent, 29h not yet */
 	struct mutex reg_lock;		/* bl and conn; never taken under the backlight's locks */
 	struct backlight_device *bl;
 	struct device *conn;		/* the simpledrm connector (ref) */
@@ -667,16 +672,51 @@ static int dcsbl_send_level(struct dcsbl *d, int level)
 	return 0;
 }
 
+/*
+ * DCS 28h/29h inside level key 1, as Samsung's rainbow_r0 display-off and
+ * display-on sequences (no sleep-in: the panel keeps its settings and S-Boot's
+ * frames keep flowing). Under d->lock.
+ */
+static int dcsbl_send_display(struct dcsbl *d, bool on)
+{
+	u8 cmd = on ? MIPI_DCS_SET_DISPLAY_ON : MIPI_DCS_SET_DISPLAY_OFF;
+	int ret;
+
+	ret = dcsbl_dcs_write(d, s6e3fac_key1_on, sizeof(s6e3fac_key1_on));
+	if (!ret)
+		ret = dcsbl_dcs_write(d, &cmd, 1);
+	if (!ret)
+		ret = dcsbl_dcs_write(d, s6e3fac_key1_off, sizeof(s6e3fac_key1_off));
+	if (ret) {
+		dev_err(d->dev, "display %s (%02xh) not sent: %d\n", on ? "on" : "off", cmd, ret);
+		return ret;
+	}
+	d->display_off = !on;
+	if (on)
+		usleep_range(17000, 20000);	/* stock waits one frame after 29h */
+	if (READ_ONCE(verbose))
+		dev_info(d->dev, "display %s (%02xh)\n", on ? "on" : "off", cmd);
+	return 0;
+}
+
 static int dcsbl_update_status(struct backlight_device *bl)
 {
 	struct dcsbl *d = bl_get_data(bl);
-	/* blanked (bl_power, fb blank) is the dimmest level: the panel is never turned off here */
+	/*
+	 * blanked (bl_power, fb blank) is the dimmest level; with blank_off the
+	 * panel's display is also switched off (28h) until the next unblank
+	 */
+	bool blank = backlight_is_blank(bl);
 	int level = clamp(backlight_get_brightness(bl), 0, DCSBL_MAX_LEVEL);
 	int ret = 0;
 
 	mutex_lock(&d->lock);
-	if (level != d->level)
+	if (!blank && d->display_off)
+		ret = dcsbl_send_display(d, true);
+	if (!ret && level != d->level)
 		ret = dcsbl_send_level(d, level);
+	if (!ret && blank && READ_ONCE(blank_off) && !d->display_off)
+		ret = dcsbl_send_display(d, false);
 	mutex_unlock(&d->lock);
 	return ret;
 }
@@ -970,6 +1010,10 @@ static void dcsbl_remove(struct platform_device *pdev)
 	if (d->nb_registered)
 		bus_unregister_notifier(&platform_bus_type, &d->nb);
 	dcsbl_unregister_bl(d);
+	mutex_lock(&d->lock);
+	if (d->display_off)
+		dcsbl_send_display(d, true);
+	mutex_unlock(&d->lock);
 	if (d->fbdev)
 		put_device(d->fbdev);
 	dev_info(&pdev->dev, "removed; the panel keeps level %d\n", d->level);
