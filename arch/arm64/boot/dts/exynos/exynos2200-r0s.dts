@@ -156,11 +156,11 @@
 		};
 	};
 
-	/* Samsung's battery data: 4.4 V float, 3150 mA fast charge, 5000 mAh */
+	/* Samsung's battery data: 4.4 V float, 3150 mA fast charge, 3700 mAh (r0s = S22, SM-S901) */
 	battery: battery {
 		compatible = "simple-battery";
 		voltage-max-design-microvolt = <4400000>;
-		charge-full-design-microamp-hours = <5000000>;
+		charge-full-design-microamp-hours = <3700000>;
 		constant-charge-current-max-microamp = <3150000>;
 	};
 
