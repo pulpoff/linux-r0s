@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * r0s (Galaxy S22, SM-S901B, Exynos 2200 / s5e9925) modem (CP) nodes.
+ *
+ * Shannon S5000AP integrated CP (stock mif,name "s5133ap"), shared-memory
+ * link. Driven by the mainline exynos2200-cp driver (drivers/misc, the 2200
+ * variant of exynos9820-cp). Values transcribed in full from the stock DT
+ * (capture/dt-r0s.dts, node "cpif" compatible "samsung,exynos-cp"):
+ * the mif,* link params, the AP<->CP doorbells, the ISSR value-register boxes,
+ * the complete sbi_* status-word field set, the DL+UL/36-bit pktproc layout,
+ * and the full iodevs channel map. cp_mailbox "samsung,exynos-cp-mailbox"
+ * @0x15940000 and cp_shmem "samsung,exynos-cp-shmem" are kept as stock.
+ *
+ * #include this from exynos2200-r0s.dts to wire the modem in-tree. The CP
+ * reserved-memory carve-outs cp_rmem/cp_rmem1 already live in
+ * exynos2200-r0s.dts and are only referenced here; do not remove or resize
+ * them. The runtime stage-1 load test applies a generated overlay
+ * (modem-bringup/exynos2200-cp.dtso); loading the driver boots nothing.
+ *
+ * PLACEMENT: in the *stock* DT these nodes sit at root with 3-cell reg because
+ * the stock root is #address-cells=2/#size-cells=1. The mainline
+ * exynos2200-r0s tree is different: its root neither translates a direct MMIO
+ * child nor populates a platform device from a root node, so the nodes are
+ * attached to soc@0 (a simple-bus, #address-cells=1/#size-cells=1 with a
+ * ranges map) via &{/soc@0} below, and cp_mailbox's reg is the 2-cell
+ * <addr size> form. This was confirmed at runtime: the stage-1 overlay
+ * targeting "/" failed with "cpif: error -EINVAL: mbox reg", and the same
+ * overlay re-targeted to &{/soc@0} with a 2-cell reg probed cleanly. The
+ * fields below (channels, sbi_*, pktproc, ISSR) are placement-independent.
+ */
+
+/*
+ * All three nodes hang off soc@0: cpif is a platform device and is only probed
+ * when it sits under the simple-bus soc node (confirmed at runtime), and
+ * cp_mailbox's MMIO reg only translates through soc@0's ranges. soc@0 is
+ * #address-cells=1/#size-cells=1, so reg is the 2-cell <addr size> form.
+ */
+&{/soc@0} {
+	cp_mailbox: cp_mailbox@15940000 {
+		compatible = "samsung,exynos-cp-mailbox";
+		reg = <0x15940000 0x200>;
+		interrupts = <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH 0>,	/* 0x2b */
+			     <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH 0>,	/* 0x2c */
+			     <GIC_SPI 45 IRQ_TYPE_LEVEL_HIGH 0>,	/* 0x2d */
+			     <GIC_SPI 46 IRQ_TYPE_LEVEL_HIGH 0>,	/* 0x2e */
+			     <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH 0>;	/* 0x2f */
+		num_shared_reg = <0x0a>;
+		use_sw_reset_reg = <0x0>;
+		status = "okay";
+	};
+
+	cp_shmem: cp_shmem {
+		compatible = "samsung,exynos-cp-shmem";
+		cp_num = <0x0>;
+		use_mem_map_on_cp = <0x1>;
+		/* regions (name, index, offset, size, rmem) from the stock cp_shmem */
+		regions {
+			cp     { region,name = "CP";      region,index = <0x0>;  region,offset = <0x0>;        region,size = <0x0d000000>; region,rmem = <0x0>; };
+			vss    { region,name = "VSS";     region,index = <0x1>;  region,offset = <0x0d000000>; region,size = <0x00800000>; region,rmem = <0x0>; };
+			l2b    { region,name = "L2B";     region,index = <0x2>;  region,offset = <0x01000000>; region,size = <0x08c00000>; region,rmem = <0x1>; };
+			btl    { region,name = "BTL";     region,index = <0x5>;  region,offset = <0x0a000000>; region,size = <0x02000000>; region,rmem = <0x1>; };
+			btle   { region,name = "BTLE";    region,index = <0x6>;  region,offset = <0x0c000000>; region,size = <0x02000000>; region,rmem = <0x1>; };
+			pktproc{ region,name = "PKTPROC"; region,index = <0x7>;  region,offset = <0x00800000>; region,size = <0x00800000>; region,rmem = <0x1>; };
+			ddm    { region,name = "DDM";     region,index = <0xc>;  region,offset = <0x09c00000>; region,size = <0x00400000>; region,rmem = <0x1>; };
+		};
+	};
+
+	cpif: cpif {
+		compatible = "samsung,exynos2200-cp";
+		status = "disabled";		/* okay in the runtime overlay / when #included */
+
+		/* carve-out: both CP reserved regions */
+		memory-region = <&cp_rmem>, <&cp_rmem1>;
+
+		/* AP<->CP mailbox + its sysreg */
+		mbox = <&cp_mailbox>;
+		ap2cp_cfg_addr = <0x19020000>;		/* "ap2cp-cfg" sysreg */
+		samsung,pmu-syscon = <&pmu_system_controller>;
+
+		/* CP RESET_REQ (PMU) */
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_SPI 629 IRQ_TYPE_LEVEL_HIGH 0>;	/* 0x275 */
+		interrupt-names = "RESET_REQ";
+
+		/* link */
+		mif,name = "s5133ap";
+		mif,cp_num = <0x0>;
+		mif,modem_type = <0x0>;
+		mif,link_type = <0x0>;			/* LINKDEV_SHMEM */
+		mif,link_name = "shmem";
+		mif,protocol = <0x0>;			/* SIPC */
+		mif,ipc_version = <0x32>;		/* SIPC 5.0 */
+		mif,link_attrs = <0x7c9>;
+		mif,capability_check = <0x1>;
+		mif,interrupt_types = <0x0>;
+
+		/* AP->CP doorbell indices (INTGR0 bits) */
+		mif,int_ap2cp_msg = <0x0>;
+		mif,int_ap2cp_wakeup = <0x1>;
+		mif,int_ap2cp_status = <0x2>;
+		mif,int_ap2cp_active = <0x3>;
+		mif,int_ap2cp_lcd_status = <0x4>;
+		mif,int_ap2cp_llc_status = <0x5>;
+		mif,int_ap2cp_clatinfo_send = <0x6>;
+		mif,int_ap2cp_uart_noti = <0xf>;
+
+		/* CP->AP doorbell indices (INTSR0 bits) */
+		mif,irq_cp2ap_msg = <0x0>;
+		mif,irq_cp2ap_status = <0x2>;
+		mif,irq_cp2ap_active = <0x3>;
+		mif,irq_cp2ap_llc_status = <0x5>;
+		mif,irq_cp2ap_clatinfo_ack = <0x6>;
+		mif,irq_cp2ap_wakelock = <0x8>;
+		mif,irq_cp2ap_ratmode = <0x9>;
+
+		/* shared value-register (ISSR) boxes: <box byte-offset> */
+		/* control words live at IPC base + cmsg_offset (stock cpif
+		 * init_info_region, cpif/link_device.c:4619-4625; r0s stock DT
+		 * cmsg_offset = <0xc0>, capture/dt-r0s.dts cpif node) */
+		cmsg_offset = <0xc0>;
+		ap2cp_msg = <0x3 0x0>;
+		cp2ap_msg = <0x3 0x4>;
+		ap2cp_united_status = <0x3 0x8>;
+		cp2ap_united_status = <0x3 0xc>;
+		ap2cp_llc_status = <0x3 0x10>;
+		cp2ap_llc_status = <0x3 0x14>;
+		ap2cp_clatinfo_xlat_v4_addr = <0x3 0x18>;
+		ap2cp_clatinfo_xlat_addr_0 = <0x3 0x1c>;
+		ap2cp_clatinfo_xlat_addr_1 = <0x3 0x20>;
+		ap2cp_clatinfo_xlat_addr_2 = <0x3 0x24>;
+		ap2cp_clatinfo_xlat_addr_3 = <0x3 0x28>;
+		ap2cp_clatinfo_index = <0x3 0x2c>;
+		ap2cp_kerneltime_sec = <0x3 0x38>;
+		ap2cp_kerneltime_usec = <0x3 0x3c>;
+
+		/* status-word bit fields (pos / mask) -- full stock set */
+		sbi_cp_status_pos = <0x1>;		sbi_cp_status_mask = <0xf>;
+		sbi_ap_status_pos = <0x1>;		sbi_ap_status_mask = <0xf>;
+		sbi_pda_active_pos = <0x5>;		sbi_pda_active_mask = <0x1>;
+		sbi_lte_active_pos = <0x5>;		sbi_lte_active_mask = <0x1>;
+		sbi_cp2ap_wakelock_pos = <0x6>;		sbi_cp2ap_wakelock_mask = <0x1>;
+		sbi_sys_rev_pos = <0x6>;		sbi_sys_rev_mask = <0xff>;
+		sbi_cp_evs_mode_pos = <0x7>;		sbi_cp_evs_mode_mask = <0x1>;
+		sbi_ds_det_pos = <0xe>;			sbi_ds_det_mask = <0x3>;
+		sbi_uart_noti_pos = <0x10>;		sbi_uart_noti_mask = <0x1>;
+		sbi_crash_type_pos = <0x17>;		sbi_crash_type_mask = <0xf>;
+		sbi_cp_rat_mode_pos = <0x1a>;		sbi_cp_rat_mode_mask = <0x3f>;
+		sbi_lcd_status_pos = <0x1b>;		sbi_lcd_status_mask = <0x1>;
+		/* LLC way/alloc/return/request/target (stock, driver-optional) */
+		sbi_ap_llc_request_pos = <0xe>;		sbi_ap_llc_request_mask = <0x1>;
+		sbi_cp_llc_request_pos = <0xe>;		sbi_cp_llc_request_mask = <0x1>;
+		sbi_ap_llc_alloc_pos = <0x8>;		sbi_ap_llc_alloc_mask = <0x1>;
+		sbi_cp_llc_alloc_pos = <0x8>;		sbi_cp_llc_alloc_mask = <0x1>;
+		sbi_ap_llc_return_pos = <0x9>;		sbi_ap_llc_return_mask = <0xf>;
+		sbi_cp_llc_return_pos = <0x9>;		sbi_cp_llc_return_mask = <0xf>;
+		sbi_ap_llc_target_pos = <0xd>;		sbi_ap_llc_target_mask = <0x1>;
+		sbi_cp_llc_target_pos = <0xd>;		sbi_cp_llc_target_mask = <0x1>;
+		sbi_ap_llc_way_pos = <0x0>;		sbi_ap_llc_way_mask = <0xff>;
+		sbi_cp_llc_way_pos = <0x0>;		sbi_cp_llc_way_mask = <0xff>;
+		sbi_ext_backtrace_pos = <0x11>;		sbi_ext_backtrace_mask = <0x1>;
+		sbi_ext_backtrace_ext_pos = <0x12>;	sbi_ext_backtrace_ext_mask = <0x1>;
+
+		/* packet processor (DL+UL, 36-bit addressing, dedicated BAAW) */
+		pktproc_cp_base = <0xa 0x90800000>;
+		pktproc_use_36bit_addr = <0x1>;
+		pktproc_dl_support = <0x1>;
+		pktproc_dl_version = <0x2>;
+		pktproc_dl_num_queue = <0x1>;
+		pktproc_dl_desc_mode = <0x1>;
+		pktproc_dl_info_rgn_offset = <0x0>;	pktproc_dl_info_rgn_size = <0x1000>;
+		pktproc_dl_desc_rgn_offset = <0x2000>;	pktproc_dl_desc_rgn_size = <0x1fe000>;
+		pktproc_dl_buff_rgn_offset = <0x700000>; pktproc_dl_buff_rgn_size = <0x1000000>;
+		pktproc_dl_max_packet_size = <0x800>;
+		pktproc_dl_use_napi = <0x1>;
+		pktproc_dl_use_netrx_mng = <0x1>;	pktproc_dl_netrx_capacity = <0x2710>;
+		pktproc_dl_use_dedicated_baaw = <0x1>;
+		pktproc_dl_buff_rgn_cached = <0x1>;
+		pktproc_dl_use_exclusive_irq = <0x1>;
+		pktproc_dl_exclusive_irq_idx = <0x1 0x2 0x3 0x4>;
+		pktproc_ul_support = <0x1>;
+		pktproc_ul_num_queue = <0x2>;
+		pktproc_ul_info_rgn_offset = <0x1000>;	pktproc_ul_info_rgn_size = <0x1000>;
+		pktproc_ul_desc_rgn_offset = <0x200000>; pktproc_ul_desc_rgn_size = <0x100000>;
+		pktproc_ul_buff_rgn_offset = <0x300000>; pktproc_ul_buff_rgn_size = <0x400000>;
+		pktproc_ul_max_packet_size = <0x800>;
+		pktproc_ul_padding_required = <0x1>;
+		pktproc_ul_hiprio_ack_only = <0x1>;
+
+		/* legacy (fmt/raw) ring geometry from stock, for the boot handshake */
+		legacy_fmt_head_tail_offset = <0x10>;
+		legacy_fmt_buffer_offset = <0x1000>;
+		legacy_fmt_txq_size = <0x1000>;		legacy_fmt_rxq_size = <0x1000>;
+		legacy_raw_head_tail_offset = <0x20>;
+		legacy_raw_buffer_offset = <0x3000>;
+		legacy_raw_txq_size = <0x1fd000>;	legacy_raw_rxq_size = <0x200000>;
+
+		/* io_devices: the stock 2200 SIPC5 channel map (NOTE: differs from
+		 * the 9820 -- umts_boot0 ch 0xd7, umts_ipc ch 0xeb, umts_rfs0 ch
+		 * 0xf5, rmnet ch 0x0a). The driver must use THIS map (not the 9820
+		 * built-in table) before a CP boot. */
+		iodevs {
+			io_device_0 { iod,name = "umts_cass";       iod,ch = <0x23>; iod,attrs = <0x82>;   iod,link_type = <0x0>; iod,format = <0x1>; iod,io_type = <0x1>; iod,dl_buffer_size = <0x800>; iod,ul_buffer_size = <0x800>; iod,ul_num_buffers = <0x10>; iod,dl_num_buffers = <0x10>; iod,max_tx_size = <0x800>; };
+			io_device_1 { iod,name = "umts_ipc";        iod,ch = <0xeb>; iod,attrs = <0x2082>; iod,link_type = <0x0>; iod,format = <0x0>; iod,io_type = <0x1>; iod,dl_buffer_size = <0x1000>; iod,ul_buffer_size = <0x1000>; iod,ch_count = <0x2>; iod,ul_num_buffers = <0x10>; iod,dl_num_buffers = <0x20>; };
+			io_device_2 { iod,name = "umts_rfs0";       iod,ch = <0xf5>; iod,attrs = <0x82>;   iod,link_type = <0x0>; iod,format = <0x2>; iod,io_type = <0x1>; iod,dl_buffer_size = <0x800>; iod,ul_buffer_size = <0x800>; iod,ul_num_buffers = <0x10>; iod,dl_num_buffers = <0x200>; };
+			io_device_3 { iod,name = "umts_csd";        iod,ch = <0x01>; iod,attrs = <0x82>;   iod,link_type = <0x0>; iod,format = <0x1>; iod,io_type = <0x1>; iod,dl_buffer_size = <0x800>; iod,ul_buffer_size = <0x800>; iod,ul_num_buffers = <0x20>; iod,dl_num_buffers = <0x40>; };
+			io_device_4 { iod,name = "umts_router";     iod,ch = <0x19>; iod,attrs = <0x82>;   iod,link_type = <0x0>; iod,format = <0x1>; iod,io_type = <0x1>; iod,dl_buffer_size = <0x800>; iod,ul_buffer_size = <0x800>; iod,ul_num_buffers = <0x10>; iod,dl_num_buffers = <0x10>; };
+			io_device_5 { iod,name = "umts_dm0";        iod,ch = <0x1c>; iod,attrs = <0x82>;   iod,link_type = <0x0>; iod,format = <0x1>; iod,io_type = <0x1>; iod,dl_buffer_size = <0x800>; iod,ul_buffer_size = <0x800>; iod,ul_num_buffers = <0x10>; iod,dl_num_buffers = <0x80>; };
+			io_device_6 { iod,name = "ipc_loopback0";   iod,ch = <0xf4>; iod,attrs = <0x82>;   iod,link_type = <0x0>; iod,format = <0x0>; iod,io_type = <0x1>; iod,dl_buffer_size = <0x800>; iod,ul_buffer_size = <0x800>; iod,ul_num_buffers = <0x10>; iod,dl_num_buffers = <0x20>; };
+			io_device_7 { iod,name = "rmnet";           iod,ch = <0x0a>; iod,attrs = <0x2180>; iod,link_type = <0x0>; iod,format = <0x1>; iod,io_type = <0x2>; iod,dl_buffer_size = <0x800>; iod,ul_buffer_size = <0x800>; iod,ch_count = <0x8>; iod,ul_num_buffers = <0x0>; iod,dl_num_buffers = <0x0>; };
+			io_device_8 { iod,name = "multipdp_hiprio"; iod,ch = <0x00>; iod,attrs = <0x180>;  iod,link_type = <0x0>; iod,format = <0x3>; iod,io_type = <0x3>; iod,dl_buffer_size = <0x800>; iod,ul_buffer_size = <0x800>; iod,ul_num_buffers = <0x100>; iod,dl_num_buffers = <0x400>; };
+			io_device_9 { iod,name = "multipdp";        iod,ch = <0x00>; iod,attrs = <0x180>;  iod,link_type = <0x0>; iod,format = <0x3>; iod,io_type = <0x3>; iod,dl_buffer_size = <0x800>; iod,ul_buffer_size = <0x800>; iod,ul_num_buffers = <0x200>; iod,dl_num_buffers = <0x400>; };
+			io_device_10 { iod,name = "umts_boot0";     iod,ch = <0xd7>; iod,attrs = <0x02>;   iod,link_type = <0x0>; iod,format = <0x4>; iod,io_type = <0x0>; };
+			io_device_11 { iod,name = "umts_ramdump0";  iod,ch = <0xe1>; iod,attrs = <0x202>;  iod,link_type = <0x0>; iod,format = <0x5>; iod,io_type = <0x0>; };
+			io_device_12 { iod,name = "smd4";           iod,ch = <0x21>; iod,attrs = <0x882>;  iod,link_type = <0x0>; iod,format = <0x1>; iod,io_type = <0x1>; iod,dl_buffer_size = <0x800>; iod,ul_buffer_size = <0x800>; iod,option_region = "kor_skt"; iod,ul_num_buffers = <0x10>; iod,dl_num_buffers = <0x80>; };
+			io_device_13 { iod,name = "umts_ciq0";      iod,ch = <0x1a>; iod,attrs = <0x882>;  iod,link_type = <0x0>; iod,format = <0x1>; iod,io_type = <0x1>; iod,dl_buffer_size = <0x800>; iod,ul_buffer_size = <0x800>; iod,option_region = "usa_spr"; iod,ul_num_buffers = <0x10>; iod,dl_num_buffers = <0x80>; };
+		};
+	};
+};
