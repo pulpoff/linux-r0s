@@ -64,6 +64,8 @@
 #define CS40L26_IRQ1_EINT_1		0x10010
 #define CS40L26_IRQ1_MASK_1		0x10110
 #define CS40L26_MIXER_NGATE_CH1_CFG	0x12004
+#define CS40L26_DSP_MBOX_1		0x13000	/* stock cs40l26.h:314-321: DSP_MBOX_1-8 */
+#define CS40L26_DSP_MBOX_END		0x13020
 #define CS40L26_DSP_VIRTUAL1_MBOX_1	0x13020
 #define CS40L26_A1_PM_TIMEOUT_TICKS	0x02800368
 #define CS40L26_XM_FW_ID		0x0280000c	/* stock CL_DSP_HALO_XM_FW_ID_REG */
@@ -530,6 +532,26 @@ static int cs40l26_pre_config(struct cs40l26 *h)
 	}
 
 	return cs40l26_write(h, CS40L26_DSP1_CCM_CORE_CONTROL, CS40L26_CCM_CORE_KILL);
+}
+
+/*
+ * The firmware's message queue lies in XM or, as the r0s's 39.2.22 has it (0x13004, 7 words),
+ * in the DSP's own mailbox registers DSP_MBOX_2-8, which stock reads as it reads any queue
+ * (cs40l26_mbox_buffer_read, :707-775) and lists as readable (cs40l26-tables.c:472-479). Only
+ * these two ranges are read.
+ */
+static bool cs40l26_queue_in(const struct cs40l26 *h, unsigned int lo, unsigned int hi)
+{
+	return h->q_base >= lo && h->q_base < hi && h->q_len * 4 <= hi - h->q_base;
+}
+
+static bool cs40l26_queue_ok(const struct cs40l26 *h)
+{
+	if (h->q_base % 4 || !h->q_len || h->q_len > 1024 || h->q_rd < h->q_base || h->q_rd % 4 ||
+	    h->q_rd > h->q_base + (h->q_len - 1) * 4)
+		return false;
+	return cs40l26_queue_in(h, CS40L26_DSP_XM_UNPACKED24, CS40L26_DSP_XM_UNPACKED24_END) ||
+	       cs40l26_queue_in(h, CS40L26_DSP_MBOX_1, CS40L26_DSP_MBOX_END);
 }
 
 /* --- boot: stock cs40l26_dsp_config (cs40l26.c:4861-5085), from cs_dsp_run's post_run */
@@ -1324,10 +1346,8 @@ static int cs40l26_dsp_config(struct cs40l26 *h)
 		ret = cs40l26_read(h, h->r.queue + 12, &h->q_rd);
 	if (ret)
 		return ret;
-	if (h->q_base < CS40L26_DSP_XM_UNPACKED24 || h->q_base % 4 || !h->q_len || h->q_len > 1024 ||
-	    h->q_base + h->q_len * 4 > CS40L26_DSP_XM_UNPACKED24_END || h->q_rd < h->q_base ||
-	    h->q_rd % 4 || h->q_rd > h->q_base + (h->q_len - 1) * 4) {
-		dev_warn(h->dev, "message queue 0x%x+%u (read 0x%x) not in XM: not drained\n",
+	if (!cs40l26_queue_ok(h)) {
+		dev_warn(h->dev, "message queue 0x%x+%u (read 0x%x) not in XM or the DSP mailboxes: not drained\n",
 			 h->q_base, h->q_len, h->q_rd);
 		h->q_len = 0;
 	}
