@@ -95,4 +95,15 @@ config EXYNOS2200_SLEEP_GUARD
 	  resume step hangs; an optional timer wakes the system; power-domain
 	  states are logged around each transition.
 
+config EXYNOS2200_CAM_POWER
+	tristate "Exynos 2200 camera power domains"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on HAVE_ARM_SMCCC && MFD_SYSCON
+	help
+	  Powers the Exynos 2200 camera power domains NOCL1C, CSIS and
+	  ALLCSIS on and off with the sequences of Samsung's stock kernel:
+	  the PMU switches, the TZPC restore through EL3, EL2's S2MPU
+	  restore and the CMU setup, never touching a camera block before
+	  its domains read on.
+
 endif
