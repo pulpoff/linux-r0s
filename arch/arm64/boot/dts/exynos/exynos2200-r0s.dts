@@ -159,15 +159,18 @@
 	/*
 	 * The motor's CS40L26A haptic driver. Samsung has it at 0x40 on I3C9 (i3c@11cd0000,
 	 * legacy I2C at 400 kHz, pins gpc9-0/gpc9-1); mainline has no Exynos I3C master, so the
-	 * two pins are bit-banged: SCL gpc9-0, SDA gpc9-1 (as found on the phone). The reset line
-	 * gpg0-0 is released (high) by cirrus,cs40l26a's driver, the state S-Boot leaves it in;
-	 * the interrupt line (gpa2-2) is not used: the driver polls.
+	 * two pins are bit-banged: SCL gpc9-0, SDA gpc9-1 (as found on the phone). 2 us is the
+	 * fastest delay tried: the firmware download read back as written and 200 effects ran
+	 * with no bus error, a warm start taking 1.7 ms (4.7 at 20 us). The cirrus,cs40l26a
+	 * driver pulses the reset line gpg0-0 at probe and holds it low at remove; until it binds
+	 * the line stays as S-Boot left it, released. The interrupt line (gpa2-2) is not used:
+	 * the driver polls.
 	 */
 	i2c-haptic {
 		compatible = "i2c-gpio";
 		scl-gpios = <&gpc9 0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN | GPIO_PULL_UP)>;
 		sda-gpios = <&gpc9 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN | GPIO_PULL_UP)>;
-		i2c-gpio,delay-us = <20>;
+		i2c-gpio,delay-us = <2>;
 		i2c-gpio,timeout-ms = <100>;
 		#address-cells = <1>;
 		#size-cells = <0>;
