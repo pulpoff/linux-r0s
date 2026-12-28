@@ -279,6 +279,10 @@
 #define CHUB_FIRST_SAMPLE_MS		500
 #define CHUB_CAL_DIR			CHUB_FW_DIR "cal/"
 #define CHUB_CAL_MAX			256	/* a larger file is refused */
+#define CHUB_CAL_FIRST_MS		30000	/* after the first calibration report: an event */
+#define CHUB_CAL_EVERY_MS		600000	/* then at most one event in this time */
+/* runtime_cal: stock's gyro_cal_data layout (nh ssp.h:60-63), gyro s32 x3 at 0, mag at 12 */
+#define CHUB_RT_CAL_LEN			(12 + MAG_CAL_LEN)
 
 static char *fw = CHUB_FW_DEFAULT;
 module_param(fw, charp, 0444);
@@ -477,10 +481,16 @@ struct chub {
 	u8 mag_matrix[MAG_MATRIX_LEN], fcd_matrix[MAG_MATRIX_LEN];
 	bool have_mag_matrix, have_fcd_matrix;
 
-	/* factory calibration from the EFS copies: never logged, never written back */
+	/* the copies in CHUB_CAL_DIR, read at hub boot under lock: never logged or written */
 	s32 acc_cal[3], gyro_cal[3];
 	u8 mag_cal[MAG_CAL_LEN], light_cal_data[8];
 	bool acc_cal_ok, light_cal_ok;
+	/* the hub's own reports since its boot (HUB_GYRO_CAL, HUB_MAG_CAL), rx_lock */
+	u8 rt_gyro[12], rt_mag[MAG_CAL_LEN];
+	u32 rt_gyro_n, rt_mag_n;
+	struct delayed_work cal_work;	/* the rate-limited S22_CHUB_CAL=new uevent */
+	unsigned long cal_next;		/* jiffies: no event before this */
+	u32 cal_events;
 
 	struct mutex lock;		/* boot, stop, state */
 	struct mutex io_lock;		/* one SSP transfer at a time */
@@ -913,6 +923,48 @@ static void chub_sample(struct chub *ch, u8 type, const u8 *d)
 		iio_trigger_poll_nested(ch->compass_trig);
 }
 
+/*
+ * The hub's own calibration as it learns it. Stock writes the gyro's to
+ * gyro_cal_data at 0, not while the AP sleeps, and the mag's at 12 (nh
+ * ssp_data.c:570-586, factory/gyroscope.c:57-88, magnetometer.c:420-455).
+ * Here the kernel writes nothing: runtime_cal shows the values, and a
+ * change uevent (S22_CHUB_CAL=new) tells userspace to save them,
+ * CHUB_CAL_FIRST_MS after the first report, then at most one per
+ * CHUB_CAL_EVERY_MS. From the mailbox thread.
+ */
+static void chub_cal_report(struct chub *ch, bool gyro, const u8 *d)
+{
+	unsigned long flags, now = jiffies, next;
+
+	if (gyro && READ_ONCE(ch->pm_asleep))
+		return;
+	spin_lock_irqsave(&ch->rx_lock, flags);
+	if (gyro) {
+		memcpy(ch->rt_gyro, d, sizeof(ch->rt_gyro));
+		ch->rt_gyro_n++;
+	} else {
+		memcpy(ch->rt_mag, d, sizeof(ch->rt_mag));
+		ch->rt_mag_n++;
+	}
+	spin_unlock_irqrestore(&ch->rx_lock, flags);
+	if (delayed_work_pending(&ch->cal_work))
+		return;
+	next = READ_ONCE(ch->cal_next);
+	schedule_delayed_work(&ch->cal_work,
+			      !READ_ONCE(ch->cal_events) ? msecs_to_jiffies(CHUB_CAL_FIRST_MS) :
+			      time_after(next, now) ? next - now : 0);
+}
+
+static void chub_cal_work(struct work_struct *w)
+{
+	struct chub *ch = container_of(to_delayed_work(w), struct chub, cal_work);
+	char *env[] = { "S22_CHUB_CAL=new", NULL };
+
+	WRITE_ONCE(ch->cal_next, jiffies + msecs_to_jiffies(CHUB_CAL_EVERY_MS));
+	WRITE_ONCE(ch->cal_events, ch->cal_events + 1);
+	kobject_uevent_env(&ch->dev->kobj, KOBJ_CHANGE, env);
+}
+
 /* parse_dataframe (nh ssp_data.c:493-647): only what this driver uses is acted on */
 static void chub_frame(struct chub *ch, const u8 *p, u32 len)
 {
@@ -959,10 +1011,16 @@ static void chub_frame(struct chub *ch, const u8 *p, u32 len)
 		case HUB_TS_OFFSET:
 			i += 8;
 			break;
-		case HUB_GYRO_CAL:
+		case HUB_GYRO_CAL:	/* nh ssp_data.c:570-581: s32 x, y, z */
+			if (i + 12 > len)
+				goto bad;
+			chub_cal_report(ch, true, p + i);
 			i += 12;
 			break;
 		case HUB_MAG_CAL:	/* nh ssp_data.c:582-586, factory/magnetometer.c:420-455 */
+			if (i + MAG_CAL_LEN > len)
+				goto bad;
+			chub_cal_report(ch, false, p + i);
 			i += MAG_CAL_LEN;
 			break;
 		case HUB_SCONTEXT_DATA:
@@ -1518,9 +1576,14 @@ static int chub_nonzero(const u8 *p, size_t n)
 static void chub_load_cal(struct chub *ch)
 {
 	u8 b[64] = { 0 };
+	unsigned long flags;
 	ssize_t n;
 	int i, nz;
 
+	spin_lock_irqsave(&ch->rx_lock, flags);	/* this hub boot's reports start from the copies */
+	ch->rt_gyro_n = 0;
+	ch->rt_mag_n = 0;
+	spin_unlock_irqrestore(&ch->rx_lock, flags);
 	memset(ch->acc_cal, 0, sizeof(ch->acc_cal));
 	memset(ch->gyro_cal, 0, sizeof(ch->gyro_cal));
 	memset(ch->mag_cal, 0, sizeof(ch->mag_cal));
@@ -2522,10 +2585,13 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
 		       ch->fw_rev, ch->scanning, ch->accel_range, ch->frames, ch->items, ch->ipc_err);
 	n += sysfs_emit_at(buf, n, "compass %s heading %d accuracy %u\n"
 			   "pm sleeps %u wakes %u last_alive_ms %d asleep %d irq_wake %d\n"
-			   "cal %d light_cal %d acc_turned %d mag_turned %d\n",
+			   "cal %d light_cal %d acc_turned %d mag_turned %d\n"
+			   "learned gyro %u mag %u events %u\n",
 			   READ_ONCE(ch->compass_on) ? "on" : "off", READ_ONCE(ch->heading),
 			   READ_ONCE(ch->mag_accuracy), ch->pm_sleeps, ch->pm_wakes, ch->pm_alive_ms,
-			   ch->pm_asleep, irq_wake, cal, light_cal, acc_turned, mag_turned);
+			   ch->pm_asleep, irq_wake, cal, light_cal, acc_turned, mag_turned,
+			   READ_ONCE(ch->rt_gyro_n), READ_ONCE(ch->rt_mag_n),
+			   READ_ONCE(ch->cal_events));
 	n += sysfs_emit_at(buf, n, "%s", ch->log);
 	mutex_unlock(&ch->lock);
 	return n;
@@ -2575,14 +2641,75 @@ out:
 }
 static DEVICE_ATTR_WO(pm_cycle);
 
+static ssize_t runtime_cal_reports_show(struct device *dev, struct device_attribute *attr,
+					char *buf)
+{
+	struct chub *ch = dev_get_drvdata(dev);
+	unsigned long flags;
+	u32 g, m;
+
+	spin_lock_irqsave(&ch->rx_lock, flags);
+	g = ch->rt_gyro_n;
+	m = ch->rt_mag_n;
+	spin_unlock_irqrestore(&ch->rx_lock, flags);
+	return sysfs_emit(buf, "gyro %u mag %u events %u\n", g, m, READ_ONCE(ch->cal_events));
+}
+static DEVICE_ATTR_RO(runtime_cal_reports);
+
+/*
+ * runtime_cal (root only): what the next hub boot should be sent, in
+ * stock's gyro_cal_data layout: each part the hub reported since its boot,
+ * else the copy it was booted with (zeros if none). Userspace saves it
+ * (S22_CHUB_CAL=new, shutdown) and puts it back in CHUB_CAL_DIR at boot.
+ */
+static ssize_t runtime_cal_read(struct file *f, struct kobject *kobj,
+				const struct bin_attribute *attr, char *buf, loff_t off,
+				size_t count)
+{
+	struct chub *ch = dev_get_drvdata(kobj_to_dev(kobj));
+	u8 b[CHUB_RT_CAL_LEN];
+	unsigned long flags;
+	int i;
+
+	if (off >= CHUB_RT_CAL_LEN)
+		return 0;
+	mutex_lock(&ch->lock);		/* chub_load_cal runs under it */
+	for (i = 0; i < 3; i++)
+		put_unaligned_le32(ch->gyro_cal[i], b + 4 * i);
+	memcpy(b + 12, ch->mag_cal, MAG_CAL_LEN);
+	spin_lock_irqsave(&ch->rx_lock, flags);
+	if (ch->rt_gyro_n)
+		memcpy(b, ch->rt_gyro, sizeof(ch->rt_gyro));
+	if (ch->rt_mag_n)
+		memcpy(b + 12, ch->rt_mag, sizeof(ch->rt_mag));
+	spin_unlock_irqrestore(&ch->rx_lock, flags);
+	mutex_unlock(&ch->lock);
+	count = min_t(size_t, count, CHUB_RT_CAL_LEN - off);
+	memcpy(buf, b + off, count);
+	memzero_explicit(b, sizeof(b));
+	return count;
+}
+static const BIN_ATTR_ADMIN_RO(runtime_cal, CHUB_RT_CAL_LEN);
+
 static struct attribute *chub_attrs[] = {
 	&dev_attr_boot.attr,
 	&dev_attr_stop.attr,
 	&dev_attr_state.attr,
 	&dev_attr_pm_cycle.attr,
+	&dev_attr_runtime_cal_reports.attr,
 	NULL
 };
-ATTRIBUTE_GROUPS(chub);
+
+static const struct bin_attribute *const chub_bin_attrs[] = {
+	&bin_attr_runtime_cal,
+	NULL
+};
+
+static const struct attribute_group chub_group = {
+	.attrs = chub_attrs,
+	.bin_attrs = chub_bin_attrs,
+};
+__ATTRIBUTE_GROUPS(chub);
 
 /* ----------------------------------------------------------------- probe */
 
@@ -2628,6 +2755,7 @@ static int chub_probe(struct platform_device *pdev)
 	init_completion(&ch->reply);
 	INIT_WORK(&ch->stop_work, chub_stop_work);
 	INIT_WORK(&ch->log_work, chub_log_work);
+	INIT_DELAYED_WORK(&ch->cal_work, chub_cal_work);
 	ch->rxbuf = devm_kmalloc(dev, 4096, GFP_KERNEL);
 	if (!ch->rxbuf)
 		return -ENOMEM;
@@ -2725,6 +2853,7 @@ static void chub_remove(struct platform_device *pdev)
 		cancel_delayed_work_sync(&ch->sens[i].idle);
 	cancel_work_sync(&ch->stop_work);
 	cancel_work_sync(&ch->log_work);
+	cancel_delayed_work_sync(&ch->cal_work);
 }
 
 static const struct of_device_id chub_of_match[] = {
