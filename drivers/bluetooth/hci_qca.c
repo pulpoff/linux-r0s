@@ -23,8 +23,10 @@
 #include <linux/devcoredump.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
+#include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/acpi.h>
 #include <linux/platform_device.h>
 #include <linux/pwrseq/consumer.h>
@@ -1196,6 +1198,11 @@ static void qca_controller_memdump(struct work_struct *work)
 
 }
 
+static bool dbg_keep_dump;
+module_param(dbg_keep_dump, bool, 0644);
+MODULE_PARM_DESC(dbg_keep_dump, "r0s test (t8): pass the controller's memory dump to the driver (default: dropped, only its sequence numbers and size are printed)");
+static unsigned long r0s_dump_pkts, r0s_dump_bytes;
+
 static int qca_controller_memdump_event(struct hci_dev *hdev,
 					struct sk_buff *skb)
 {
@@ -1240,8 +1247,24 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 	 * dump will help in triaging the issues.
 	 */
 	if (skb->data[0] == HCI_EV_VENDOR &&
-	    get_unaligned_be16(skb->data + 2) == QCA_SSR_DUMP_HANDLE)
+	    get_unaligned_be16(skb->data + 2) == QCA_SSR_DUMP_HANDLE) {
+		if (!dbg_keep_dump) {
+			/* r0s test (t8): the dump is the controller's RAM (vendor code): dropped */
+			u16 seq = skb->len >= 6 ? get_unaligned_le16(skb->data + 4) : 0xfffe;
+
+			if (seq == 0 && skb->len >= 11)
+				bt_dev_info(hdev, "r0s-dbg: controller memory dump: packet sequence 0, dump size 0x%08x (%u bytes); dropped, not stored",
+					    get_unaligned_le32(skb->data + 7), get_unaligned_le32(skb->data + 7));
+			else if (seq == QCA_LAST_SEQUENCE_NUM)
+				bt_dev_info(hdev, "r0s-dbg: controller memory dump: last packet (sequence 0xffff) after %lu packets, %lu bytes; dropped",
+					    r0s_dump_pkts + 1, r0s_dump_bytes + skb->len);
+			r0s_dump_pkts++;
+			r0s_dump_bytes += skb->len;
+			kfree_skb(skb);
+			return 0;
+		}
 		return qca_controller_memdump_event(hdev, skb);
+	}
 
 	return hci_recv_frame(hdev, skb);
 }
@@ -1277,9 +1300,87 @@ static const struct h4_recv_pkt qca_recv_pkts[] = {
 	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind },
 };
 
+/* r0s test build: raw receive dump, a second version read at the new speed, BT_WAKE */
+static unsigned int dbg_probe;
+module_param(dbg_probe, uint, 0644);
+MODULE_PARM_DESC(dbg_probe, "r0s test: read the version again after the speed switch (1: then go on, 2: then stop)");
+static unsigned int dbg_rx_dump;
+module_param(dbg_rx_dump, uint, 0644);
+MODULE_PARM_DESC(dbg_rx_dump, "r0s test: hex-dump this many received bytes after BT_EN and after the speed switch");
+static unsigned int dbg_bt_wake;
+module_param(dbg_bt_wake, uint, 0644);
+MODULE_PARM_DESC(dbg_bt_wake, "r0s test: BT_WAKE from r0s-wake-gpios (0: not touched, 1: high while powered, 2: held low, 3: low at BT_EN, high from 10 ms before the first command)");
+static unsigned int dbg_host_pins;
+module_param(dbg_host_pins, uint, 0644);
+MODULE_PARM_DESC(dbg_host_pins, "r0s test (t8): at the serdev probe, select the bluetooth node's pinctrl state \"r0s-hostwake\" (HOST_WAKE gpa0-3 as EINT, pull-down, as stock)");
+static struct gpio_desc *dbg_wake;
+static unsigned int dbg_rx_left;
+static unsigned long dbg_rx_count;
+/* t8: the raw dump stops at a controller memory dump header (04 ff <len> 01 08) until the next
+ * power-on, so no dump content reaches the log; the packets are dropped in qca_recv_event
+ */
+static unsigned int r0s_dump_match;
+static bool r0s_dump_cut;
+
+static void dbg_rx_arm(void)
+{
+	dbg_rx_left = dbg_rx_dump;
+	dbg_rx_count = 0;
+}
+
+/* how many of the n bytes may be printed: all, or those before a memory dump header's 0x08 */
+static unsigned int dbg_rx_printable(const u8 *p, unsigned int n)
+{
+	unsigned int i;
+
+	if (r0s_dump_cut)
+		return 0;
+	for (i = 0; i < n; i++) {
+		u8 c = p[i];
+
+		switch (r0s_dump_match) {
+		case 1:
+			r0s_dump_match = c == 0xff ? 2 : c == 0x04;
+			break;
+		case 2:		/* the event's length */
+			r0s_dump_match = 3;
+			break;
+		case 3:
+			r0s_dump_match = c == 0x01 ? 4 : c == 0x04;
+			break;
+		case 4:
+			if (c == 0x08) {
+				r0s_dump_cut = true;
+				r0s_dump_match = 0;
+				return i;
+			}
+			r0s_dump_match = c == 0x04;
+			break;
+		default:
+			r0s_dump_match = c == 0x04;
+		}
+	}
+	return n;
+}
+
 static int qca_recv(struct hci_uart *hu, const void *data, int count)
 {
 	struct qca_data *qca = hu->priv;
+
+	dbg_rx_count += count;
+	if (dbg_rx_left && count > 0) {
+		unsigned int n = min_t(unsigned int, count, dbg_rx_left);
+		unsigned int k = dbg_rx_printable(data, n);
+
+		if (k)
+			print_hex_dump(KERN_INFO, "r0s-rx: ", DUMP_PREFIX_NONE, 16, 1, data, k, false);
+		if (k < n) {
+			pr_info("r0s-rx: [a controller memory dump starts here: the receive dump stops until the next power-on]\n");
+			dbg_rx_left = 0;
+		} else {
+			dbg_rx_left -= n;
+		}
+	}
 
 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
 		return -EUNATCH;
@@ -1439,6 +1540,156 @@ static int qca_send_power_pulse(struct hci_uart *hu, bool on)
 	return 0;
 }
 
+/* r0s test build: operating speed and setup retries at run time */
+static unsigned int dbg_oper_speed;
+module_param(dbg_oper_speed, uint, 0644);
+MODULE_PARM_DESC(dbg_oper_speed, "r0s test: operating UART speed instead of max-speed (0: DT, 1: no switch, stay at 115200)");
+static unsigned int dbg_post_baud_ms;
+module_param(dbg_post_baud_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_post_baud_ms, "r0s test: wait after the speed switch before the patch download, ms (default 0)");
+static unsigned int dbg_bten_on_ms = 50;
+module_param(dbg_bten_on_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_bten_on_ms, "r0s test: wait after BT_EN high, ms (default 50)");
+static unsigned int dbg_retries = MAX_INIT_RETRIES;
+module_param(dbg_retries, uint, 0644);
+MODULE_PARM_DESC(dbg_retries, "r0s test: setup retries (default 3)");
+static unsigned int dbg_bten_off_ms = 50;
+module_param(dbg_bten_off_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_bten_off_ms, "r0s test: BT_EN low time before power-on, ms (default 50)");
+static bool dbg_host_keep;
+module_param(dbg_host_keep, bool, 0644);
+MODULE_PARM_DESC(dbg_host_keep, "r0s test: send the set-baudrate command but keep the host UART at its speed");
+static int dbg_host_frac = -1;
+module_param(dbg_host_frac, int, 0644);
+MODULE_PARM_DESC(dbg_host_frac, "r0s test: after the host's switch, write this UFRACVAL (0-15) to the UART (-1: samsung_tty's)");
+static unsigned int dbg_late_speed;
+module_param(dbg_late_speed, uint, 0644);
+MODULE_PARM_DESC(dbg_late_speed, "r0s test: switch to this speed after the rampatch, before the NVM (0: off); the NVM gets it too");
+static unsigned int dbg_patch_wait_ms = 200;
+module_param(dbg_patch_wait_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_patch_wait_ms, "r0s test: wait before the late switch, ms (default 200)");
+static bool dbg_bid_early;
+module_param(dbg_bid_early, bool, 0644);
+MODULE_PARM_DESC(dbg_bid_early, "r0s test: read the board id right after the first version read (ROM)");
+static unsigned int dbg_post_nvm_speeds[4];
+static unsigned int dbg_post_nvm_n;
+module_param_array(dbg_post_nvm_speeds, uint, &dbg_post_nvm_n, 0644);
+MODULE_PARM_DESC(dbg_post_nvm_speeds, "r0s test: after the NVM, send the first command (dbg_post_nvm_cmd) at these host speeds in turn and go on at the first that answers (3200000: samsung_tty at 3M, then dbg_div_3m2)");
+static unsigned int dbg_post_nvm_ms = 300;
+module_param(dbg_post_nvm_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_post_nvm_ms, "r0s test: wait after the NVM before the first of those commands, ms (default 300)");
+static unsigned int dbg_div_3m2 = 63;
+module_param(dbg_div_3m2, uint, 0644);
+MODULE_PARM_DESC(dbg_div_3m2, "r0s test: UART divisor in 16ths of the 200 MHz clock for 3200000 (63: 3.1746M, Samsung's rounding; 62: 3.2258M)");
+static unsigned int dbg_post_nvm_cmd;
+module_param(dbg_post_nvm_cmd, uint, 0644);
+MODULE_PARM_DESC(dbg_post_nvm_cmd, "r0s test: the first command after the NVM (0: read local version, 1: HCI reset, 2: build info (fc00/20) then HCI reset, the open HAL's order)");
+static int dbg_post_nvm_flow = -1;
+module_param(dbg_post_nvm_flow, int, 0644);
+MODULE_PARM_DESC(dbg_post_nvm_flow, "r0s test: host flow control after the NVM (-1: untouched, auto RTS/CTS; 0: off, RTS asserted by hand, kept so)");
+static bool dbg_post_nvm_wake;
+module_param(dbg_post_nvm_wake, bool, 0644);
+MODULE_PARM_DESC(dbg_post_nvm_wake, "r0s test: when the first command after the NVM gets no answer, send the IBS wake byte 0xfd, wait 200 ms, send it again");
+static bool dbg_host_ibs = true;
+module_param(dbg_host_ibs, bool, 0644);
+
+/* r0s test build (t7) */
+static bool dbg_rom_probe;
+module_param(dbg_rom_probe, bool, 0644);
+MODULE_PARM_DESC(dbg_rom_probe, "r0s test: before any download, an HCI reset and an HCI version read sent to the ROM, then stop");
+static unsigned int dbg_launch;
+module_param(dbg_launch, uint, 0644);
+MODULE_PARM_DESC(dbg_launch, "r0s test: after the rampatch (0: nothing, 1: patch reset fc00/05, 2: attach fc00/17 then patch reset, 3: UART pulse: flow off, 38400, one 0x00, 115200, flow on); then a version read (none: stop before the NVM) and an HCI reset");
+static unsigned int dbg_launch_wait_ms = 100;
+module_param(dbg_launch_wait_ms, uint, 0644);
+static unsigned int dbg_nvm_launch;
+module_param(dbg_nvm_launch, uint, 0644);
+MODULE_PARM_DESC(dbg_nvm_launch, "r0s test (t8): right after the NVM: HCI reset, version read, patch reset fc00/05, HCI reset and version read (1); stops when the version read after the patch reset is not answered");
+static u16 r0s_rom_patch;	/* the patch level the first version read reported */
+MODULE_PARM_DESC(dbg_host_ibs, "r0s test: host in-band sleep after the setup (0: off, as for out-of-band sleep; for an NVM with in-band sleep off)");
+
+/* UART1's registers as the hardware holds them: ULCON UCON UFCON UMCON, UFSTAT (FIFO counts,
+ * read by samsung_tty itself all the time), UMSTAT (CTS; the read clears only the delta-CTS
+ * bit, which samsung_tty does not use), UBRDIV UFRACVAL. Never UERSTAT or URXH (reading those
+ * takes errors or data away). Read around a switch and printed afterwards: on this phone every
+ * console line costs about 43 ms.
+ */
+struct dbg_regs {
+	u32 r[4], ufstat, umstat, brdiv, frac;
+	unsigned long rate;
+	bool valid, wrote;
+};
+
+static void dbg_uart_read(struct hci_uart *hu, struct dbg_regs *d, bool may_write)
+{
+	struct device *pd = hu->serdev ? hu->serdev->ctrl->host : NULL;
+	struct resource *res;
+	void __iomem *b;
+	struct clk *c;
+	int i;
+
+	memset(d, 0, sizeof(*d));
+	if (!pd || !dev_is_platform(pd))
+		return;
+	res = platform_get_resource(to_platform_device(pd), IORESOURCE_MEM, 0);
+	if (!res)
+		return;
+	b = ioremap(res->start, 0x30);
+	if (!b)
+		return;
+	if (may_write && dbg_host_frac >= 0) {
+		writel(dbg_host_frac & 15, b + 0x2c);
+		d->wrote = true;
+	}
+	for (i = 0; i < 4; i++)
+		d->r[i] = readl(b + 4 * i);
+	d->ufstat = readl(b + 0x18);
+	d->umstat = readl(b + 0x1c);
+	d->brdiv = readl(b + 0x28) & 0xffff;
+	d->frac = readl(b + 0x2c) & 0xf;
+	iounmap(b);
+	c = clk_get(pd, "clk_uart_baud0");
+	if (!IS_ERR(c)) {
+		d->rate = clk_get_rate(c);
+		clk_put(c);
+	}
+	d->valid = true;
+}
+
+/* UBRDIV/UFRACVAL for a divisor of div/16 clocks per bit, written while the port is idle */
+static void dbg_uart_write_div(struct hci_uart *hu, unsigned int div)
+{
+	struct device *pd = hu->serdev ? hu->serdev->ctrl->host : NULL;
+	struct resource *res;
+	void __iomem *b;
+
+	if (!pd || !dev_is_platform(pd) || div < 32)
+		return;
+	res = platform_get_resource(to_platform_device(pd), IORESOURCE_MEM, 0);
+	if (!res)
+		return;
+	b = ioremap(res->start, 0x30);
+	if (!b)
+		return;
+	writel(div / 16 - 1, b + 0x28);
+	writel(div & 15, b + 0x2c);
+	iounmap(b);
+}
+
+static void dbg_uart_print(struct hci_uart *hu, const char *when, const struct dbg_regs *d)
+{
+	if (!d->valid)
+		return;
+	bt_dev_info(hu->hdev, "r0s-dbg: UART %s: ULCON %08x UCON %08x UFCON %08x UMCON %08x (AFC %s, RTS bit %u) UFSTAT %08x (rx %u, tx %u%s) UMSTAT %08x (CTS %s) UBRDIV %u UFRACVAL %u%s, clock %lu: %lu baud",
+		    when, d->r[0], d->r[1], d->r[2], d->r[3], d->r[3] & 0x10 ? "on" : "off",
+		    d->r[3] & 1, d->ufstat, d->ufstat & 0xff, (d->ufstat >> 16) & 0xff,
+		    d->ufstat & (1 << 24) ? ", tx full" : "", d->umstat, d->umstat & 1 ? "asserted" : "deasserted",
+		    d->brdiv, d->frac, d->wrote ? " (written)" : "", d->rate,
+		    d->rate ? d->rate / (16 * (d->brdiv + 1) + d->frac) : 0);
+}
+
+bool dbg_no_flow_get(void);
+
 static unsigned int qca_get_speed(struct hci_uart *hu,
 				  enum qca_speed_type speed_type)
 {
@@ -1450,7 +1701,11 @@ static unsigned int qca_get_speed(struct hci_uart *hu,
 		else if (hu->proto->init_speed)
 			speed = hu->proto->init_speed;
 	} else {
-		if (hu->oper_speed)
+		if (dbg_oper_speed == 1)
+			speed = 0;
+		else if (dbg_oper_speed)
+			speed = dbg_oper_speed;
+		else if (hu->oper_speed)
 			speed = hu->oper_speed;
 		else if (hu->proto->oper_speed)
 			speed = hu->proto->oper_speed;
@@ -1488,6 +1743,9 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 {
 	unsigned int speed, qca_baudrate;
 	struct qca_data *qca = hu->priv;
+	struct dbg_regs before, after;
+	unsigned long init_rx = 0;
+	bool printed = false;
 	int ret = 0;
 
 	if (speed_type == QCA_INIT_SPEED) {
@@ -1536,7 +1794,14 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 		if (ret)
 			goto error;
 
-		host_set_baudrate(hu, speed);
+		/* no console line between the command and the host's switch */
+		init_rx = dbg_rx_count;
+		dbg_uart_read(hu, &before, false);
+		if (!dbg_host_keep)
+			host_set_baudrate(hu, speed);
+		dbg_uart_read(hu, &after, !dbg_host_keep);
+		dbg_rx_arm();
+		printed = true;
 
 error:
 		switch (soc_type) {
@@ -1572,6 +1837,12 @@ error:
 
 		default:
 			break;
+		}
+		if (printed) {
+			bt_dev_info(hu->hdev, "r0s-dbg: %lu bytes received at the init speed", init_rx);
+			dbg_uart_print(hu, "before the switch", &before);
+			dbg_uart_print(hu, dbg_host_keep ? "kept (set-baudrate sent only)" :
+				       "after the switch", &after);
 		}
 	}
 
@@ -1809,15 +2080,27 @@ static int qca_regulator_init(struct hci_uart *hu)
 	}
 
 	/* For wcn6750 need to enable gpio bt_en */
+	if (dbg_wake)
+		gpiod_set_value_cansleep(dbg_wake, dbg_bt_wake == 1);
+	r0s_dump_cut = false;
+	r0s_dump_match = 0;
+	r0s_dump_pkts = 0;
+	r0s_dump_bytes = 0;
 	if (qcadev->bt_en) {
 		gpiod_set_value_cansleep(qcadev->bt_en, 0);
-		msleep(50);
+		msleep(dbg_bten_off_ms);
+		dbg_rx_arm();
 		gpiod_set_value_cansleep(qcadev->bt_en, 1);
-		msleep(50);
+		msleep(dbg_bten_on_ms);
 		if (qcadev->sw_ctrl) {
 			sw_ctrl_state = gpiod_get_value_cansleep(qcadev->sw_ctrl);
 			bt_dev_dbg(hu->hdev, "SW_CTRL is %d", sw_ctrl_state);
 		}
+	}
+	if (dbg_wake && dbg_bt_wake == 3) {
+		/* t8: as Samsung's btpower and UART wake: low while BT_EN rises, raised before TX */
+		gpiod_set_value_cansleep(dbg_wake, 1);
+		msleep(10);
 	}
 
 	qca_set_speed(hu, QCA_INIT_SPEED);
@@ -1908,6 +2191,277 @@ static int qca_configure_hfp_offload(struct hci_dev *hdev)
 	return 0;
 }
 
+/* r0s test build: the first command after the NVM (dbg_post_nvm_cmd) */
+static int r0s_post_nvm_cmd(struct hci_dev *hdev, char *got, size_t gl)
+{
+	struct sk_buff *skb;
+	u8 sub = EDL_GET_BUILD_INFO_CMD;
+
+	got[0] = 0;
+	switch (dbg_post_nvm_cmd) {
+	case 1:
+		return __hci_reset_sync(hdev);
+	case 2:
+		skb = __hci_cmd_sync_ev(hdev, EDL_PATCH_CMD_OPCODE, 1, &sub, 0, HCI_INIT_TIMEOUT);
+		if (IS_ERR(skb)) {
+			snprintf(got, gl, "build info: no answer (%ld), ", PTR_ERR(skb));
+		} else {
+			snprintf(got, gl, "build info: %u bytes %*ph, ", skb->len,
+				 min_t(int, skb->len, 12), skb->data);
+			kfree_skb(skb);
+		}
+		return __hci_reset_sync(hdev);
+	default:
+		skb = __hci_cmd_sync(hdev, HCI_OP_READ_LOCAL_VERSION, 0, NULL, HCI_INIT_TIMEOUT);
+		if (IS_ERR(skb))
+			return PTR_ERR(skb);
+		snprintf(got, gl, "local version %*ph, ", min_t(int, skb->len, 9), skb->data);
+		kfree_skb(skb);
+		return 0;
+	}
+}
+
+static const char *const r0s_post_nvm_cmd_name[] = { "local version read", "HCI reset", "build info + HCI reset" };
+
+/* r0s test build: btqca calls this right after the NVM (or, with dbg_skip_nvm, right after the
+ * rampatch): flow control as asked, then the first command at each host speed in turn; with
+ * dbg_post_nvm_wake, a command without an answer is sent again after the IBS wake byte.
+ */
+static int r0s_after_nvm(struct hci_dev *hdev)
+{
+	struct hci_uart *hu = hci_get_drvdata(hdev);
+	struct qca_data *qca = hu->priv;
+	const char *what = r0s_post_nvm_cmd_name[min_t(unsigned int, dbg_post_nvm_cmd, 2)];
+	struct dbg_regs d0, d, d2;
+	char got[80];
+	unsigned int i, k;
+	int err = -ETIMEDOUT;
+
+	dbg_rx_arm();
+	dbg_uart_read(hu, &d0, false);
+	if (dbg_post_nvm_flow == 0 && hu->serdev) {
+		serdev_device_set_flow_control(hu->serdev, false);
+		serdev_device_set_rts(hu->serdev, true);
+	}
+	if (dbg_post_nvm_ms)
+		msleep(dbg_post_nvm_ms);
+	dbg_uart_print(hu, "right after the NVM's answer", &d0);
+	for (i = 0; i < dbg_post_nvm_n && i < ARRAY_SIZE(dbg_post_nvm_speeds); i++) {
+		unsigned int sp = dbg_post_nvm_speeds[i];
+
+		if (!sp)
+			continue;
+		host_set_baudrate(hu, sp > 3000000 ? 3000000 : sp);
+		if (sp > 3000000)
+			dbg_uart_write_div(hu, dbg_div_3m2);
+		for (k = 0; k < (dbg_post_nvm_wake ? 2 : 1); k++) {
+			unsigned long before = dbg_rx_count;
+			u64 wa = qca->ibs_recv_wacks;
+
+			if (k) {
+				send_hci_ibs_cmd(HCI_IBS_WAKE_IND, hu);
+				hci_uart_tx_wakeup(hu);
+				msleep(200);
+				bt_dev_info(hdev, "r0s-dbg: after the NVM: IBS wake byte 0xfd sent at %u: %llu wake acks back in 200 ms, %lu bytes",
+					    sp, qca->ibs_recv_wacks - wa, dbg_rx_count - before);
+			}
+			dbg_uart_read(hu, &d, false);
+			err = r0s_post_nvm_cmd(hdev, got, sizeof(got));
+			dbg_uart_read(hu, &d2, false);
+			dbg_uart_print(hu, "for the probe", &d);
+			dbg_uart_print(hu, "after the probe", &d2);
+			bt_dev_info(hdev, "r0s-dbg: after the NVM: probe at %u (%s%s, flow control %s): %s (%d), %s%lu bytes received before it, %lu since the NVM's answer; IBS from the chip: %llu wake acks, %llu wakes, %llu sleeps",
+				    sp, what, k ? " after the wake byte" : "",
+				    dbg_post_nvm_flow == 0 ? "off, RTS by hand" : "auto",
+				    err ? "FAILED" : "ok", err, got, before, dbg_rx_count,
+				    qca->ibs_recv_wacks, qca->ibs_recv_wakes, qca->ibs_recv_slps);
+			if (!err)
+				return 0;
+		}
+	}
+	return err;
+}
+
+/* r0s test build (t7): standard HCI commands to the ROM, before any download; always stops the setup */
+static int r0s_rom_probe(struct hci_dev *hdev)
+{
+	struct sk_buff *skb;
+	char got[48] = "";
+	unsigned long before;
+	int rr, rv;
+
+	dbg_rx_arm();
+	rr = __hci_reset_sync(hdev);
+	before = dbg_rx_count;
+	skb = __hci_cmd_sync(hdev, HCI_OP_READ_LOCAL_VERSION, 0, NULL, HCI_INIT_TIMEOUT);
+	if (IS_ERR(skb)) {
+		rv = PTR_ERR(skb);
+	} else {
+		rv = 0;
+		snprintf(got, sizeof(got), ", local version %*ph", min_t(int, skb->len, 9), skb->data);
+		kfree_skb(skb);
+	}
+	bt_dev_info(hdev, "r0s-dbg: probe at 115200 (the ROM before any download, HCI reset then HCI version read): %s (reset %d, version read %d%s), %lu bytes received for the reset, %lu for the version read",
+		    (!rr || !rv) ? "ok" : "FAILED", rr, rv, got, before, dbg_rx_count - before);
+	return -ECANCELED;
+}
+
+static const char *const r0s_launch_name[] = { "nothing", "patch reset", "attach and patch reset", "UART pulse" };
+
+/* r0s test build (t7): btqca calls this between the rampatch and the NVM: the open HAL's ROME 1.0
+ * steps (attach fc00/17, patch reset fc00/05: no answer expected, 100 ms) or the UART recovery
+ * pulse from Samsung's HAL; then the version read (no answer: stop before the NVM) and an HCI
+ * reset, whose result is only printed: the NVM follows when the version read was answered.
+ */
+static int r0s_launch(struct hci_dev *hdev)
+{
+	struct hci_uart *hu = hci_get_drvdata(hdev);
+	enum qca_btsoc_type soc_type = qca_soc_type(hu);
+	const char *what = r0s_launch_name[min_t(unsigned int, dbg_launch, 3)];
+	struct qca_btsoc_version pv = {};
+	struct sk_buff *skb;
+	unsigned long before;
+	u16 pl;
+	int err;
+
+	if (!hu->serdev)
+		return -ENODEV;
+	dbg_rx_arm();
+	if (dbg_launch == 2) {
+		u8 sub = 0x17;	/* EDL_PATCH_ATCH_REQ_CMD */
+
+		skb = __hci_cmd_sync_ev(hdev, EDL_PATCH_CMD_OPCODE, 1, &sub, 0, HCI_INIT_TIMEOUT);
+		if (IS_ERR(skb)) {
+			bt_dev_info(hdev, "r0s-dbg: launch: attach (fc00/17): no answer or an error status (%ld), %lu bytes received",
+				    PTR_ERR(skb), dbg_rx_count);
+		} else {
+			bt_dev_info(hdev, "r0s-dbg: launch: attach (fc00/17): answered, %u bytes %*ph, %lu bytes received",
+				    skb->len, min_t(int, skb->len, 12), skb->data, dbg_rx_count);
+			kfree_skb(skb);
+		}
+	}
+	before = dbg_rx_count;
+	if (dbg_launch == 1 || dbg_launch == 2) {
+		u8 sub = 0x05;	/* EDL_PATCH_RST_REQ_CMD */
+
+		err = __hci_cmd_send(hdev, EDL_PATCH_CMD_OPCODE, 1, &sub);
+		msleep(dbg_launch_wait_ms);
+		bt_dev_info(hdev, "r0s-dbg: launch: patch reset (fc00/05) sent (%d), %lu bytes received in the %u ms after it",
+			    err, dbg_rx_count - before, dbg_launch_wait_ms);
+	} else {
+		u8 zero = 0;
+		int w;
+
+		hci_uart_set_flow_control(hu, true);
+		host_set_baudrate(hu, 38400);
+		w = serdev_device_write_buf(hu->serdev, &zero, 1);
+		serdev_device_wait_until_sent(hu->serdev, msecs_to_jiffies(100));
+		usleep_range(1000, 2000);
+		host_set_baudrate(hu, 115200);
+		hci_uart_set_flow_control(hu, false);
+		msleep(dbg_launch_wait_ms);
+		bt_dev_info(hdev, "r0s-dbg: launch: UART pulse (flow off, host at 38400, one 0x00, host back at 115200, flow on): written (%d), %lu bytes received in the %u ms after it",
+			    w, dbg_rx_count - before, dbg_launch_wait_ms);
+	}
+	before = dbg_rx_count;
+	err = qca_read_soc_version(hdev, &pv, soc_type);
+	if (err) {
+		bt_dev_info(hdev, "r0s-dbg: launch: version read after the %s: no answer (%d), %lu bytes received; stopping before the NVM",
+			    what, err, dbg_rx_count - before);
+		return err;
+	}
+	pl = le16_to_cpu(pv.patch_ver);
+	bt_dev_info(hdev, "r0s-dbg: launch: version read after the %s: ROM 0x%04x, patch 0x%04x (%s)",
+		    what, le16_to_cpu(pv.rom_ver), pl,
+		    pl == 0x687c ? "Samsung's rampatch: still patched" :
+		    pl == r0s_rom_patch ? "the ROM's own level: back in ROM" : "neither the rampatch's nor the ROM's");
+	before = dbg_rx_count;
+	err = __hci_reset_sync(hdev);
+	bt_dev_info(hdev, "r0s-dbg: launch: HCI reset after the %s: %s (%d), %lu bytes received; the NVM follows",
+		    what, err ? "no answer" : "answered", err, dbg_rx_count - before);
+	return 0;
+}
+
+/* r0s test build (t8): btqca calls this right after the NVM's last answer, with the host at the
+ * operating speed: an HCI reset, the (EDL) version read, then the patch reset (fc00/05, no
+ * answer expected, dbg_launch_wait_ms) that in t7 crashed the chip when sent before the NVM; then
+ * the version read again (no answer: stop) and an HCI reset, answered or not the setup goes on.
+ */
+static int r0s_nvm_launch(struct hci_dev *hdev)
+{
+	struct hci_uart *hu = hci_get_drvdata(hdev);
+	enum qca_btsoc_type soc_type = qca_soc_type(hu);
+	struct qca_btsoc_version pv = {};
+	unsigned long before;
+	u8 sub = 0x05;	/* EDL_PATCH_RST_REQ_CMD */
+	int err;
+	u16 pl;
+
+	dbg_rx_arm();
+	err = __hci_reset_sync(hdev);
+	bt_dev_info(hdev, "r0s-dbg: nvm-launch: HCI reset after the NVM: %s (%d), %lu bytes received",
+		    err ? "no answer" : "answered", err, dbg_rx_count);
+	before = dbg_rx_count;
+	err = qca_read_soc_version(hdev, &pv, soc_type);
+	if (err)
+		bt_dev_info(hdev, "r0s-dbg: nvm-launch: version read after the NVM: no answer (%d), %lu bytes received",
+			    err, dbg_rx_count - before);
+	else
+		bt_dev_info(hdev, "r0s-dbg: nvm-launch: version read after the NVM: ROM 0x%04x, patch 0x%04x (the EDL side answers)",
+			    le16_to_cpu(pv.rom_ver), le16_to_cpu(pv.patch_ver));
+	before = dbg_rx_count;
+	err = __hci_cmd_send(hdev, EDL_PATCH_CMD_OPCODE, 1, &sub);
+	msleep(dbg_launch_wait_ms);
+	bt_dev_info(hdev, "r0s-dbg: nvm-launch: patch reset (fc00/05) sent (%d), %lu bytes received in the %u ms after it, %lu memory dump packets",
+		    err, dbg_rx_count - before, dbg_launch_wait_ms, r0s_dump_pkts);
+	before = dbg_rx_count;
+	err = qca_read_soc_version(hdev, &pv, soc_type);
+	if (err) {
+		bt_dev_info(hdev, "r0s-dbg: nvm-launch: version read after the patch reset: no answer (%d), %lu bytes received, %lu memory dump packets; stopping",
+			    err, dbg_rx_count - before, r0s_dump_pkts);
+		return err;
+	}
+	pl = le16_to_cpu(pv.patch_ver);
+	bt_dev_info(hdev, "r0s-dbg: nvm-launch: version read after the patch reset: ROM 0x%04x, patch 0x%04x (%s)",
+		    le16_to_cpu(pv.rom_ver), pl,
+		    pl == 0x687c ? "Samsung's rampatch: still patched" :
+		    pl == r0s_rom_patch ? "the ROM's own level: back in ROM" : "neither the rampatch's nor the ROM's");
+	before = dbg_rx_count;
+	err = __hci_reset_sync(hdev);
+	bt_dev_info(hdev, "r0s-dbg: nvm-launch: HCI reset after the patch reset: %s (%d), %lu bytes received; the setup goes on",
+		    err ? "no answer" : "answered", err, dbg_rx_count - before);
+	return 0;
+}
+
+/* r0s test build: btqca calls this between the rampatch and the NVM */
+static int r0s_late_switch(struct hci_dev *hdev)
+{
+	struct hci_uart *hu = hci_get_drvdata(hdev);
+	enum qca_btsoc_type soc_type = qca_soc_type(hu);
+	struct qca_btsoc_version pv;
+	unsigned int saved = dbg_oper_speed;
+	int ret, pr;
+
+	if (dbg_patch_wait_ms)
+		msleep(dbg_patch_wait_ms);
+	dbg_oper_speed = dbg_late_speed;
+	ret = qca_set_speed(hu, QCA_OPER_SPEED);
+	dbg_oper_speed = saved;
+	if (ret) {
+		bt_dev_err(hdev, "r0s-dbg: late switch to %u: set-baudrate not sent (%d)", dbg_late_speed, ret);
+		return ret;
+	}
+	if (dbg_post_baud_ms)
+		msleep(dbg_post_baud_ms);
+	pr = qca_read_soc_version(hdev, &pv, soc_type);
+	bt_dev_info(hdev, "r0s-dbg: late probe at %u%s, flow control %s: %s (%d), %lu bytes received since the switch",
+		    dbg_late_speed, dbg_host_keep ? " (host kept at 115200)" : "",
+		    dbg_no_flow_get() ? "off" : "on", pr ? "FAILED" : "ok", pr, dbg_rx_count);
+	if (pr)
+		return pr;
+	return dbg_host_keep ? -ECANCELED : 0;
+}
+
 static int qca_setup(struct hci_uart *hu)
 {
 	struct hci_dev *hdev = hu->hdev;
@@ -1994,6 +2548,17 @@ retry:
 		ret = qca_read_soc_version(hdev, &ver, soc_type);
 		if (ret)
 			goto out;
+		if (dbg_bid_early) {
+			u16 bid = 0;
+			int br = r0s_dbg_read_bid(hdev, &bid);
+
+			bt_dev_info(hdev, "r0s-dbg: board id before the rampatch: 0x%04x (%d)", bid, br);
+		}
+		r0s_rom_patch = le16_to_cpu(ver.patch_ver);
+		if (dbg_rom_probe) {
+			ret = r0s_rom_probe(hdev);
+			goto out;
+		}
 		break;
 
 	default:
@@ -2008,6 +2573,28 @@ retry:
 			goto out;
 
 		qca_baudrate = qca_get_baudrate_value(speed);
+		if (dbg_post_baud_ms)
+			msleep(dbg_post_baud_ms);
+	}
+	bt_dev_info(hdev, "r0s-dbg: oper speed %u, flow control %s, post-switch wait %u ms, BT_WAKE %s",
+		    speed ? speed : 115200, dbg_no_flow_get() ? "off" : "on", dbg_post_baud_ms,
+		    !dbg_wake ? "untouched" : dbg_bt_wake == 1 ? "high" :
+		    dbg_bt_wake == 3 ? "low at BT_EN, high before the first command" : "low");
+	if (speed && dbg_probe) {
+		struct qca_btsoc_version pv;
+		int pr = qca_read_soc_version(hdev, &pv, soc_type);
+
+		bt_dev_info(hdev, "r0s-dbg: probe at %u%s: %s (%d), %lu bytes received since the switch",
+			    speed, dbg_host_keep ? " (host kept at 115200)" : "",
+			    pr ? "FAILED" : "ok", pr, dbg_rx_count);
+		if (pr) {
+			ret = pr;
+			goto out;
+		}
+		if (dbg_probe == 2) {
+			ret = -ECANCELED;
+			goto out;
+		}
 	}
 
 	switch (soc_type) {
@@ -2029,10 +2616,25 @@ retry:
 	}
 
 	/* Setup patch / NVM configurations */
+	if (dbg_late_speed && !speed) {
+		qca_baudrate = qca_get_baudrate_value(dbg_late_speed);
+		r0s_dbg_after_patch = r0s_late_switch;
+	}
+	if (dbg_launch && !r0s_dbg_after_patch)
+		r0s_dbg_after_patch = r0s_launch;
+	if (dbg_nvm_launch)
+		r0s_dbg_after_nvm = r0s_nvm_launch;
+	else if (dbg_post_nvm_n)
+		r0s_dbg_after_nvm = r0s_after_nvm;
 	ret = qca_uart_setup(hdev, qca_baudrate, soc_type, ver,
 			firmware_name, rampatch_name);
+	r0s_dbg_after_patch = NULL;
+	r0s_dbg_after_nvm = NULL;
 	if (!ret) {
-		clear_bit(QCA_IBS_DISABLED, &qca->flags);
+		if (dbg_host_ibs)
+			clear_bit(QCA_IBS_DISABLED, &qca->flags);
+		else
+			bt_dev_info(hdev, "r0s-dbg: host in-band sleep left off (dbg_host_ibs=0)");
 		qca_debugfs_init(hdev);
 		hu->hdev->hw_error = qca_hw_error;
 		hu->hdev->reset = qca_reset;
@@ -2057,7 +2659,7 @@ out:
 	if (ret) {
 		qca_power_off(hu);
 
-		if (retries < MAX_INIT_RETRIES) {
+		if (retries < dbg_retries) {
 			bt_dev_warn(hdev, "Retry BT power ON:%d", retries);
 			if (hu->serdev) {
 				serdev_device_close(hu->serdev);
@@ -2070,8 +2672,14 @@ out:
 			retries++;
 			goto retry;
 		}
+		if (r0s_dump_pkts)
+			bt_dev_info(hdev, "r0s-dbg: controller memory dump packets dropped in the last try: %lu (%lu bytes)",
+				    r0s_dump_pkts, r0s_dump_bytes);
+		bt_dev_err(hdev, "r0s-dbg: setup FAILED (%d) after %u tries, %lu bytes received since the last switch or BT_EN",
+			   ret, retries + 1, dbg_rx_count);
 		return ret;
 	}
+	bt_dev_info(hdev, "r0s-dbg: setup done after %u tries", retries + 1);
 
 	/* Setup bdaddr */
 	if (soc_type == QCA_ROME)
@@ -2281,6 +2889,8 @@ static void qca_power_off(struct hci_uart *hu)
 	case QCA_WCN6750:
 	case QCA_WCN6855:
 		gpiod_set_value_cansleep(qcadev->bt_en, 0);
+		if (dbg_wake)
+			gpiod_set_value_cansleep(dbg_wake, 0);
 		msleep(100);
 		qca_regulator_disable(qcadev);
 		if (qcadev->sw_ctrl) {
@@ -2499,6 +3109,34 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 		     data->soc_type == QCA_WCN7850))
 			power_ctrl_enabled = false;
 
+		dbg_wake = NULL;
+		if (dbg_bt_wake) {
+			struct gpio_desc *g = devm_gpiod_get_optional(&serdev->dev, "r0s-wake",
+								      GPIOD_OUT_LOW);
+
+			if (IS_ERR(g))
+				dev_warn(&serdev->dev, "r0s-dbg: BT_WAKE gpio error %ld\n", PTR_ERR(g));
+			else
+				dbg_wake = g;
+			dev_info(&serdev->dev, "r0s-dbg: BT_WAKE gpio %s, mode %u\n",
+				 dbg_wake ? "found" : "not available", dbg_bt_wake);
+		}
+		if (dbg_host_pins) {
+			/* t8: HOST_WAKE as stock's bt-hostwake (EINT, pull-down) before any power-on */
+			struct pinctrl *pc = devm_pinctrl_get(&serdev->dev);
+			struct pinctrl_state *ps = NULL;
+			int pr;
+
+			if (IS_ERR(pc)) {
+				pr = PTR_ERR(pc);
+			} else {
+				ps = pinctrl_lookup_state(pc, "r0s-hostwake");
+				pr = IS_ERR(ps) ? PTR_ERR(ps) : pinctrl_select_state(pc, ps);
+			}
+			dev_info(&serdev->dev, "r0s-dbg: HOST_WAKE pins (pinctrl state r0s-hostwake): %s (%d)\n",
+				 pr ? "NOT set" : "set", pr);
+		}
+
 		qcadev->sw_ctrl = devm_gpiod_get_optional(&serdev->dev, "swctrl",
 					       GPIOD_IN);
 		if (IS_ERR(qcadev->sw_ctrl) &&
@@ -2597,6 +3235,7 @@ static void qca_serdev_remove(struct serdev_device *serdev)
 	}
 
 	hci_uart_unregister_device(&qcadev->serdev_hu);
+	dbg_wake = NULL;
 }
 
 static void qca_serdev_shutdown(struct serdev_device *serdev)

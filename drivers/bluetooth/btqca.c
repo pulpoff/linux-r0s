@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/firmware.h>
 #include <linux/vmalloc.h>
+#include <linux/property.h>
 
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
@@ -233,6 +234,13 @@ out:
 	return err;
 }
 
+/* r0s test build: the board id read on its own, for a read before the rampatch */
+int r0s_dbg_read_bid(struct hci_dev *hdev, u16 *bid)
+{
+	return qca_read_fw_board_id(hdev, bid);
+}
+EXPORT_SYMBOL_GPL(r0s_dbg_read_bid);
+
 int qca_send_pre_shutdown_cmd(struct hci_dev *hdev)
 {
 	struct sk_buff *skb;
@@ -287,6 +295,30 @@ static bool qca_get_alt_nvm_file(char *filename, size_t max_size)
 	}
 	return false;
 }
+
+/* r0s test build: what the NVM's tags 17 (HCI transport) and 27 (deep sleep) carry */
+static int dbg_nvm_baud = -1;
+module_param(dbg_nvm_baud, int, 0644);
+MODULE_PARM_DESC(dbg_nvm_baud, "r0s test: NVM tag 17 baud byte (-1: btqca's, the operating speed; else this value, 0x11 = 3.2M)");
+static int dbg_nvm_ibs = -1;
+module_param(dbg_nvm_ibs, int, 0644);
+MODULE_PARM_DESC(dbg_nvm_ibs, "r0s test: NVM tag 17 in-band sleep bit 7 (-1: btqca's, set; 0: clear; 1: set)");
+static int dbg_nvm_dsleep = -1;
+module_param(dbg_nvm_dsleep, int, 0644);
+MODULE_PARM_DESC(dbg_nvm_dsleep, "r0s test: NVM tag 27 deep sleep bit 0 (-1: btqca's, set; 0: clear; 1: set)");
+static bool dbg_nvm_hal;
+module_param(dbg_nvm_hal, bool, 0644);
+MODULE_PARM_DESC(dbg_nvm_hal, "r0s test: the NVM as Qualcomm's open HAL (hw_rome.c) sends it: tags 17 and 27 as the file has them, tag 2 = local-bd-address");
+static bool dbg_skip_nvm;
+module_param(dbg_skip_nvm, bool, 0644);
+MODULE_PARM_DESC(dbg_skip_nvm, "r0s test: no NVM download; the hook and the rest of the setup follow the rampatch");
+static bool dbg_no_log_off;
+module_param(dbg_no_log_off, bool, 0644);
+MODULE_PARM_DESC(dbg_no_log_off, "r0s test: leave out the logging-off command (0xfc17) after the NVM, as the open HAL does");
+
+/* r0s test build: hci_qca's hook right after the NVM (probe the chip, find its speed) */
+int (*r0s_dbg_after_nvm)(struct hci_dev *hdev);
+EXPORT_SYMBOL_GPL(r0s_dbg_after_nvm);
 
 static int qca_tlv_check_data(struct hci_dev *hdev,
 			       struct qca_fw_config *config,
@@ -412,6 +444,19 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 					return -EINVAL;
 
 				memcpy(&config->bdaddr, tlv_nvm->data, sizeof(bdaddr_t));
+				if (dbg_nvm_hal) {
+					u8 a[6];
+
+					if (hdev->dev.parent &&
+					    !device_property_read_u8_array(hdev->dev.parent, "local-bd-address", a, 6) &&
+					    memchr_inv(a, 0, 6)) {
+						memcpy(tlv_nvm->data, a, 6);
+						bt_dev_info(hdev, "r0s-dbg: NVM tag 2 (BD address): local-bd-address written in, %02x:%02x:%02x:xx:xx:xx",
+							    a[5], a[4], a[3]);
+					} else {
+						bt_dev_info(hdev, "r0s-dbg: NVM tag 2 (BD address): no local-bd-address, left as the file has it");
+					}
+				}
 
 				break;
 
@@ -419,30 +464,60 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 				if (tag_len < 3)
 					return -EINVAL;
 
+			{
+				u8 was[8];
+				unsigned int n = min_t(unsigned int, tag_len, sizeof(was));
+
+				memcpy(was, tlv_nvm->data, n);
 				/* HCI transport layer parameters
 				 * enabling software inband sleep
 				 * onto controller side.
 				 */
-				tlv_nvm->data[0] |= 0x80;
+				if (dbg_nvm_hal)
+					;	/* the open HAL sends tag 17 as the file has it */
+				else if (dbg_nvm_ibs == 0)
+					tlv_nvm->data[0] &= ~0x80;
+				else
+					tlv_nvm->data[0] |= 0x80;
 
 				/* UART Baud Rate */
-				if (soc_type >= QCA_WCN3991)
-					tlv_nvm->data[1] = nvm_baud_rate;
+				if (dbg_nvm_hal)
+					;
+				else if (soc_type >= QCA_WCN3991)
+					tlv_nvm->data[1] = dbg_nvm_baud >= 0 ? dbg_nvm_baud : nvm_baud_rate;
 				else
 					tlv_nvm->data[2] = nvm_baud_rate;
 
+				/* t8: the fields only, not the file's bytes */
+				bt_dev_info(hdev, "r0s-dbg: NVM tag 17 (HCI transport, %u bytes): in-band sleep bit file %u sent %u, baud byte file 0x%02x sent 0x%02x",
+					    tag_len, !!(was[0] & 0x80), !!(tlv_nvm->data[0] & 0x80),
+					    n > 1 ? was[1] : 0, n > 1 ? tlv_nvm->data[1] : 0);
 				break;
+			}
 
 			case EDL_TAG_ID_DEEP_SLEEP:
 				if (tag_len < 1)
 					return -EINVAL;
 
+			{
+				u8 was[12];
+				unsigned int n = min_t(unsigned int, tag_len, sizeof(was));
+
+				memcpy(was, tlv_nvm->data, n);
 				/* Sleep enable mask
 				 * enabling deep sleep feature on controller.
 				 */
-				tlv_nvm->data[0] |= 0x01;
+				if (dbg_nvm_hal)
+					;	/* as the file has it */
+				else if (dbg_nvm_dsleep == 0)
+					tlv_nvm->data[0] &= ~0x01;
+				else
+					tlv_nvm->data[0] |= 0x01;
 
+				bt_dev_info(hdev, "r0s-dbg: NVM tag 27 (deep sleep, %u bytes): deep sleep bit file %u sent %u",
+					    tag_len, was[0] & 0x01, tlv_nvm->data[0] & 0x01);
 				break;
+			}
 			}
 
 			idx += sizeof(struct tlv_type_nvm) + tag_len;
@@ -456,6 +531,53 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 
 	return 0;
 }
+
+/* r0s test build */
+static unsigned int dbg_seg_delay_us;
+module_param(dbg_seg_delay_us, uint, 0644);
+MODULE_PARM_DESC(dbg_seg_delay_us, "r0s test: pause after each unacked patch segment, us (default 0)");
+static int dbg_dnld_mode = -1;
+module_param(dbg_dnld_mode, int, 0644);
+MODULE_PARM_DESC(dbg_dnld_mode, "r0s test: rampatch download mode (-1: the file's, 0: wait for the ack of every segment, 4: as 0 but the last segment's ack may be a vendor event)");
+static bool dbg_last_vse;	/* mode 4: the segment being sent is a file's last */
+static bool dbg_force_bdaddr;
+module_param(dbg_force_bdaddr, bool, 0644);
+MODULE_PARM_DESC(dbg_force_bdaddr, "r0s test: use local-bd-address even when the controller's address is not the NVM's default");
+
+/* r0s test build: hci_qca's hook between the rampatch and the NVM (a late speed switch) */
+int (*r0s_dbg_after_patch)(struct hci_dev *hdev);
+EXPORT_SYMBOL_GPL(r0s_dbg_after_patch);
+static bool dbg_tlv_lax;
+module_param(dbg_tlv_lax, bool, 0644);
+MODULE_PARM_DESC(dbg_tlv_lax, "r0s test: accept segment acks longer than expected when their status is 0");
+static bool dbg_patch_cfg;
+module_param(dbg_patch_cfg, bool, 0644);
+MODULE_PARM_DESC(dbg_patch_cfg, "r0s test (t7): send mainline's WCN6750 patch config (fc00: 28 01 00 00 00) before the rampatch and print the answer");
+
+/* what the acks of the current download looked like, for the summary line */
+static struct {
+	unsigned int sent, acked, odd, rtype_odd, extra_nz;
+	u8 first[16], last[16];
+	unsigned int first_len, last_len;
+} dbg_dl;
+
+static void dbg_note_ack(struct hci_dev *hdev, const struct sk_buff *skb, bool odd)
+{
+	unsigned int n = min_t(unsigned int, skb->len, sizeof(dbg_dl.first));
+
+	if (!dbg_dl.acked) {
+		memcpy(dbg_dl.first, skb->data, n);
+		dbg_dl.first_len = skb->len;
+	}
+	memcpy(dbg_dl.last, skb->data, n);
+	dbg_dl.last_len = skb->len;
+	dbg_dl.acked++;
+	if (odd && dbg_dl.odd++ < 3)
+		bt_dev_info(hdev, "r0s-dbg: segment %u ack: %u bytes: %*ph", dbg_dl.sent, skb->len,
+			    n, skb->data);
+}
+
+static int qca_inject_cmd_complete_event(struct hci_dev *hdev);
 
 static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 				const u8 *data, enum qca_tlv_dnld_mode mode,
@@ -474,9 +596,14 @@ static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 	cmd[1] = seg_size;
 	memcpy(cmd + 2, data, seg_size);
 
-	if (mode == QCA_SKIP_EVT_VSE_CC || mode == QCA_SKIP_EVT_VSE)
-		return __hci_cmd_send(hdev, EDL_PATCH_CMD_OPCODE, seg_size + 2,
-				      cmd);
+	dbg_dl.sent++;
+	if (mode == QCA_SKIP_EVT_VSE_CC || mode == QCA_SKIP_EVT_VSE) {
+		err = __hci_cmd_send(hdev, EDL_PATCH_CMD_OPCODE, seg_size + 2,
+				     cmd);
+		if (dbg_seg_delay_us)
+			usleep_range(dbg_seg_delay_us, dbg_seg_delay_us + 200);
+		return err;
+	}
 
 	/* Unlike other SoC's sending version command response as payload to
 	 * VSE event. WCN3991 sends version command response as a payload to
@@ -488,26 +615,70 @@ static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 		rtype = EDL_PATCH_TLV_REQ_CMD;
 	}
 
+	if (dbg_last_vse) {
+		/* The S22's chip answers a file's last segment with a vendor event
+		 * (ff 05 00 00 00 13 01 in t3) instead of a command complete. Waiting
+		 * for HCI_EV_VENDOR also ends on a command complete for this opcode.
+		 */
+		skb = __hci_cmd_sync_ev(hdev, EDL_PATCH_CMD_OPCODE, seg_size + 2, cmd,
+					HCI_EV_VENDOR, HCI_INIT_TIMEOUT);
+		if (IS_ERR(skb)) {
+			err = PTR_ERR(skb);
+			bt_dev_err(hdev, "r0s-dbg: last segment %u (%d bytes): no vendor event or ack (%d), %u acked before",
+				   dbg_dl.sent, seg_size, err, dbg_dl.acked);
+			return err;
+		}
+		dbg_note_ack(hdev, skb, false);
+		bt_dev_info(hdev, "r0s-dbg: last segment %u (%d bytes) answered with %u bytes: %*ph",
+			    dbg_dl.sent, seg_size, skb->len, min_t(unsigned int, skb->len, 16), skb->data);
+		kfree_skb(skb);
+		/* A vendor event does not give the command credit back: put it back, and
+		 * stop the command timer, the way the skip modes do after their sends.
+		 */
+		return qca_inject_cmd_complete_event(hdev);
+	}
+
 	skb = __hci_cmd_sync_ev(hdev, EDL_PATCH_CMD_OPCODE, seg_size + 2, cmd,
 				event_type, HCI_INIT_TIMEOUT);
 	if (IS_ERR(skb)) {
 		err = PTR_ERR(skb);
 		bt_dev_err(hdev, "QCA Failed to send TLV segment (%d)", err);
+		bt_dev_err(hdev, "r0s-dbg: segment %u (%d bytes) not acked (%d), %u acked before",
+			   dbg_dl.sent, seg_size, err, dbg_dl.acked);
 		return err;
 	}
 
 	if (skb->len != rlen) {
-		bt_dev_err(hdev, "QCA TLV response size mismatch");
-		err = -EILSEQ;
-		goto out;
+		bool ok = dbg_tlv_lax && skb->len > rlen &&
+			  skb->data[0] == EDL_CMD_REQ_RES_EVT;
+
+		dbg_note_ack(hdev, skb, true);
+		if (skb->len > rlen && memchr_inv(skb->data + rlen, 0, skb->len - rlen))
+			dbg_dl.extra_nz++;
+		if (!ok) {
+			bt_dev_err(hdev, "QCA TLV response size mismatch");
+			bt_dev_err(hdev, "r0s-dbg: segment %u ack is %u bytes, want %u: %*ph",
+				   dbg_dl.sent, skb->len, rlen,
+				   min_t(unsigned int, skb->len, 16), skb->data);
+			err = -EILSEQ;
+			goto out;
+		}
+	} else {
+		dbg_note_ack(hdev, skb, false);
 	}
 
 	edl = (struct edl_event_hdr *)(skb->data);
 
 	if (edl->cresp != EDL_CMD_REQ_RES_EVT || edl->rtype != rtype) {
-		bt_dev_err(hdev, "QCA TLV with error stat 0x%x rtype 0x%x",
-			   edl->cresp, edl->rtype);
-		err = -EIO;
+		if (dbg_tlv_lax && edl->cresp == EDL_CMD_REQ_RES_EVT) {
+			if (dbg_dl.rtype_odd++ < 3)
+				bt_dev_info(hdev, "r0s-dbg: segment %u ack rtype 0x%x (want 0x%x) accepted",
+					    dbg_dl.sent, edl->rtype, rtype);
+		} else {
+			bt_dev_err(hdev, "QCA TLV with error stat 0x%x rtype 0x%x",
+				   edl->cresp, edl->rtype);
+			err = -EIO;
+		}
 	}
 
 	if (soc_type >= QCA_WCN3991)
@@ -595,9 +766,20 @@ static int qca_download_firmware(struct hci_dev *hdev,
 	memcpy(data, fw->data, size);
 	release_firmware(fw);
 
+	memset(&dbg_dl, 0, sizeof(dbg_dl));
 	ret = qca_tlv_check_data(hdev, config, data, size, soc_type);
 	if (ret)
 		goto out;
+
+	bt_dev_info(hdev, "r0s-dbg: %s: %d bytes, %d segments, the file's download mode %d%s",
+		    config->fwname, size, DIV_ROUND_UP(size, MAX_SIZE_PER_TLV_SEGMENT),
+		    config->dnld_mode,
+		    dbg_dnld_mode == 0 && config->dnld_mode ? ", used: 0 (ack every segment)" :
+		    dbg_dnld_mode == 4 ? ", used: 4 (ack every segment, the last may be a vendor event)" : "");
+	if (dbg_dnld_mode == 0 || dbg_dnld_mode == 4) {
+		config->dnld_mode = QCA_SKIP_EVT_NONE;
+		config->dnld_type = QCA_SKIP_EVT_NONE;
+	}
 
 	segment = data;
 	remain = size;
@@ -611,8 +793,10 @@ static int qca_download_firmware(struct hci_dev *hdev,
 		if (!remain || segsize < MAX_SIZE_PER_TLV_SEGMENT)
 			config->dnld_mode = QCA_SKIP_EVT_NONE;
 
+		dbg_last_vse = dbg_dnld_mode == 4 && !remain;
 		ret = qca_tlv_send_segment(hdev, segsize, segment,
 					   config->dnld_mode, soc_type);
+		dbg_last_vse = false;
 		if (ret)
 			goto out;
 
@@ -630,6 +814,14 @@ static int qca_download_firmware(struct hci_dev *hdev,
 		ret = qca_inject_cmd_complete_event(hdev);
 
 out:
+	if (dbg_dl.sent)
+		bt_dev_info(hdev, "r0s-dbg: %s: %u segments sent, %u acked (%u with another length, %u of them with non-zero extra bytes, %u another rtype), result %d",
+			    config->fwname, dbg_dl.sent, dbg_dl.acked, dbg_dl.odd, dbg_dl.extra_nz,
+			    dbg_dl.rtype_odd, ret);
+	if (dbg_dl.acked)
+		bt_dev_info(hdev, "r0s-dbg: first ack %u bytes: %*ph, last ack %u bytes: %*ph",
+			    dbg_dl.first_len, min_t(unsigned int, dbg_dl.first_len, 16), dbg_dl.first,
+			    dbg_dl.last_len, min_t(unsigned int, dbg_dl.last_len, 16), dbg_dl.last);
 	vfree(data);
 
 	return ret;
@@ -704,7 +896,13 @@ static int qca_check_bdaddr(struct hci_dev *hdev, const struct qca_fw_config *co
 	}
 
 	bda = (struct hci_rp_read_bd_addr *)skb->data;
-	if (!bacmp(&bda->bdaddr, &config->bdaddr))
+	bt_dev_info(hdev, "r0s-dbg: controller address %02x:%02x:%02x:xx:xx:xx, the NVM's %02x:%02x:%02x:xx:xx:xx: %s%s",
+		    bda->bdaddr.b[5], bda->bdaddr.b[4], bda->bdaddr.b[3],
+		    config->bdaddr.b[5], config->bdaddr.b[4], config->bdaddr.b[3],
+		    !bacmp(&bda->bdaddr, &config->bdaddr) ? "same, local-bd-address will be used" :
+		    "different", dbg_force_bdaddr && bacmp(&bda->bdaddr, &config->bdaddr) ?
+		    ", local-bd-address forced" : "");
+	if (!bacmp(&bda->bdaddr, &config->bdaddr) || dbg_force_bdaddr)
 		hci_set_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
 
 	kfree_skb(skb);
@@ -778,6 +976,22 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	if (soc_type == QCA_WCN6750)
 		qca_send_patch_config_cmd(hdev);
 
+	if (dbg_patch_cfg) {
+		static const u8 pc[] = { EDL_PATCH_CONFIG_CMD, 0x01, 0, 0, 0 };
+		struct sk_buff *skb;
+
+		skb = __hci_cmd_sync_ev(hdev, EDL_PATCH_CMD_OPCODE, sizeof(pc), pc,
+					EDL_PATCH_CONFIG_RES_EVT, HCI_INIT_TIMEOUT);
+		if (IS_ERR(skb)) {
+			bt_dev_info(hdev, "r0s-dbg: step patch config (fc00 28 01 00 00 00): no answer or an error status (%ld)",
+				    PTR_ERR(skb));
+		} else {
+			bt_dev_info(hdev, "r0s-dbg: step patch config (fc00 28 01 00 00 00): answered, %u bytes %*ph",
+				    skb->len, min_t(int, skb->len, 12), skb->data);
+			kfree_skb(skb);
+		}
+	}
+
 	/* Download rampatch file */
 	config.type = TLV_TYPE_PATCH;
 	if (rampatch_name) {
@@ -850,6 +1064,7 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		err = qca_download_firmware(hdev, &config, soc_type, rom_ver);
 	}
 
+	bt_dev_info(hdev, "r0s-dbg: step rampatch %s: %d", config.fwname, err);
 	if (err < 0) {
 		bt_dev_err(hdev, "QCA Failed to request file: %s (%d)",
 			   config.fwname, err);
@@ -859,8 +1074,20 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	/* Give the controller some time to get ready to receive the NVM */
 	msleep(10);
 
+	if (r0s_dbg_after_patch) {
+		err = r0s_dbg_after_patch(hdev);
+		bt_dev_info(hdev, "r0s-dbg: step after the rampatch: %d", err);
+		if (err)
+			return err;
+	}
+
 	if (soc_type == QCA_QCA2066 || soc_type == QCA_WCN7850)
 		qca_read_fw_board_id(hdev, &boardid);
+
+	if (dbg_skip_nvm) {
+		bt_dev_info(hdev, "r0s-dbg: step NVM: left out (dbg_skip_nvm)");
+		goto r0s_after_nvm;
+	}
 
 	/* Download NVM configuration */
 	config.type = TLV_TYPE_NVM;
@@ -926,6 +1153,7 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		}
 	}
 
+	bt_dev_info(hdev, "r0s-dbg: NVM name %s (board id 0x%x)", config.fwname, boardid);
 	err = qca_download_firmware(hdev, &config, soc_type, rom_ver);
 	if (err < 0 && !firmware_name && soc_type == QCA_WCN6855) {
 		qca_get_nvm_name_by_board(config.fwname, sizeof(config.fwname),
@@ -933,10 +1161,19 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		err = qca_download_firmware(hdev, &config, soc_type, rom_ver);
 	}
 
+	bt_dev_info(hdev, "r0s-dbg: step NVM %s: %d", config.fwname, err);
 	if (err < 0) {
 		bt_dev_err(hdev, "QCA Failed to request file: %s (%d)",
 			   config.fwname, err);
 		return err;
+	}
+
+r0s_after_nvm:
+	if (r0s_dbg_after_nvm) {
+		err = r0s_dbg_after_nvm(hdev);
+		bt_dev_info(hdev, "r0s-dbg: step after the NVM: %d", err);
+		if (err)
+			return err;
 	}
 
 	switch (soc_type) {
@@ -946,7 +1183,12 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	case QCA_WCN6750:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+		if (dbg_no_log_off) {
+			bt_dev_info(hdev, "r0s-dbg: step logging off: left out (dbg_no_log_off)");
+			break;
+		}
 		err = qca_disable_soc_logging(hdev);
+		bt_dev_info(hdev, "r0s-dbg: step logging off: %d", err);
 		if (err < 0)
 			return err;
 		break;
@@ -972,6 +1214,7 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 
 	/* Perform HCI reset */
 	err = __hci_reset_sync(hdev);
+	bt_dev_info(hdev, "r0s-dbg: step HCI reset: %d", err);
 	if (err < 0) {
 		bt_dev_err(hdev, "QCA Failed to run HCI_RESET (%d)", err);
 		return err;
@@ -985,6 +1228,7 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	case QCA_WCN7850:
 		/* get fw build info */
 		err = qca_read_fw_build_info(hdev);
+		bt_dev_info(hdev, "r0s-dbg: step build info: %d", err);
 		if (err < 0)
 			return err;
 		break;
@@ -993,6 +1237,7 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	}
 
 	err = qca_check_bdaddr(hdev, &config);
+	bt_dev_info(hdev, "r0s-dbg: step bdaddr: %d", err);
 	if (err)
 		return err;
 

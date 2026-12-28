@@ -170,6 +170,10 @@ int qca_read_soc_version(struct hci_dev *hdev, struct qca_btsoc_version *ver,
 			 enum qca_btsoc_type);
 int qca_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr);
 int qca_send_pre_shutdown_cmd(struct hci_dev *hdev);
+/* r0s test build */
+int r0s_dbg_read_bid(struct hci_dev *hdev, u16 *bid);
+extern int (*r0s_dbg_after_patch)(struct hci_dev *hdev);
+extern int (*r0s_dbg_after_nvm)(struct hci_dev *hdev);
 #else
 
 static inline int qca_set_bdaddr_rome(struct hci_dev *hdev, const bdaddr_t *bdaddr)

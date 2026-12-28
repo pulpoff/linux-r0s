@@ -332,6 +332,16 @@ bool hci_uart_has_flow_control(struct hci_uart *hu)
 }
 
 /* Flow control or un-flow control the device */
+/* r0s test build: keep RTS asserted and hardware flow control off on serdev ports */
+static bool dbg_no_flow;
+module_param(dbg_no_flow, bool, 0644);
+MODULE_PARM_DESC(dbg_no_flow, "r0s test: no RTS/CTS flow control on serdev ports");
+bool dbg_no_flow_get(void);
+bool dbg_no_flow_get(void)
+{
+	return dbg_no_flow;
+}
+
 void hci_uart_set_flow_control(struct hci_uart *hu, bool enable)
 {
 	struct tty_struct *tty = hu->tty;
@@ -340,6 +350,11 @@ void hci_uart_set_flow_control(struct hci_uart *hu, bool enable)
 	unsigned int set = 0;
 	unsigned int clear = 0;
 
+	if (hu->serdev && dbg_no_flow) {
+		serdev_device_set_flow_control(hu->serdev, false);
+		serdev_device_set_rts(hu->serdev, true);
+		return;
+	}
 	if (hu->serdev) {
 		serdev_device_set_flow_control(hu->serdev, !enable);
 		serdev_device_set_rts(hu->serdev, !enable);
