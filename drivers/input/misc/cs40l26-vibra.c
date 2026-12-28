@@ -1,0 +1,1458 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Cirrus Logic CS40L26 haptic driver, with the chip's RAM firmware
+ *
+ * The Galaxy S22 (r0s) motor driver. It boots the CS40L26's HALO DSP with
+ * the firmware the phone ships (cs40l26.wmfw and its coefficient files),
+ * loaded with mainline cs_dsp, and plays force feedback through the
+ * firmware's buzz generator, so a rumble of any length and strength works as
+ * on other phones. Without the firmware it stays on the ROM firmware and
+ * plays a ROM wavetable effect, as cs40l26-rom does.
+ *
+ * Every register, firmware control and mailbox command, and their order, is
+ * Samsung's driver's (input_cs40l26_i2c: cs40l26.c, cs40l26.h,
+ * cs40l26-tables.c; firmware boot in cs40l26_fw_swap/_fw_upload/
+ * _dsp_pre_config/_dsp_config, playback in cs40l26_buzzgen_set and
+ * cs40l26_vibe_start/stop_worker), for the r0s device tree: boost voltage,
+ * boost peak current and gains are the values that driver programs on this
+ * phone, never more. Differences: no interrupt (the mailbox queue and the
+ * error flags are polled before each effect; an error mutes the motor until
+ * the next boot instead of being released), configuration is finished
+ * before the DSP may hibernate, and no LE estimate or calibration runs (the
+ * default tunings stock uses until Samsung's service has stored values).
+ *
+ * The chip hibernates and NAKs the first transfer while it wakes: every
+ * access of this driver is retried, as the stock driver does.
+ */
+
+#include <linux/bits.h>
+#include <linux/delay.h>
+#include <linux/firmware.h>
+#include <linux/firmware/cirrus/cs_dsp.h>
+#include <linux/firmware/cirrus/wmfw.h>
+#include <linux/gpio/consumer.h>
+#include <linux/i2c.h>
+#include <linux/input.h>
+#include <linux/ktime.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/regmap.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
+
+/* registers (stock cs40l26.h) */
+#define CS40L26_DEVID			0x0
+#define CS40L26_REVID			0x4
+#define CS40L26_BLOCK_ENABLES2		0x201c
+#define CS40L26_PWRMGT_CTL		0x2900
+#define CS40L26_MEM_RDY			BIT(1)
+#define CS40L26_REFCLK_INPUT		0x2c04
+#define CS40L26_PLL_REFCLK_OPEN_LOOP	BIT(11)
+#define CS40L26_PLL_REFCLK_DETECT_0	0x2c28
+#define CS40L26_VBST_CTL_1		0x3800
+#define CS40L26_VBST_CTL_2		0x3804
+#define CS40L26_BST_CTL_LIM_EN		BIT(2)
+#define CS40L26_BST_IPK_CTL		0x3808
+#define CS40L26_DSP1RX1_INPUT		0x4c40
+#define CS40L26_DSP1RX5_INPUT		0x4c50
+#define CS40L26_NGATE1_INPUT		0x4c60
+#define CS40L26_TST_DAC_MSM_CONFIG	0x7404
+#define CS40L26_SPK_DEFAULT_HIZ		BIT(28)
+#define CS40L26_IRQ1_EINT_1		0x10010
+#define CS40L26_IRQ1_MASK_1		0x10110
+#define CS40L26_MIXER_NGATE_CH1_CFG	0x12004
+#define CS40L26_DSP_VIRTUAL1_MBOX_1	0x13020
+#define CS40L26_A1_PM_TIMEOUT_TICKS	0x02800368
+#define CS40L26_XM_FW_ID		0x0280000c	/* stock CL_DSP_HALO_XM_FW_ID_REG */
+#define CS40L26_A1_PM_CUR_STATE		0x02800370
+#define CS40L26_A1_PM_STATE_LOCKS	0x02800380
+#define CS40L26_DSP_LOCK3		BIT(1)
+#define CS40L26_A1_ROM_PSEQ_END		0x028003e8
+#define CS40L26_A1_DSP_REQ_ACTIVE	0x02800c08
+#define CS40L26_A1_DSP_HALO_STATE	0x02800fa8
+#define CS40L26_A1_EVENT_MAP_1		0x02806fc4
+#define CS40L26_A1_EVENT_MAP_2		0x02806fc8
+#define CS40L26_DSP1_CCM_CORE_CONTROL	0x02bc1000
+#define CS40L26_CCM_CORE_KILL		0x80
+#define CS40L26_CCM_CORE_START		0x281
+#define CS40L26_MAX_REG			0x03ffffff
+
+/* DSP memory (stock cl_dsp.h; the same map as mainline's CS40L50) */
+#define CS40L26_DSP_CORE_BASE		0x02b80000
+#define CS40L26_DSP_SYS_INFO		0x025e0000
+#define CS40L26_DSP_XM_PACKED		0x02000000
+#define CS40L26_DSP_XM_UNPACKED24	0x02800000
+#define CS40L26_DSP_YM_PACKED		0x02c00000
+#define CS40L26_DSP_YM_UNPACKED24	0x03400000
+#define CS40L26_DSP_PM_PACKED		0x03800000
+
+#define CS40L26_DEVID_MASK		GENMASK(23, 0)
+#define CS40L26_REVID_MASK		GENMASK(7, 0)
+#define CS40L26_DEVID_A			0x40a260
+#define CS40L26_DEVID_L27_A		0x40a270
+#define CS40L26_DSP_HALO_STATE_RUN	2
+#define CS40L26_DSP_STATE_SHUTDOWN	1
+#define CS40L26_DSP_STATE_STANDBY	2
+#define CS40L26_DSP_STATE_ACTIVE	3
+#define CS40L26_EVENT_MAP_GPI_DISABLE	0x1ff
+#define CS40L26_PM_TICKS_MS_DIV		32
+
+/* the r0s values the stock driver programs (no cirrus,bst-* in its DT) */
+#define CS40L26_BST_IPK_STOCK		0x4a	/* 4.5 A */
+#define CS40L26_VBST_STOCK		0xaa	/* 11.0 V: (11000 - 2550) / 50 + 1 */
+#define CS40L26_STDBY_TICKS		(100 * CS40L26_PM_TICKS_MS_DIV)
+#define CS40L26_ACTIVE_TICKS		(250 * CS40L26_PM_TICKS_MS_DIV)
+
+/* IRQ1 bits (stock enum cs40l26_irq1) */
+#define CS40L26_IRQ1_ERRORS		(BIT(20) | BIT(21) | BIT(22) | BIT(26) | BIT(27))
+#define CS40L26_IRQ1_UNMASK_ERRORS	0x8c700000	/* AMP, TEMP, BST_SHORT/DCM_UVP/OVP, VIRT2_MBOX */
+#define CS40L26_IRQ1_WKSRC_MASK		GENMASK(14, 8)	/* ANY, GPIO1-4, SPI, I2C */
+#define CS40L26_IRQ1_WKSRC_GPIO2_4	GENMASK(12, 10)
+#define CS40L26_IRQ1_WKSRC_SPI		BIT(13)
+#define CS40L26_IRQ1_GPIO_MASK		0xff
+#define CS40L26_IRQ1_GPIO2_4		0xfc
+#define CS40L26_IRQ1_BST_IPK_FLAG	BIT(23)
+
+/* mailbox commands */
+#define CS40L26_MBOX_RESET		0x0
+#define CS40L26_MBOX_PREVENT_HIBER	0x02000003
+#define CS40L26_MBOX_ALLOW_HIBER	0x02000004
+#define CS40L26_MBOX_STOP_PLAYBACK	0x05000000
+#define CS40L26_MBOX_PANIC		0x0c000000	/* in the queue, GENMASK(28, 24) */
+#define CS40L26_ROM_INDEX_START		0x01800000
+#define CS40L26_ROM_INDEX_END		0x01800026
+#define CS40L26_BUZZGEN_INDEX_START	0x01800080
+#define CS40L26_BUZZGEN_SLOT		1	/* stock uses 1-5; 0 is the OTP buzz */
+#define CS40L26_BUZZ_HZ_MIN		100	/* stock: periods of 4..10 ms (cs40l26_sine_upload) */
+#define CS40L26_BUZZ_HZ_MAX		250
+#define CS40L26_BUZZ_HZ_DEFAULT		166	/* 6 ms, if the OTP's is out of that range */
+
+/* firmware (stock cs40l26.h) */
+#define CS40L26_FW_ID			0x1800d4
+#define CS40L26_FW_BRANCH		0x07
+#define CS40L26_FW_MIN_REV		0x07021c
+#define CS40L26_FW_MAINT_BRANCH		0x27
+#define CS40L26_FW_MAINT_MIN_REV	0x270216
+#define CS40L26_PM_ALGO_ID		0x1f206
+#define CS40L26_BUZZGEN_ALGO_ID		0x1f202
+#define CS40L26_EVENT_HANDLER_ALGO_ID	0x1f200
+#define CS40L26_MAILBOX_ALGO_ID		0x1f203
+#define CS40L26_VIBEGEN_ALGO_ID		0x100bd
+#define CS40L26_EXT_ALGO_ID		0x4013c
+
+#define CS40L26_RETRIES			100	/* CS40L26_DSP_TIMEOUT_COUNT */
+#define CS40L26_RETRY_US		1000	/* CS40L26_DSP_TIMEOUT_US_MIN */
+#define CS40L26_CONTROL_PORT_READY_US	6000
+#define CS40L26_STATE_ATTEMPTS		5
+#define CS40L26_SHUTDOWN_ATTEMPTS	10
+#define CS40L26_IDLE_MS			2000	/* stock's autosuspend delay */
+#define CS40L26_MAX_EFFECTS		16
+
+/*
+ * Stock's default tuning (cs40l26_get_tuning_names, :5182, with no stored LE
+ * estimate); cs40l26-dvl.bin only with CONFIG_CS40L26_SAMSUNG_USE_DVL, which
+ * the S22's stock kernel does not set.
+ */
+static const char * const cs40l26_coeff_files[] = {
+	"cs40l26.bin", "cs40l26-svc.bin", "cs40l26-a2h.bin",
+};
+
+static bool firmware = true;
+module_param(firmware, bool, 0444);
+MODULE_PARM_DESC(firmware, "boot the RAM firmware when cs40l26.wmfw is found (0: ROM effects only)");
+
+static unsigned int level_max = 0x50;
+module_param(level_max, uint, 0644);
+MODULE_PARM_DESC(level_max, "buzz level of a full-strength effect (stock: 0x50 default, 0xff limit)");
+
+static unsigned int buzz_hz;
+module_param(buzz_hz, uint, 0644);
+MODULE_PARM_DESC(buzz_hz, "buzz frequency, 100-250 Hz (stock: 1000 / 4..10 ms); 0: the one the chip's OTP gave buzz slot 1");
+
+static unsigned int max_ms = 10000;
+module_param(max_ms, uint, 0644);
+MODULE_PARM_DESC(max_ms, "longest effect, ms (also for a length of 0)");
+
+static unsigned int rom_index;
+module_param(rom_index, uint, 0644);
+MODULE_PARM_DESC(rom_index, "without RAM firmware: ROM effect played on a start (0-38)");
+
+enum cs40l26_mode { CS40L26_BOOTING, CS40L26_ROM, CS40L26_RAM, CS40L26_FAILED };
+static const char * const cs40l26_mode_names[] = { "booting", "rom", "ram", "failed" };
+
+struct cs40l26_effect {
+	bool used;
+	unsigned int ms;
+	unsigned int level;	/* 0..level_max */
+};
+
+/* a play or stop request, in the order the input core sent it */
+struct cs40l26_req {
+	int id;
+	bool play;
+	ktime_t t;
+};
+
+#define CS40L26_REQS			32
+#define CS40L26_STOP_DELAY_MS		9	/* stock DELAY_BEFORE_STOP_PLAYBACK_US 8500 */
+#define CS40L26_STOP_WAIT_MAX_MS	200
+
+/* the firmware controls the driver uses, found once before anything is written */
+struct cs40l26_regs {
+	unsigned int call_ram_init, halo_state;			/* firmware 0x1800D4 */
+	unsigned int pm_state, pm_ticks;			/* PM 0x1F206 */
+	unsigned int q_stored, timeout, nwaves, owt_nwaves, owt_next, comp;	/* vibegen */
+	unsigned int buzz, invert, queue, queue_rd;
+};
+
+static const struct {
+	const char *name;
+	unsigned int alg;
+	size_t reg;
+	unsigned int min_len;
+} cs40l26_ctls[] = {
+	{ "CALL_RAM_INIT", CS40L26_FW_ID, offsetof(struct cs40l26_regs, call_ram_init) },
+	{ "HALO_STATE", CS40L26_FW_ID, offsetof(struct cs40l26_regs, halo_state) },
+	{ "PM_CUR_STATE", CS40L26_PM_ALGO_ID, offsetof(struct cs40l26_regs, pm_state) },
+	{ "PM_TIMER_TIMEOUT_TICKS", CS40L26_PM_ALGO_ID, offsetof(struct cs40l26_regs, pm_ticks), 32 },
+	{ "Q_STORED", CS40L26_VIBEGEN_ALGO_ID, offsetof(struct cs40l26_regs, q_stored) },
+	{ "TIMEOUT_MS", CS40L26_VIBEGEN_ALGO_ID, offsetof(struct cs40l26_regs, timeout) },
+	{ "NUM_OF_WAVES", CS40L26_VIBEGEN_ALGO_ID, offsetof(struct cs40l26_regs, nwaves) },
+	{ "OWT_NUM_OF_WAVES_XM", CS40L26_VIBEGEN_ALGO_ID, offsetof(struct cs40l26_regs, owt_nwaves) },
+	{ "OWT_NEXT_XM", CS40L26_VIBEGEN_ALGO_ID, offsetof(struct cs40l26_regs, owt_next) },
+	{ "COMPENSATION_ENABLE", CS40L26_VIBEGEN_ALGO_ID, offsetof(struct cs40l26_regs, comp) },
+	{ "BUZZ_EFFECTS1_BUZZ_FREQ", CS40L26_BUZZGEN_ALGO_ID, offsetof(struct cs40l26_regs, buzz) },
+	{ "SOURCE_INVERT", CS40L26_EXT_ALGO_ID, offsetof(struct cs40l26_regs, invert) },
+	{ "QUEUE_BASE", CS40L26_MAILBOX_ALGO_ID, offsetof(struct cs40l26_regs, queue) },	/* +4 len, +8 write, +12 read (:723) */
+	{ "QUEUE_RD", CS40L26_MAILBOX_ALGO_ID, offsetof(struct cs40l26_regs, queue_rd) },
+};
+
+struct cs40l26 {
+	struct device *dev;
+	struct regmap *regmap;
+	struct input_dev *input;
+	struct cs_dsp dsp;
+	struct cs_dsp_wseq wseq;
+	struct workqueue_struct *wq;	/* ordered, freezable: boot, play and idle work */
+	struct work_struct boot_work;
+	struct work_struct play_work;
+	struct delayed_work idle_work;
+	spinlock_t req_lock;		/* the request ring */
+	struct cs40l26_req req[CS40L26_REQS];
+	unsigned int req_in, req_out;
+	struct mutex lock;		/* the chip, the fields below */
+	enum cs40l26_mode mode;
+	unsigned int devid, revid;
+	struct cs40l26_effect effects[CS40L26_MAX_EFFECTS];
+	bool awake;			/* PREVENT_HIBERNATE sent */
+	bool playing;
+	bool error;
+	ktime_t req_t, start_t;		/* the playing effect: requested, started */
+	int cur_id;
+	unsigned int cur_ms;
+	unsigned long idle_at;		/* jiffies: no ALLOW_HIBERNATE before */
+	unsigned int otp_hz;		/* buzz slot 1's frequency as the OTP set it */
+	unsigned int state_reg;		/* PM_CUR_STATE, the ROM's or the firmware's */
+	struct cs40l26_regs r;
+	const u8 *coeff;		/* the joined coefficient files, during the boot */
+	size_t coeff_size;
+};
+
+static int cs40l26_read(struct cs40l26 *h, unsigned int reg, unsigned int *val)
+{
+	int ret, i;
+
+	for (i = 0; i < CS40L26_RETRIES; i++) {
+		ret = regmap_read(h->regmap, reg, val);
+		if (!ret)
+			return 0;
+		usleep_range(CS40L26_RETRY_US, CS40L26_RETRY_US + 100);
+	}
+
+	dev_err(h->dev, "no answer reading 0x%x: %d\n", reg, ret);
+	return ret;
+}
+
+static int cs40l26_write(struct cs40l26 *h, unsigned int reg, unsigned int val)
+{
+	int ret, i;
+
+	for (i = 0; i < CS40L26_RETRIES; i++) {
+		ret = regmap_write(h->regmap, reg, val);
+		if (!ret)
+			return 0;
+		usleep_range(CS40L26_RETRY_US, CS40L26_RETRY_US + 100);
+	}
+
+	dev_err(h->dev, "no answer writing 0x%x: %d\n", reg, ret);
+	return ret;
+}
+
+static int cs40l26_update(struct cs40l26 *h, unsigned int reg, unsigned int mask,
+			  unsigned int val, unsigned int *out)
+{
+	unsigned int old;
+	int ret;
+
+	ret = cs40l26_read(h, reg, &old);
+	if (ret)
+		return ret;
+	val = (old & ~mask) | (val & mask);
+	if (out)
+		*out = val;
+	return val == old ? 0 : cs40l26_write(h, reg, val);
+}
+
+/* stock cs40l26_ack_write: the DSP acknowledges by resetting the mailbox */
+static int cs40l26_mbox(struct cs40l26 *h, unsigned int cmd)
+{
+	unsigned int val = cmd;
+	int ret, i;
+
+	ret = cs40l26_write(h, CS40L26_DSP_VIRTUAL1_MBOX_1, cmd);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < CS40L26_RETRIES; i++) {
+		ret = cs40l26_read(h, CS40L26_DSP_VIRTUAL1_MBOX_1, &val);
+		if (ret)
+			return ret;
+		if (val == CS40L26_MBOX_RESET)
+			return 0;
+		usleep_range(CS40L26_RETRY_US, CS40L26_RETRY_US + 100);
+	}
+
+	dev_err(h->dev, "mailbox 0x%08x not acknowledged (0x%08x)\n", cmd, val);
+	return -ETIMEDOUT;
+}
+
+/*
+ * A firmware control, matched as stock cl_dsp_get_reg does: by name, memory
+ * and the low 16 bits of the algorithm ID.
+ */
+static struct cs_dsp_coeff_ctl *cs40l26_ctl(struct cs40l26 *h, const char *name, unsigned int alg)
+{
+	struct cs_dsp_coeff_ctl *ctl;
+	size_t len = strlen(name);
+
+	list_for_each_entry(ctl, &h->dsp.ctl_list, list)
+		if (ctl->alg_region.type == WMFW_ADSP2_XM &&
+		    (ctl->alg_region.alg & 0xffff) == (alg & 0xffff) &&
+		    ctl->subname_len == len && !memcmp(ctl->subname, name, len))
+			return ctl;
+	return NULL;
+}
+
+/* unpacked XM: region base + (algorithm base + offset) * 4, as cs_dsp_coeff_base_reg */
+static unsigned int cs40l26_ctl_addr(const struct cs_dsp_coeff_ctl *ctl)
+{
+	return CS40L26_DSP_XM_UNPACKED24 + (ctl->alg_region.base + ctl->offset) * 4;
+}
+
+/* --- boot: stock cs40l26_dsp_pre_config (cs40l26.c:641-706) */
+static int cs40l26_state(struct cs40l26 *h, unsigned int reg, unsigned int *state)
+{
+	int ret = cs40l26_read(h, reg, state);
+
+	/* hibernate 0, shutdown 1, standby 2, active 3 (stock cs40l26_dsp_state_get) */
+	if (!ret && *state > CS40L26_DSP_STATE_ACTIVE) {
+		dev_err(h->dev, "DSP state %u is invalid\n", *state);
+		return -EINVAL;
+	}
+	return ret;
+}
+
+/* stock cs40l26_pm_state_transition(PREVENT_HIBERNATE) (:524-570) */
+static int cs40l26_prevent_hibernate(struct cs40l26 *h, unsigned int state_reg)
+{
+	unsigned int state, locks;
+	int ret, i;
+
+	for (i = 0; i < CS40L26_STATE_ATTEMPTS; i++) {
+		ret = cs40l26_mbox(h, CS40L26_MBOX_PREVENT_HIBER);
+		if (ret)
+			return ret;
+		ret = cs40l26_state(h, state_reg, &state);
+		if (ret)
+			return ret;
+		if (state == CS40L26_DSP_STATE_ACTIVE)
+			return 0;
+		if (state == CS40L26_DSP_STATE_STANDBY) {
+			/* stock cs40l26_check_pm_lock: always the ROM's static copy */
+			ret = cs40l26_read(h, CS40L26_A1_PM_STATE_LOCKS, &locks);
+			if (ret)
+				return ret;
+			if (locks & CS40L26_DSP_LOCK3)
+				return 0;
+		}
+		usleep_range(5000, 5100);
+	}
+
+	dev_err(h->dev, "DSP not starting (state %u)\n", state);
+	return -ETIMEDOUT;
+}
+
+static int cs40l26_pre_config(struct cs40l26 *h)
+{
+	unsigned int val, lower, upper, timeout_ms, state;
+	int ret, i;
+
+	ret = cs40l26_prevent_hibernate(h, CS40L26_A1_PM_CUR_STATE);
+	if (ret)
+		return ret;
+	h->awake = true;
+
+	ret = cs40l26_read(h, CS40L26_A1_DSP_HALO_STATE, &val);
+	if (ret)
+		return ret;
+	if (val != CS40L26_DSP_HALO_STATE_RUN) {
+		dev_err(h->dev, "DSP not ready: HALO state %u\n", val);
+		return -EINVAL;
+	}
+
+	/* active timeout, lower 24 bits at +0, upper 8 at +4 (the static ROM copy) */
+	ret = cs40l26_read(h, CS40L26_A1_PM_TIMEOUT_TICKS, &lower);
+	if (!ret)
+		ret = cs40l26_read(h, CS40L26_A1_PM_TIMEOUT_TICKS + 4, &upper);
+	if (ret)
+		return ret;
+	timeout_ms = ((lower & GENMASK(23, 0)) | ((upper & 0xff) << 24)) / CS40L26_PM_TICKS_MS_DIV;
+	timeout_ms = clamp(timeout_ms, 1U, 1000U);
+
+	for (i = 0; i < CS40L26_SHUTDOWN_ATTEMPTS; i++) {
+		ret = cs40l26_state(h, CS40L26_A1_PM_CUR_STATE, &state);
+		if (ret)
+			return ret;
+		if (state == CS40L26_DSP_STATE_SHUTDOWN || state == CS40L26_DSP_STATE_STANDBY)
+			break;
+		msleep(timeout_ms);
+	}
+	if (i == CS40L26_SHUTDOWN_ATTEMPTS) {
+		dev_err(h->dev, "DSP core could not be shut down (state %u)\n", state);
+		return -EINVAL;
+	}
+
+	return cs40l26_write(h, CS40L26_DSP1_CCM_CORE_CONTROL, CS40L26_CCM_CORE_KILL);
+}
+
+/* --- boot: stock cs40l26_dsp_config (cs40l26.c:4861-5085), from cs_dsp_run's post_run */
+static int cs40l26_wseq(struct cs40l26 *h, u32 addr, u32 data, u8 op, bool update)
+{
+	return cs_dsp_wseq_write(&h->dsp, &h->wseq, addr, data, op, update);
+}
+
+/* stock cs40l26_irq_update_mask (:1834): clear the flags, set the mask, record it */
+static int cs40l26_irq_mask(struct cs40l26 *h, u32 mask, u32 val)
+{
+	unsigned int new;
+	int ret;
+
+	ret = cs40l26_write(h, CS40L26_IRQ1_EINT_1, mask);
+	if (!ret)
+		ret = cs40l26_update(h, CS40L26_IRQ1_MASK_1, mask, val, &new);
+	if (ret)
+		return ret;
+	if (mask & GENMASK(31, 16))
+		ret = cs40l26_wseq(h, CS40L26_IRQ1_MASK_1, new >> 16, CS_DSP_WSEQ_H16, true);
+	if (!ret && (mask & GENMASK(15, 0)))
+		ret = cs40l26_wseq(h, CS40L26_IRQ1_MASK_1, new & 0xffff, CS_DSP_WSEQ_L16, true);
+	return ret;
+}
+
+static int cs40l26_fw_check(struct cs40l26 *h)
+{
+	unsigned int branch = (h->dsp.fw_id_version >> 16) & 0xff;
+
+	/* stock cs40l26_get_fw_params (:5302) */
+	if (h->dsp.fw_id != CS40L26_FW_ID ||
+	    (branch == CS40L26_FW_BRANCH && h->dsp.fw_id_version < CS40L26_FW_MIN_REV) ||
+	    (branch == CS40L26_FW_MAINT_BRANCH && h->dsp.fw_id_version < CS40L26_FW_MAINT_MIN_REV) ||
+	    (branch != CS40L26_FW_BRANCH && branch != CS40L26_FW_MAINT_BRANCH)) {
+		dev_err(h->dev, "firmware 0x%x rev 0x%06x is not one stock runs\n",
+			h->dsp.fw_id, h->dsp.fw_id_version);
+		return -EINVAL;
+	}
+	if (branch == CS40L26_FW_MAINT_BRANCH)
+		dev_info(h->dev, "maintenance firmware: default tunings, no LE estimate\n");
+	return 0;
+}
+
+/*
+ * Stock refuses a coefficient file with a block for an algorithm the firmware
+ * lacks or of another major revision (cl_dsp.c:455-482); cs_dsp only warns.
+ * The blocks are in DSP memory by now, but the core has not started: refuse
+ * to start it, so that nothing runs on tunings stock would not have loaded.
+ */
+static int cs40l26_coeff_versions(struct cs40l26 *h)
+{
+	size_t pos;
+
+	if (!h->coeff)
+		return 0;
+	for (pos = le32_to_cpu(((const struct wmfw_coeff_hdr *)h->coeff)->len); pos < h->coeff_size;) {
+		const struct wmfw_coeff_item *b = (const void *)(h->coeff + pos);
+		unsigned int type = le16_to_cpu(b->type), ver = le32_to_cpu(b->ver) >> 8;
+		struct cs_dsp_alg_region *alg;
+
+		pos += ALIGN(sizeof(*b) + le32_to_cpu(b->len), 4);
+		if (type >> 8)
+			continue;	/* text */
+		alg = cs_dsp_find_alg_region(&h->dsp, type, le32_to_cpu(b->id));
+		if (!alg) {
+			dev_err(h->dev, "tuning block for algorithm 0x%x, which the firmware lacks\n",
+				le32_to_cpu(b->id));
+			return -EINVAL;
+		}
+		if (((ver ^ alg->ver) >> 16) & 0xff) {
+			dev_err(h->dev, "tuning for algorithm 0x%x is v%u, the firmware's v%u\n",
+				alg->alg, (ver >> 16) & 0xff, (alg->ver >> 16) & 0xff);
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+/* every control the driver uses, and the power-on sequence, before any write */
+static int cs40l26_find_ctls(struct cs40l26 *h)
+{
+	struct cs_dsp_coeff_ctl *ctl;
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(cs40l26_ctls); i++) {
+		ctl = cs40l26_ctl(h, cs40l26_ctls[i].name, cs40l26_ctls[i].alg);
+		if (!ctl || ctl->len < cs40l26_ctls[i].min_len) {
+			dev_err(h->dev, "firmware has no usable %s (alg 0x%x)\n",
+				cs40l26_ctls[i].name, cs40l26_ctls[i].alg);
+			return -ENOENT;
+		}
+		*(unsigned int *)((u8 *)&h->r + cs40l26_ctls[i].reg) = cs40l26_ctl_addr(ctl);
+	}
+
+	/* the write sequence the DSP replays when it wakes (stock cs40l26_pseq_init, :1712) */
+	ctl = cs40l26_ctl(h, "POWER_ON_SEQUENCE", CS40L26_PM_ALGO_ID);
+	if (!ctl || !ctl->enabled || (ctl->flags & WMFW_CTL_FLAG_VOLATILE) ||
+	    (ctl->flags && (ctl->flags & (WMFW_CTL_FLAG_READABLE | WMFW_CTL_FLAG_WRITEABLE)) !=
+			   (WMFW_CTL_FLAG_READABLE | WMFW_CTL_FLAG_WRITEABLE))) {
+		dev_err(h->dev, "firmware has no usable POWER_ON_SEQUENCE\n");
+		return -ENOENT;
+	}
+	h->wseq.ctl = ctl;
+	ret = cs_dsp_wseq_init(&h->dsp, &h->wseq, 1);
+	if (ret)
+		dev_err(h->dev, "POWER_ON_SEQUENCE not understood: %d\n", ret);
+	return ret;
+}
+
+static int cs40l26_dsp_config(struct cs40l26 *h)
+{
+	bool a_part = h->devid == CS40L26_DEVID_A || h->devid == CS40L26_DEVID_L27_A;
+	unsigned int val, state, nwaves, owt;
+	int ret;
+
+	/* checks and lookups only: nothing is written if one fails */
+	ret = cs40l26_fw_check(h);
+	if (!ret)
+		ret = cs40l26_coeff_versions(h);
+	if (!ret)
+		ret = cs40l26_find_ctls(h);
+	if (ret)
+		return ret;
+
+	/*
+	 * stock cs40l26_change_fw_control_defaults (:5289, from :5430): the DT's
+	 * standby and active timeouts, while the core is still stopped
+	 */
+	ret = cs40l26_write(h, h->r.pm_ticks + 16, CS40L26_STDBY_TICKS);
+	if (!ret)
+		ret = cs40l26_write(h, h->r.pm_ticks + 20, 0);
+	if (!ret)
+		ret = cs40l26_write(h, h->r.pm_ticks + 24, CS40L26_ACTIVE_TICKS);
+	if (!ret)
+		ret = cs40l26_write(h, h->r.pm_ticks + 28, 0);
+	if (ret)
+		return ret;
+
+	/* stock cs40l26_dsp_config (:4861) from here */
+	ret = cs40l26_update(h, CS40L26_PWRMGT_CTL, CS40L26_MEM_RDY, CS40L26_MEM_RDY, NULL);
+	if (!ret)
+		ret = cs40l26_write(h, h->r.call_ram_init, 1);
+	if (ret)
+		return ret;
+
+	/* stock cs40l26_update_reg_defaults_via_pseq (:1805-1832) */
+	ret = cs40l26_wseq(h, CS40L26_NGATE1_INPUT, 0x35, CS_DSP_WSEQ_L16, true);
+	if (!ret)
+		ret = cs40l26_wseq(h, CS40L26_MIXER_NGATE_CH1_CFG, 0x00010003, CS_DSP_WSEQ_FULL, true);
+	if (!ret)
+		ret = cs40l26_wseq(h, CS40L26_TST_DAC_MSM_CONFIG, 0x1133, CS_DSP_WSEQ_H16, true);
+	/* stock cs40l26_handle_errata (:4798): exploration mode on, the first entry only */
+	if (!ret)
+		ret = cs40l26_wseq(h, CS40L26_PLL_REFCLK_DETECT_0, 0, CS_DSP_WSEQ_FULL, false);
+	if (ret)
+		return ret;
+
+	/* stock cs40l26_dsp_start (:602-638), then PREVENT_HIBERNATE (:4927) */
+	ret = cs40l26_read(h, CS40L26_A1_DSP_REQ_ACTIVE, &val);
+	if (ret)
+		return ret;
+	if (val & BIT(0))
+		dev_warn(h->dev, "REQ ACTIVE is 0x%x\n", val);
+	ret = cs40l26_write(h, CS40L26_DSP1_CCM_CORE_CONTROL, CS40L26_CCM_CORE_START);
+	if (ret)
+		return ret;
+	h->state_reg = h->r.pm_state;	/* from now on the firmware's (cs40l26_dsp_state_get) */
+	ret = cs40l26_state(h, h->state_reg, &state);
+	if (ret)
+		return ret;
+	if (state != CS40L26_DSP_STATE_ACTIVE && state != CS40L26_DSP_STATE_STANDBY) {
+		dev_err(h->dev, "DSP core not woken (state %u)\n", state);
+		return -EINVAL;
+	}
+	ret = cs40l26_prevent_hibernate(h, h->state_reg);
+	if (ret)
+		return ret;
+
+	ret = cs40l26_read(h, h->r.halo_state, &val);
+	if (ret)
+		return ret;
+	if (val != CS40L26_DSP_HALO_STATE_RUN) {
+		dev_err(h->dev, "firmware in unexpected state: 0x%x\n", val);
+		return -EIO;
+	}
+
+	/* stock :4949: the error interrupts unmasked (the line itself is not used here) */
+	ret = cs40l26_irq_mask(h, CS40L26_IRQ1_UNMASK_ERRORS, 0);
+	/* stock cs40l26_wksrc_config (:4184): SPI and, on A parts, GPIO2-4 wakes masked */
+	if (!ret)
+		ret = cs40l26_irq_mask(h, CS40L26_IRQ1_WKSRC_MASK, CS40L26_IRQ1_WKSRC_SPI |
+				       (a_part ? CS40L26_IRQ1_WKSRC_GPIO2_4 : 0));
+	/* stock cs40l26_gpio_config (:4211) */
+	if (!ret)
+		ret = cs40l26_irq_mask(h, CS40L26_IRQ1_GPIO_MASK, a_part ? CS40L26_IRQ1_GPIO2_4 : 0);
+	if (ret)
+		return ret;
+
+	/*
+	 * stock cs40l26_bst_ipk_config (:4672): the default 4.5 A. Stock's
+	 * bst_dcm_config, handle_dbc_defaults and zero_cross_config write nothing
+	 * with the r0s DT, nor do the F0/REDC parts of calib_device_tree_config.
+	 */
+	ret = cs40l26_write(h, CS40L26_BST_IPK_CTL, CS40L26_BST_IPK_STOCK);
+	if (!ret)
+		ret = cs40l26_wseq(h, CS40L26_BST_IPK_CTL, CS40L26_BST_IPK_STOCK, CS_DSP_WSEQ_L16, true);
+	if (!ret)
+		ret = cs40l26_irq_mask(h, CS40L26_IRQ1_BST_IPK_FLAG, 0);
+	if (ret)
+		return ret;
+
+	/* stock calib_device_tree_config (:4579): Q 0, boost 11 V, its limit on */
+	ret = cs40l26_write(h, h->r.q_stored, 0);
+	if (!ret)
+		ret = cs40l26_write(h, CS40L26_VBST_CTL_1, CS40L26_VBST_STOCK);
+	if (!ret)
+		ret = cs40l26_wseq(h, CS40L26_VBST_CTL_1, CS40L26_VBST_STOCK, CS_DSP_WSEQ_L16, true);
+	if (!ret)
+		ret = cs40l26_update(h, CS40L26_VBST_CTL_2, CS40L26_BST_CTL_LIM_EN,
+				     CS40L26_BST_CTL_LIM_EN, &val);
+	if (!ret)
+		ret = cs40l26_wseq(h, CS40L26_VBST_CTL_2, val, CS_DSP_WSEQ_FULL, true);
+	if (ret)
+		return ret;
+
+	/* stock cs40l26_brownout_prevention_init (:4244): VBBR/VPBR off, the value kept */
+	ret = cs40l26_read(h, CS40L26_BLOCK_ENABLES2, &val);
+	if (!ret)
+		ret = cs40l26_wseq(h, CS40L26_BLOCK_ENABLES2, val, CS_DSP_WSEQ_FULL, true);
+	if (ret)
+		return ret;
+
+	/* stock :5035 */
+	ret = cs40l26_write(h, h->r.timeout, 0);
+	if (ret)
+		return ret;
+
+	/* stock cs40l26_asp_config (:4504): DSP1 RX1/RX5 from ASP RX1/RX2 */
+	ret = cs40l26_write(h, CS40L26_DSP1RX1_INPUT, 0x08);
+	if (!ret)
+		ret = cs40l26_write(h, CS40L26_DSP1RX5_INPUT, 0x09);
+	if (!ret)
+		ret = cs40l26_wseq(h, CS40L26_DSP1RX1_INPUT, 0x08, CS_DSP_WSEQ_L16, true);
+	if (!ret)
+		ret = cs40l26_wseq(h, CS40L26_DSP1RX5_INPUT, 0x09, CS_DSP_WSEQ_L16, true);
+	if (ret)
+		return ret;
+
+	ret = cs40l26_read(h, h->r.nwaves, &nwaves);
+	if (!ret)
+		ret = cs40l26_read(h, h->r.owt_nwaves, &owt);
+	/* stock cs40l26_owt_setup (:4701) and the compensation flags (:5064), both as stock */
+	if (!ret)
+		ret = cs40l26_write(h, h->r.owt_next, 0xffffff);
+	if (!ret)
+		ret = cs40l26_write(h, h->r.comp, 0);
+	if (ret)
+		return ret;
+
+	/* "BUZZ_EFFECTS1_BUZZ_xxx are initially populated by contents of OTP" (stock :1898) */
+	ret = cs40l26_read(h, h->r.buzz + CS40L26_BUZZGEN_SLOT * 12, &h->otp_hz);
+	if (!ret)
+		ret = cs40l26_read(h, h->r.buzz + CS40L26_BUZZGEN_SLOT * 12 + 4, &val);
+	if (ret)
+		return ret;
+	dev_info(h->dev, "buzz slot 1 from OTP: %u Hz, level 0x%x\n", h->otp_hz, val);
+	if (h->otp_hz < CS40L26_BUZZ_HZ_MIN || h->otp_hz > CS40L26_BUZZ_HZ_MAX)
+		h->otp_hz = CS40L26_BUZZ_HZ_DEFAULT;
+
+	dev_info(h->dev, "firmware running, %u RAM waveforms (%u OWT)\n", nwaves, owt);
+	return 0;
+}
+
+static int cs40l26_post_run(struct cs_dsp *dsp)
+{
+	return cs40l26_dsp_config(container_of(dsp, struct cs40l26, dsp));
+}
+
+static const struct cs_dsp_client_ops cs40l26_client_ops = {
+	.post_run = cs40l26_post_run,
+};
+
+static const struct cs_dsp_region cs40l26_dsp_regions[] = {
+	{ .type = WMFW_HALO_PM_PACKED, .base = CS40L26_DSP_PM_PACKED },
+	{ .type = WMFW_HALO_XM_PACKED, .base = CS40L26_DSP_XM_PACKED },
+	{ .type = WMFW_HALO_YM_PACKED, .base = CS40L26_DSP_YM_PACKED },
+	{ .type = WMFW_ADSP2_XM, .base = CS40L26_DSP_XM_UNPACKED24 },
+	{ .type = WMFW_ADSP2_YM, .base = CS40L26_DSP_YM_UNPACKED24 },
+};
+
+/*
+ * The files must be what both Samsung's loader and cs_dsp take, so that
+ * neither the download nor cs_dsp's parsing can fail half-way once the ROM
+ * is stopped, and nothing is written that stock would not write:
+ * .wmfw: cl_dsp_header_parse (cl_dsp.c:940-960), word-aligned (:1009), the
+ * block types of :1024-1066 (no absolute register writes); cs_dsp_load's own
+ * header and block bounds, and 4-byte aligned blocks for its raw writes.
+ */
+static int cs40l26_wmfw_check(struct cs40l26 *h, const struct firmware *fw)
+{
+	const struct wmfw_header *hdr = (const void *)fw->data;
+	size_t pos;
+
+	if (fw->size < sizeof(*hdr) || memcmp(hdr->magic, "WMFW", 4) || hdr->ver != 3 ||
+	    hdr->core != WMFW_HALO || le16_to_cpu(hdr->rev) != 0x0300 || fw->size % 4 ||
+	    le32_to_cpu(hdr->len) > fw->size ||
+	    le32_to_cpu(hdr->len) != sizeof(*hdr) + sizeof(struct wmfw_adsp2_sizes) +
+				      sizeof(struct wmfw_footer)) {
+		dev_err(h->dev, "cs40l26.wmfw: not a HALO WMFW v3 file stock loads\n");
+		return -EINVAL;
+	}
+	for (pos = le32_to_cpu(hdr->len); pos < fw->size;) {
+		const struct wmfw_region *r = (const void *)(fw->data + pos);
+		unsigned int type, off, len;
+
+		if (fw->size - pos < sizeof(*r) ||
+		    le32_to_cpu(r->len) > fw->size - pos - sizeof(*r)) {
+			dev_err(h->dev, "cs40l26.wmfw: truncated at %zu\n", pos);
+			return -EINVAL;
+		}
+		type = le32_to_cpu(r->offset) >> 24;	/* as cs_dsp_load */
+		off = le32_to_cpu(r->offset) & 0xffffff;
+		len = le32_to_cpu(r->len);
+
+		switch (type) {
+		case WMFW_INFO_TEXT:
+		case WMFW_ALGORITHM_DATA:
+			break;
+		case WMFW_HALO_PM_PACKED:	/* 5 bytes a word */
+		case WMFW_HALO_XM_PACKED:	/* 3 bytes a word */
+		case WMFW_HALO_YM_PACKED:
+		case WMFW_ADSP2_XM:
+		case WMFW_ADSP2_YM:
+			if (len % 4 || (type == WMFW_HALO_PM_PACKED && (off * 5) % 4) ||
+			    (type != WMFW_HALO_PM_PACKED && type >= WMFW_HALO_XM_PACKED && (off * 3) % 4)) {
+				dev_err(h->dev, "cs40l26.wmfw: unaligned block at %zu\n", pos);
+				return -EINVAL;
+			}
+			break;
+		default:
+			dev_err(h->dev, "cs40l26.wmfw: block type 0x%x, which stock refuses\n", type);
+			return -EINVAL;
+		}
+		pos += sizeof(*r) + len;
+	}
+	return 0;
+}
+
+/*
+ * .bin: stock's header rules (cl_dsp.c:300-330: 16-byte header, format 1 or
+ * later, API 0x030000 or 0x000500, an ADSP2 or HALO core), word-aligned
+ * (:430), the block types of :487-553; cs_dsp_load_coeff's format 1-3 and
+ * bounds, and 4-byte aligned offsets and lengths (stock and cs_dsp agree on
+ * a packed block's address only then).
+ */
+static int cs40l26_bin_check(struct cs40l26 *h, const char *name, const struct firmware *fw)
+{
+	const struct wmfw_coeff_hdr *hdr = (const void *)fw->data;
+	unsigned int format, api, core;
+	size_t pos;
+
+	if (fw->size <= sizeof(*hdr) || memcmp(hdr->magic, "WMDR", 4) ||
+	    le32_to_cpu(hdr->len) != sizeof(*hdr) || fw->size % 4)
+		return -EINVAL;
+	format = le32_to_cpu(hdr->ver) >> 24;		/* = be32_to_cpu(hdr->rev) & 0xff */
+	api = le32_to_cpu(hdr->core_ver) & 0xffffff;
+	core = le32_to_cpu(hdr->core_ver) >> 24;
+	if (format < 1 || format > 3 || (api != 0x030000 && api != 0x000500) ||
+	    (core != 2 && core != WMFW_HALO)) {
+		dev_err(h->dev, "%s: format %u, API 0x%06x, core %u: not one stock loads\n",
+			name, format, api, core);
+		return -EINVAL;
+	}
+	for (pos = sizeof(*hdr); pos < fw->size;) {
+		const struct wmfw_coeff_item *b = (const void *)(fw->data + pos);
+		unsigned int type, len;
+
+		if (fw->size - pos < sizeof(*b) || le32_to_cpu(b->len) > fw->size - pos - sizeof(*b)) {
+			dev_err(h->dev, "%s: truncated at %zu\n", name, pos);
+			return -EINVAL;
+		}
+		type = le16_to_cpu(b->type);
+		len = le32_to_cpu(b->len);
+
+		switch (type) {
+		case WMFW_NAME_TEXT << 8:
+		case WMFW_INFO_TEXT << 8:
+			break;
+		case WMFW_ADSP2_XM:
+		case WMFW_HALO_XM_PACKED:
+		case WMFW_ADSP2_YM:
+		case WMFW_HALO_YM_PACKED:
+			if (len % 4 || le16_to_cpu(b->offset) % 4) {
+				dev_err(h->dev, "%s: unaligned block at %zu\n", name, pos);
+				return -EINVAL;
+			}
+			break;
+		default:
+			dev_err(h->dev, "%s: block type 0x%x, which stock refuses\n", name, type);
+			return -EINVAL;
+		}
+		pos += ALIGN(sizeof(*b) + len, 4);
+	}
+	return 0;
+}
+
+/*
+ * Stock loads each coefficient file on its own (cs40l26_coeff_load, :5249);
+ * cs_dsp_power_up takes one, so the files are joined: the first file's
+ * 16-byte header, then every file's blocks (all 4-byte aligned).
+ */
+static u8 *cs40l26_coeffs(struct cs40l26 *h, size_t *size)
+{
+	const struct firmware *fw[ARRAY_SIZE(cs40l26_coeff_files)] = { };
+	size_t total = sizeof(struct wmfw_coeff_hdr), pos = 0;
+	bool any = false;
+	u8 *buf;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(cs40l26_coeff_files); i++) {
+		if (firmware_request_nowarn(&fw[i], cs40l26_coeff_files[i], h->dev))
+			continue;
+		/* stock goes on without a file it cannot load (:5274) */
+		if (cs40l26_bin_check(h, cs40l26_coeff_files[i], fw[i])) {
+			dev_warn(h->dev, "%s skipped\n", cs40l26_coeff_files[i]);
+			release_firmware(fw[i]);
+			fw[i] = NULL;
+			continue;
+		}
+		total += fw[i]->size - sizeof(struct wmfw_coeff_hdr);
+		any = true;
+	}
+	if (!any) {
+		*size = 0;
+		return NULL;
+	}
+
+	buf = kvzalloc(total, GFP_KERNEL);
+	for (i = 0; i < ARRAY_SIZE(cs40l26_coeff_files); i++) {
+		if (!fw[i])
+			continue;
+		if (buf && !pos) {
+			memcpy(buf, fw[i]->data, fw[i]->size);
+			pos = fw[i]->size;
+		} else if (buf) {
+			memcpy(buf + pos, fw[i]->data + sizeof(struct wmfw_coeff_hdr),
+			       fw[i]->size - sizeof(struct wmfw_coeff_hdr));
+			pos += fw[i]->size - sizeof(struct wmfw_coeff_hdr);
+		}
+		dev_info(h->dev, "%s: %zu bytes\n", cs40l26_coeff_files[i], fw[i]->size);
+		release_firmware(fw[i]);
+	}
+	*size = pos;
+	return buf ?: ERR_PTR(-ENOMEM);
+}
+
+static int cs40l26_boot_ram(struct cs40l26 *h, const struct firmware *wmfw)
+{
+	struct firmware coeff = { };
+	u8 *coeffs;
+	int ret;
+
+	ret = cs40l26_wmfw_check(h, wmfw);
+	if (ret)
+		return ret;
+	coeffs = cs40l26_coeffs(h, &coeff.size);
+	if (IS_ERR(coeffs))
+		return PTR_ERR(coeffs);
+	coeff.data = coeffs;
+
+	/* stock cs40l26_fw_swap (:5513): end the ROM's power-on sequence */
+	ret = cs40l26_write(h, CS40L26_A1_ROM_PSEQ_END, 0x00ff0000);
+	if (!ret)
+		ret = cs40l26_pre_config(h);
+
+	/* the download; then cs_dsp_run calls cs40l26_dsp_config, which starts the core */
+	if (!ret)
+		ret = cs_dsp_power_up(&h->dsp, wmfw, "cs40l26.wmfw", coeffs ? &coeff : NULL,
+				      "cs40l26.bin", "cs40l26");
+	if (!ret) {
+		h->coeff = coeffs;
+		h->coeff_size = coeff.size;
+		ret = cs_dsp_run(&h->dsp);
+		h->coeff = NULL;
+	}
+	kvfree(coeffs);
+	return ret;
+}
+
+/* --- playback */
+static void cs40l26_queue_drain(struct cs40l26 *h)
+{
+	unsigned int q[4], val;
+	int i;
+
+	/* stock cs40l26_mbox_buffer_read (:707): base, len, write and read pointers */
+	for (i = 0; i < 16; i++) {
+		if (cs40l26_read(h, h->r.queue, &q[0]) || cs40l26_read(h, h->r.queue + 4, &q[1]) ||
+		    cs40l26_read(h, h->r.queue + 8, &q[2]) || cs40l26_read(h, h->r.queue + 12, &q[3]))
+			return;
+		if (q[3] == q[2] || !q[1])
+			return;
+		if (cs40l26_read(h, q[3], &val))
+			return;
+		/* stock cs40l26_handle_mbox_buffer (:776) */
+		if ((val & GENMASK(28, 24)) == CS40L26_MBOX_PANIC)
+			dev_err(h->dev, "DSP PANIC, error condition 0x%06x\n", val & 0xffffff);
+		else
+			dev_dbg(h->dev, "mailbox message 0x%08x\n", val);
+		q[3] = q[3] == q[0] + (q[1] - 1) * 4 ? q[0] : q[3] + 4;
+		if (cs40l26_write(h, h->r.queue_rd, q[3]))
+			return;
+	}
+}
+
+static int cs40l26_wake(struct cs40l26 *h)
+{
+	int ret;
+
+	/* an idle work already running waits for the lock, then finds idle_at ahead */
+	h->idle_at = jiffies + msecs_to_jiffies(CS40L26_IDLE_MS + 60000);
+	cancel_delayed_work(&h->idle_work);
+	if (h->awake)
+		return 0;
+	ret = cs40l26_prevent_hibernate(h, h->state_reg);
+	if (!ret)
+		h->awake = true;
+	return ret;
+}
+
+static int cs40l26_start(struct cs40l26 *h, const struct cs40l26_effect *e)
+{
+	unsigned int level = e->level, hz = h->otp_hz, eint;
+	int ret;
+
+	ret = cs40l26_wake(h);
+	if (ret)
+		return ret;
+
+	if (h->mode == CS40L26_ROM)
+		return cs40l26_mbox(h, CS40L26_ROM_INDEX_START +
+				    min_t(unsigned int, rom_index,
+					  CS40L26_ROM_INDEX_END - CS40L26_ROM_INDEX_START));
+
+	ret = cs40l26_read(h, CS40L26_IRQ1_EINT_1, &eint);
+	if (ret)
+		return ret;
+	if (eint & CS40L26_IRQ1_ERRORS) {
+		if (!h->error)
+			dev_err(h->dev, "chip error flags 0x%08x: no more effects until reboot\n", eint);
+		h->error = true;
+		return -EIO;
+	}
+	cs40l26_queue_drain(h);
+
+	if (!level)
+		return 0;
+	if (buzz_hz)
+		hz = clamp(buzz_hz, CS40L26_BUZZ_HZ_MIN, CS40L26_BUZZ_HZ_MAX);
+
+	/* stock cs40l26_buzzgen_set (:1893) on slot 1, then vibe_start_worker (:2154-2195) */
+	ret = cs40l26_write(h, h->r.buzz + CS40L26_BUZZGEN_SLOT * 12, hz);
+	if (!ret)
+		ret = cs40l26_write(h, h->r.buzz + CS40L26_BUZZGEN_SLOT * 12 + 4, level);
+	if (!ret)
+		ret = cs40l26_write(h, h->r.buzz + CS40L26_BUZZGEN_SLOT * 12 + 8, e->ms / 4);
+	if (!ret)
+		ret = cs40l26_write(h, h->r.timeout, e->ms);
+	if (!ret)
+		ret = cs40l26_write(h, h->r.invert, 0);
+	if (!ret)
+		ret = cs40l26_mbox(h, CS40L26_BUZZGEN_INDEX_START + CS40L26_BUZZGEN_SLOT);
+	return ret;
+}
+
+/* after an effect, stopped or not, the DSP may hibernate again */
+static void cs40l26_idle_later(struct cs40l26 *h, unsigned int ms)
+{
+	unsigned long delay = msecs_to_jiffies(ms + CS40L26_IDLE_MS);
+
+	h->idle_at = jiffies + delay;
+	mod_delayed_work(h->wq, &h->idle_work, delay);
+}
+
+static void cs40l26_stop_now(struct cs40l26 *h)
+{
+	if (!h->playing)
+		return;
+	cs40l26_mbox(h, CS40L26_MBOX_STOP_PLAYBACK);
+	h->playing = false;
+	cs40l26_idle_later(h, 0);
+}
+
+/*
+ * A stop requested at t. The effect then plays as long as it was asked to
+ * (t - the time of its play request), counted from when it really started:
+ * over i2c-gpio a start takes tens of ms, and a stop sent right after it
+ * would cut a tap to nothing. Never sooner than stock's delay before a stop
+ * (:2244-2257). An effect asked to play its whole length ends by TIMEOUT_MS.
+ */
+static void cs40l26_stop(struct cs40l26 *h, int id, ktime_t t)
+{
+	s64 asked, wait;
+
+	/* the input core also stops an effect that is not playing when it erases it */
+	if (!h->playing || id != h->cur_id)
+		return;
+	asked = ktime_ms_delta(t, h->req_t);
+	if (asked >= h->cur_ms)
+		return;
+	asked = max_t(s64, asked, CS40L26_STOP_DELAY_MS);
+	wait = asked - ktime_ms_delta(ktime_get(), h->start_t);
+	if (wait > 0)
+		msleep(min_t(s64, wait, CS40L26_STOP_WAIT_MAX_MS));
+	cs40l26_stop_now(h);
+}
+
+static void cs40l26_idle_work(struct work_struct *work)
+{
+	struct cs40l26 *h = container_of(to_delayed_work(work), struct cs40l26, idle_work);
+
+	mutex_lock(&h->lock);
+	if (time_before(jiffies, h->idle_at) || (h->mode != CS40L26_RAM && h->mode != CS40L26_ROM)) {
+		mutex_unlock(&h->lock);
+		return;		/* a newer effect, or no healthy chip to talk to */
+	}
+	h->playing = false;	/* the effect has ended by itself */
+	if (h->awake) {
+		/* as the stock driver: written, not waited for */
+		cs40l26_write(h, CS40L26_DSP_VIRTUAL1_MBOX_1, CS40L26_MBOX_ALLOW_HIBER);
+		h->awake = false;
+	}
+	mutex_unlock(&h->lock);
+}
+
+static bool cs40l26_pop(struct cs40l26 *h, struct cs40l26_req *r)
+{
+	unsigned long flags;
+	bool got;
+
+	spin_lock_irqsave(&h->req_lock, flags);
+	got = h->req_out != h->req_in;
+	if (got)
+		*r = h->req[h->req_out++ % CS40L26_REQS];
+	spin_unlock_irqrestore(&h->req_lock, flags);
+	return got;
+}
+
+static void cs40l26_play_work(struct work_struct *work)
+{
+	struct cs40l26 *h = container_of(work, struct cs40l26, play_work);
+	struct cs40l26_effect e;
+	struct cs40l26_req r;
+
+	mutex_lock(&h->lock);
+	while (cs40l26_pop(h, &r)) {
+		if (h->mode != CS40L26_RAM && h->mode != CS40L26_ROM)
+			continue;
+		if (!r.play) {
+			cs40l26_stop(h, r.id, r.t);
+			continue;
+		}
+		e = h->effects[r.id];
+		if (!e.used)
+			continue;
+		if (!cs40l26_start(h, &e)) {
+			h->playing = true;
+			h->cur_id = r.id;
+			h->req_t = r.t;
+			h->start_t = ktime_get();
+			h->cur_ms = e.ms;
+			cs40l26_idle_later(h, e.ms);
+		} else if (h->awake) {
+			cs40l26_idle_later(h, 0);
+		}
+	}
+	mutex_unlock(&h->lock);
+}
+
+/* --- force feedback: FF_RUMBLE and FF_PERIODIC become one buzz of the effect's length */
+static int cs40l26_upload(struct input_dev *input, struct ff_effect *effect, struct ff_effect *old)
+{
+	struct cs40l26 *h = input_get_drvdata(input);
+	unsigned int ms = effect->replay.length, mag;
+	unsigned int lmax = min(level_max, 0xffU), longest = clamp(max_ms, 4U, 65535U);
+	struct cs40l26_effect e = { .used = true };
+
+	if (effect->id < 0 || effect->id >= CS40L26_MAX_EFFECTS)
+		return -EINVAL;
+
+	switch (effect->type) {
+	case FF_RUMBLE:
+		mag = max_t(unsigned int, effect->u.rumble.strong_magnitude,
+			    effect->u.rumble.weak_magnitude / 2);
+		e.level = DIV_ROUND_CLOSEST(mag * lmax, 0xffff);
+		break;
+	case FF_PERIODIC:
+		mag = abs(effect->u.periodic.magnitude);
+		e.level = DIV_ROUND_CLOSEST(min(mag, 0x7fffU) * lmax, 0x7fff);
+		/*
+		 * The period is not used: feedbackd always asks for 10 ms (100 Hz),
+		 * while the motor is driven best near its own frequency (buzz_hz).
+		 */
+		break;
+	default:
+		return -EINVAL;
+	}
+	/* stock's lengths are u16 ms (TIMEOUT_MS, cs40l26_vibe_start_worker) */
+	e.ms = clamp(ms ? ms : longest, 4U, longest);
+
+	mutex_lock(&h->lock);
+	h->effects[effect->id] = e;
+	mutex_unlock(&h->lock);
+	return 0;
+}
+
+static int cs40l26_erase(struct input_dev *input, int id)
+{
+	struct cs40l26 *h = input_get_drvdata(input);
+
+	if (id < 0 || id >= CS40L26_MAX_EFFECTS)
+		return -EINVAL;
+	mutex_lock(&h->lock);
+	h->effects[id].used = false;
+	mutex_unlock(&h->lock);
+	return 0;
+}
+
+/*
+ * Called with the input device's event lock held: the request is queued in
+ * order (a full ring drops its oldest) and the chip is reached from play_work.
+ */
+static int cs40l26_playback(struct input_dev *input, int id, int value)
+{
+	struct cs40l26 *h = input_get_drvdata(input);
+	unsigned long flags;
+
+	if (id < 0 || id >= CS40L26_MAX_EFFECTS)
+		return -EINVAL;
+	spin_lock_irqsave(&h->req_lock, flags);
+	if (h->req_in - h->req_out == CS40L26_REQS)
+		h->req_out++;
+	h->req[h->req_in % CS40L26_REQS] = (struct cs40l26_req){ id, value > 0, ktime_get() };
+	h->req_in++;
+	spin_unlock_irqrestore(&h->req_lock, flags);
+	queue_work(h->wq, &h->play_work);
+	return 0;
+}
+
+static void cs40l26_close(struct input_dev *input)
+{
+	struct cs40l26 *h = input_get_drvdata(input);
+
+	flush_work(&h->play_work);
+	mutex_lock(&h->lock);
+	cs40l26_stop_now(h);
+	mutex_unlock(&h->lock);
+}
+
+static int cs40l26_input(struct cs40l26 *h)
+{
+	struct input_dev *input;
+	struct ff_device *ff;
+	int ret;
+
+	input = devm_input_allocate_device(h->dev);
+	if (!input)
+		return -ENOMEM;
+	input->name = "cs40l26 haptics";
+	input->id.bustype = BUS_I2C;
+	input->dev.parent = h->dev;
+	input->close = cs40l26_close;
+	input_set_drvdata(input, h);
+	input_set_capability(input, EV_FF, FF_RUMBLE);
+	input_set_capability(input, EV_FF, FF_PERIODIC);
+	input_set_capability(input, EV_FF, FF_SINE);
+
+	ret = input_ff_create(input, CS40L26_MAX_EFFECTS);
+	if (ret)
+		return ret;
+	ff = input->ff;
+	ff->upload = cs40l26_upload;
+	ff->erase = cs40l26_erase;
+	ff->playback = cs40l26_playback;
+
+	ret = input_register_device(input);
+	if (!ret)
+		h->input = input;
+	return ret;
+}
+
+/* --- probe */
+static void cs40l26_boot_work(struct work_struct *work)
+{
+	struct cs40l26 *h = container_of(work, struct cs40l26, boot_work);
+	const struct firmware *wmfw = NULL;
+	enum cs40l26_mode mode = CS40L26_ROM;
+	int ret = 0;
+
+	if (firmware && !firmware_request_nowarn(&wmfw, "cs40l26.wmfw", h->dev)) {
+		dev_info(h->dev, "cs40l26.wmfw: %zu bytes, loading it into the DSP\n", wmfw->size);
+		mutex_lock(&h->lock);
+		ret = cs40l26_boot_ram(h, wmfw);
+		mutex_unlock(&h->lock);
+		release_firmware(wmfw);
+		mode = CS40L26_RAM;
+	} else {
+		dev_info(h->dev, "no cs40l26.wmfw: ROM effects only\n");
+	}
+
+	/* the mode first, so that no request in the first moments is dropped */
+	mutex_lock(&h->lock);
+	h->mode = ret ? CS40L26_FAILED : mode;
+	mutex_unlock(&h->lock);
+	if (!ret)
+		ret = cs40l26_input(h);
+	mutex_lock(&h->lock);
+	if (ret)
+		h->mode = CS40L26_FAILED;
+	if (h->awake)
+		cs40l26_idle_later(h, 0);
+	mutex_unlock(&h->lock);
+	if (ret)
+		dev_err(h->dev, "boot failed (%d): no haptics until the next boot\n", ret);
+	else
+		dev_info(h->dev, "haptics ready: %s firmware\n", cs40l26_mode_names[h->mode]);
+}
+
+static ssize_t firmware_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct cs40l26 *h = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%s\n", cs40l26_mode_names[READ_ONCE(h->mode)]);
+}
+static DEVICE_ATTR_RO(firmware_mode);
+
+static struct attribute *cs40l26_attrs[] = {
+	&dev_attr_firmware_mode.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(cs40l26);
+
+static const struct regmap_config cs40l26_regmap = {
+	.reg_bits = 32,
+	.val_bits = 32,
+	.reg_stride = 4,
+	.reg_format_endian = REGMAP_ENDIAN_BIG,
+	.val_format_endian = REGMAP_ENDIAN_BIG,
+	.max_register = CS40L26_MAX_REG,
+	.max_raw_write = 32,		/* stock: CL_DSP_MAX_WLEN */
+	.cache_type = REGCACHE_NONE,
+};
+
+static int cs40l26_probe(struct i2c_client *client)
+{
+	struct device *dev = &client->dev;
+	struct gpio_desc *reset;
+	struct cs40l26 *h;
+	unsigned int val;
+	int ret;
+
+	h = devm_kzalloc(dev, sizeof(*h), GFP_KERNEL);
+	if (!h)
+		return -ENOMEM;
+	h->dev = dev;
+	h->mode = CS40L26_BOOTING;
+	h->state_reg = CS40L26_A1_PM_CUR_STATE;
+	mutex_init(&h->lock);
+	spin_lock_init(&h->req_lock);
+	INIT_WORK(&h->boot_work, cs40l26_boot_work);
+	INIT_WORK(&h->play_work, cs40l26_play_work);
+	INIT_DELAYED_WORK(&h->idle_work, cs40l26_idle_work);
+	i2c_set_clientdata(client, h);
+
+	/* unbound (the boot bit-bangs for tens of seconds), ordered, frozen in suspend */
+	h->wq = devm_alloc_ordered_workqueue(dev, "cs40l26-vibra", WQ_FREEZABLE);
+	if (!h->wq)
+		return -ENOMEM;
+
+	h->regmap = devm_regmap_init_i2c(client, &cs40l26_regmap);
+	if (IS_ERR(h->regmap))
+		return PTR_ERR(h->regmap);
+
+	/* Out of reset, where the stock probe leaves it; no pulse. */
+	reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(reset))
+		return dev_err_probe(dev, PTR_ERR(reset), "reset gpio\n");
+	usleep_range(CS40L26_CONTROL_PORT_READY_US, CS40L26_CONTROL_PORT_READY_US + 100);
+
+	ret = cs40l26_read(h, CS40L26_DEVID, &h->devid);
+	if (ret)
+		return dev_err_probe(dev, ret, "no answer\n");
+	ret = cs40l26_read(h, CS40L26_REVID, &h->revid);
+	if (ret)
+		return ret;
+	h->devid &= CS40L26_DEVID_MASK;
+	h->revid &= CS40L26_REVID_MASK;
+	switch (h->devid) {
+	case 0x40a260: case 0x40a26b: case 0x40a270: case 0x40a27b:
+		break;
+	default:
+		return dev_err_probe(dev, -ENODEV, "device id 0x%06x\n", h->devid);
+	}
+	if (h->revid != 0xa1 && h->revid != 0xb0)
+		return dev_err_probe(dev, -ENODEV, "revision 0x%02x\n", h->revid);
+
+	ret = cs40l26_read(h, CS40L26_BST_IPK_CTL, &val);
+	if (ret)
+		return ret;
+	if (val > CS40L26_BST_IPK_STOCK)
+		return dev_err_probe(dev, -EINVAL, "boost peak current 0x%x above stock's 0x%x\n",
+				     val, CS40L26_BST_IPK_STOCK);
+
+	/*
+	 * The ROM's addresses below mean nothing once RAM firmware has been
+	 * loaded (by an earlier bind in this boot): only a reset clears it.
+	 */
+	ret = cs40l26_read(h, CS40L26_XM_FW_ID, &val);
+	if (ret)
+		return ret;
+	dev_info(dev, "running firmware ID 0x%06x\n", val);
+	if (val == CS40L26_FW_ID)
+		return dev_err_probe(dev, -EBUSY, "RAM firmware 0x%x already loaded: reboot first\n", val);
+
+	ret = cs40l26_read(h, CS40L26_A1_DSP_HALO_STATE, &val);
+	if (ret)
+		return ret;
+	if (val != CS40L26_DSP_HALO_STATE_RUN)
+		return dev_err_probe(dev, -ENODEV, "ROM firmware not running (HALO state %u)\n", val);
+
+	/* the stock probe's writes before any effect (cs40l26.c:5953-5980) */
+	ret = cs40l26_update(h, CS40L26_REFCLK_INPUT, CS40L26_PLL_REFCLK_OPEN_LOOP,
+			     CS40L26_PLL_REFCLK_OPEN_LOOP, NULL);
+	if (!ret)
+		ret = cs40l26_write(h, CS40L26_A1_EVENT_MAP_1, CS40L26_EVENT_MAP_GPI_DISABLE);
+	if (!ret)
+		ret = cs40l26_write(h, CS40L26_A1_EVENT_MAP_2, CS40L26_EVENT_MAP_GPI_DISABLE);
+	if (!ret)
+		ret = cs40l26_update(h, CS40L26_TST_DAC_MSM_CONFIG, CS40L26_SPK_DEFAULT_HIZ,
+				     CS40L26_SPK_DEFAULT_HIZ, NULL);
+	if (ret)
+		return ret;
+
+	h->dsp.num = 1;
+	h->dsp.type = WMFW_HALO;
+	h->dsp.dev = dev;
+	h->dsp.regmap = h->regmap;
+	h->dsp.base = CS40L26_DSP_CORE_BASE;
+	h->dsp.base_sysinfo = CS40L26_DSP_SYS_INFO;
+	h->dsp.mem = cs40l26_dsp_regions;
+	h->dsp.num_mems = ARRAY_SIZE(cs40l26_dsp_regions);
+	h->dsp.no_core_startstop = true;	/* the core is killed and started as stock does */
+	h->dsp.client_ops = &cs40l26_client_ops;
+	ret = cs_dsp_halo_init(&h->dsp);
+	if (ret)
+		return ret;
+
+	dev_info(dev, "CS40L26 0x%06x rev 0x%02x\n", h->devid, h->revid);
+	queue_work(h->wq, &h->boot_work);
+	return 0;
+}
+
+static void cs40l26_remove(struct i2c_client *client)
+{
+	struct cs40l26 *h = i2c_get_clientdata(client);
+	bool ready;
+
+	cancel_work_sync(&h->boot_work);
+	if (h->input)
+		input_unregister_device(h->input);	/* devm would do it after cs_dsp_remove */
+	h->input = NULL;
+	cancel_work_sync(&h->play_work);
+	mutex_lock(&h->lock);
+	cs40l26_stop_now(h);
+	ready = h->mode == CS40L26_RAM || h->mode == CS40L26_ROM;
+	h->mode = CS40L26_FAILED;
+	mutex_unlock(&h->lock);
+	cancel_delayed_work_sync(&h->idle_work);
+	/* a boot that failed half-way keeps the DSP from hibernating, as stock's does */
+	mutex_lock(&h->lock);
+	if (h->awake && ready)
+		cs40l26_write(h, CS40L26_DSP_VIRTUAL1_MBOX_1, CS40L26_MBOX_ALLOW_HIBER);
+	mutex_unlock(&h->lock);
+	/*
+	 * The firmware keeps running in the chip; only our state is freed (also
+	 * the algorithm regions of a download that failed half-way). No
+	 * cs_dsp_stop: it would send the firmware a shutdown event, which stock
+	 * never does.
+	 */
+	cs_dsp_power_down(&h->dsp);
+	cs_dsp_remove(&h->dsp);
+}
+
+static const struct i2c_device_id cs40l26_id[] = {
+	{ "cs40l26a" },
+	{ }
+};
+MODULE_DEVICE_TABLE(i2c, cs40l26_id);
+
+static const struct of_device_id cs40l26_of_match[] = {
+	{ .compatible = "cirrus,cs40l26a" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, cs40l26_of_match);
+
+static struct i2c_driver cs40l26_driver = {
+	.driver = {
+		.name = "cs40l26-vibra",
+		.of_match_table = cs40l26_of_match,
+		.dev_groups = cs40l26_groups,
+	},
+	.probe = cs40l26_probe,
+	.remove = cs40l26_remove,
+	.id_table = cs40l26_id,
+};
+module_i2c_driver(cs40l26_driver);
+
+MODULE_DESCRIPTION("Cirrus Logic CS40L26 haptics, RAM firmware through cs_dsp");
+MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("FW_CS_DSP");
