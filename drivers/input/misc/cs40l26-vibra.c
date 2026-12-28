@@ -25,6 +25,7 @@
  * access of this driver is retried, as the stock driver does.
  */
 
+#include <linux/bitmap.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
@@ -207,6 +208,7 @@ struct cs40l26_req {
 #define CS40L26_UNKNOWN			0xffffffff	/* a cached word not known to be in the chip */
 #define CS40L26_LAT_RING		256	/* the latest start latencies kept for sysfs */
 #define CS40L26_VERIFY_CHUNK		32	/* bytes a readback transfer, as stock's CL_DSP_MAX_WLEN */
+#define CS40L26_VERIFY_WRITES		3	/* times a block that read back wrong is written again */
 #define CS40L26_STOP_DELAY_MS		9	/* stock DELAY_BEFORE_STOP_PLAYBACK_US 8500 */
 #define CS40L26_STOP_WAIT_MAX_MS	200
 
@@ -617,8 +619,11 @@ static const struct cs_dsp_region cs40l26_dsp_regions[] = {
  * verify=1: every block cs_dsp wrote, read back while the core is still
  * stopped. The addresses are cs_dsp_load's (cs_dsp.c:1642, written :1674)
  * and cs_dsp_load_coeff's (:2354-2368, written :2404), through
- * cs_dsp_halo_region_to_reg (:603-618). A word that a later block wrote again
- * is checked against that block. Nothing else writes the memories before
+ * cs_dsp_halo_region_to_reg (:603-618). XM and YM are each reached through
+ * two views, packed (3 bytes a 24-bit word, one after the other) and
+ * unpacked (a 32-bit register a word, its top byte unused), and PM through
+ * its packed view (5 bytes a word). Each byte of a memory is checked against
+ * the block that wrote it last, through either view. Nothing else writes the memories before
  * post_run: cs_dsp_run syncs only controls the host has set (:2932), and
  * none is. The HALO program and data memories read back over the control port
  * (the readable ranges of the other HALO drivers: cs35l41-lib.c:349,
@@ -628,7 +633,54 @@ static const struct cs_dsp_region cs40l26_dsp_regions[] = {
 struct cs40l26_blk {
 	unsigned int reg, len;
 	const u8 *data;
+	const struct cs_dsp_region *mem;
 };
+
+enum { CS40L26_XM, CS40L26_YM, CS40L26_PM, CS40L26_MEMS };
+
+static unsigned int cs40l26_mem(const struct cs_dsp_region *mem)
+{
+	switch (mem->type) {
+	case WMFW_HALO_XM_PACKED:
+	case WMFW_ADSP2_XM:
+		return CS40L26_XM;
+	case WMFW_HALO_YM_PACKED:
+	case WMFW_ADSP2_YM:
+		return CS40L26_YM;
+	default:
+		return CS40L26_PM;
+	}
+}
+
+static bool cs40l26_unpacked(const struct cs_dsp_region *mem)
+{
+	return mem->type == WMFW_ADSP2_XM || mem->type == WMFW_ADSP2_YM;
+}
+
+/* the memory's bytes, counted as in its packed view, that a block writes: [*lo, *hi) */
+static void cs40l26_span(const struct cs40l26_blk *b, unsigned int *lo, unsigned int *hi)
+{
+	unsigned int off = b->reg - b->mem->base;
+
+	if (cs40l26_unpacked(b->mem)) {
+		*lo = off / 4 * 3;
+		*hi = DIV_ROUND_UP(off + b->len, 4) * 3;
+	} else {
+		*lo = off;
+		*hi = off + b->len;
+	}
+}
+
+static bool cs40l26_overlap(const struct cs40l26_blk *a, const struct cs40l26_blk *b)
+{
+	unsigned int alo, ahi, blo, bhi;
+
+	if (cs40l26_mem(a->mem) != cs40l26_mem(b->mem))
+		return false;
+	cs40l26_span(a, &alo, &ahi);
+	cs40l26_span(b, &blo, &bhi);
+	return alo < bhi && blo < ahi;
+}
 
 static const struct cs_dsp_region *cs40l26_region(unsigned int type)
 {
@@ -668,7 +720,7 @@ static unsigned int cs40l26_blocks(struct cs40l26 *h, struct cs40l26_blk *b)
 			if (b)
 				b[n] = (struct cs40l26_blk) {
 					cs40l26_region_reg(mem, le32_to_cpu(r->offset) & 0xffffff),
-					le32_to_cpu(r->len), r->data };
+					le32_to_cpu(r->len), r->data, mem };
 			n++;
 		}
 		pos += sizeof(*r) + le32_to_cpu(r->len);
@@ -691,7 +743,7 @@ static unsigned int cs40l26_blocks(struct cs40l26 *h, struct cs40l26_blk *b)
 		if (b)
 			b[n] = (struct cs40l26_blk) {
 				cs40l26_region_reg(mem, alg->base) + le16_to_cpu(c->offset),
-				le32_to_cpu(c->len), c->data };
+				le32_to_cpu(c->len), c->data, mem };
 		n++;
 	}
 	return n;
@@ -712,48 +764,212 @@ static int cs40l26_raw_read(struct cs40l26 *h, unsigned int reg, u8 *buf, size_t
 	return ret;
 }
 
+static int cs40l26_raw_write(struct cs40l26 *h, unsigned int reg, const u8 *data, size_t len)
+{
+	int ret, i;
+
+	for (i = 0; i < CS40L26_RETRIES; i++) {
+		ret = regmap_raw_write(h->regmap, reg, data, len);
+		if (!ret)
+			return 0;
+		cs40l26_retried(h);
+		usleep_range(CS40L26_RETRY_US, CS40L26_RETRY_US + 100);
+	}
+	dev_err(h->dev, "no answer writing %zu bytes at 0x%x: %d\n", len, reg, ret);
+	return ret;
+}
+
+struct cs40l26_vfy {
+	struct cs40l26_blk *b;
+	unsigned int n;
+	u16 *own[CS40L26_MEMS];		/* the last block to write each byte */
+	unsigned long *mark;
+	u8 *buf;
+};
+
+/*
+ * The first byte of a readback chunk that differs from the file, among the
+ * bytes block i wrote last; -1 if none. An unpacked register's top byte is
+ * not memory, and a word of it counts only if block i wrote all three of its
+ * bytes last.
+ */
+static int cs40l26_cmp(const struct cs40l26_vfy *v, unsigned int i, unsigned int w,
+		       const u8 *buf, unsigned int len)
+{
+	const struct cs40l26_blk *b = &v->b[i];
+	const u16 *own = v->own[cs40l26_mem(b->mem)];
+	unsigned int off = b->reg - b->mem->base, k;
+
+	for (k = 0; k < len; k++) {
+		unsigned int pos = off + w + k;
+
+		if (cs40l26_unpacked(b->mem)) {
+			unsigned int s = pos / 4 * 3;
+
+			if (pos % 4 == 0 || own[s] != i || own[s + 1] != i || own[s + 2] != i)
+				continue;
+		} else if (own[pos] != i) {
+			continue;
+		}
+		if (buf[k] != b->data[w + k])
+			return k;
+	}
+	return -1;
+}
+
+/*
+ * Block i read back wrong: it, then every later block that shares a byte of
+ * memory with a block written here, in the download's order, as cs_dsp wrote
+ * them (the same data at the same addresses, 32 bytes a transfer as
+ * max_raw_write splits cs_dsp's writes), so that each byte ends as the
+ * download left it.
+ */
+static int cs40l26_rewrite(struct cs40l26 *h, struct cs40l26_vfy *v, unsigned int i)
+{
+	unsigned int j, m, w;
+	int ret;
+
+	bitmap_zero(v->mark, v->n);
+	set_bit(i, v->mark);
+	for (j = i + 1; j < v->n; j++)
+		for_each_set_bit(m, v->mark, j)
+			if (cs40l26_overlap(&v->b[m], &v->b[j])) {
+				set_bit(j, v->mark);
+				break;
+			}
+	for_each_set_bit(j, v->mark, v->n) {
+		for (w = 0; w < v->b[j].len; w += CS40L26_VERIFY_CHUNK) {
+			unsigned int len = min_t(unsigned int, v->b[j].len - w, CS40L26_VERIFY_CHUNK);
+
+			memcpy(v->buf, v->b[j].data + w, len);
+			ret = cs40l26_raw_write(h, v->b[j].reg + w, v->buf, len);
+			if (ret)
+				return ret;
+		}
+	}
+	dev_warn(h->dev, "block %u at 0x%x written again, with %u later block(s) that share its memory\n",
+		 i, v->b[i].reg, (unsigned int)bitmap_weight(v->mark, v->n) - 1);
+	return 0;
+}
+
+/* who wrote each byte last; logs the first bytes a later block wrote through the other view */
+static int cs40l26_owners(struct cs40l26 *h, struct cs40l26_vfy *v, unsigned int *cross)
+{
+	static const char * const names[] = { "XM", "YM", "PM" };
+	unsigned int size[CS40L26_MEMS] = { }, i, s, lo, hi, logged = 0, last = UINT_MAX;
+
+	for (i = 0; i < v->n; i++) {
+		cs40l26_span(&v->b[i], &lo, &hi);
+		size[cs40l26_mem(v->b[i].mem)] = max(size[cs40l26_mem(v->b[i].mem)], hi);
+	}
+	for (i = 0; i < CS40L26_MEMS; i++) {
+		v->own[i] = kvmalloc_array(max(size[i], 1u), sizeof(u16), GFP_KERNEL);
+		if (!v->own[i])
+			return -ENOMEM;
+		memset(v->own[i], 0xff, max(size[i], 1u) * sizeof(u16));
+	}
+	*cross = 0;
+	for (i = 0; i < v->n; i++) {
+		unsigned int m = cs40l26_mem(v->b[i].mem);
+		u16 *own = v->own[m];
+
+		cs40l26_span(&v->b[i], &lo, &hi);
+		for (s = lo; s < hi; s++) {
+			u16 p = own[s];
+
+			if (p != U16_MAX && cs40l26_unpacked(v->b[p].mem) != cs40l26_unpacked(v->b[i].mem)) {
+				unsigned int word = s / (m == CS40L26_PM ? 5 : 3);
+
+				(*cross)++;
+				if (logged < 4 && word != last) {
+					dev_info(h->dev, "%s word 0x%x: block %u (0x%x) and later block %u (0x%x)\n",
+						 names[m], word, p, v->b[p].reg, i, v->b[i].reg);
+					logged++;
+					last = word;
+				}
+			}
+			own[s] = i;
+		}
+	}
+	return 0;
+}
+
 static int cs40l26_verify(struct cs40l26 *h)
 {
-	unsigned int n = cs40l26_blocks(h, NULL), i, j, w, bytes = 0;
-	struct cs40l26_blk *b;
-	u8 *buf;
-	int ret = 0;
+	struct cs40l26_vfy v = { .n = cs40l26_blocks(h, NULL) };
+	unsigned int i, w, bytes = 0, cross = 0, rereads = 0, rewrites = 0, tries;
+	u8 *again = NULL;
+	int ret, k, r;
 
-	b = kvcalloc(n, sizeof(*b), GFP_KERNEL);
-	buf = kmalloc(CS40L26_VERIFY_CHUNK, GFP_KERNEL);
-	if (!b || !buf) {
+	if (v.n >= U16_MAX)
+		return -E2BIG;
+	v.b = kvcalloc(v.n, sizeof(*v.b), GFP_KERNEL);
+	v.mark = bitmap_zalloc(v.n, GFP_KERNEL);
+	v.buf = kmalloc(CS40L26_VERIFY_CHUNK, GFP_KERNEL);
+	again = kmalloc(CS40L26_VERIFY_CHUNK, GFP_KERNEL);
+	if (!v.b || !v.mark || !v.buf || !again) {
 		ret = -ENOMEM;
 		goto out;
 	}
-	cs40l26_blocks(h, b);
-	for (i = 0; i < n && !ret; i++) {
-		for (w = 0; w < b[i].len && !ret; w += CS40L26_VERIFY_CHUNK) {
-			unsigned int len = min_t(unsigned int, b[i].len - w, CS40L26_VERIFY_CHUNK), k;
+	cs40l26_blocks(h, v.b);
+	ret = cs40l26_owners(h, &v, &cross);
+	for (i = 0; i < v.n && !ret; i++) {
+		tries = 0;
+retry:
+		for (w = 0; w < v.b[i].len; w += CS40L26_VERIFY_CHUNK) {
+			unsigned int len = min_t(unsigned int, v.b[i].len - w, CS40L26_VERIFY_CHUNK);
+			unsigned int a = v.b[i].reg + w;
 
-			ret = cs40l26_raw_read(h, b[i].reg + w, buf, len);
-			for (k = 0; k < len && !ret; k += 4) {
-				unsigned int a = b[i].reg + w + k;
-
-				for (j = i + 1; j < n; j++)
-					if (a >= b[j].reg && a - b[j].reg < b[j].len)
-						break;
-				if (j < n)
-					continue;	/* written again later */
-				if (memcmp(buf + k, b[i].data + w + k, 4)) {
-					dev_err(h->dev,
-						"readback at 0x%x is %*ph, the file has %*ph: DSP not started\n",
-						a, 4, buf + k, 4, b[i].data + w + k);
-					ret = -EIO;
-				}
+			ret = cs40l26_raw_read(h, a, v.buf, len);
+			if (ret)
+				goto out;
+			k = cs40l26_cmp(&v, i, w, v.buf, len);
+			if (k < 0)
+				continue;
+			/* read twice more: a read that went wrong, or what the memory holds */
+			for (r = 0; r < 2; r++) {
+				ret = cs40l26_raw_read(h, a, again, len);
+				if (ret)
+					goto out;
+				if (cs40l26_cmp(&v, i, w, again, len) >= 0)
+					break;
 			}
+			if (r == 2) {
+				dev_warn(h->dev, "readback at 0x%x was %*ph, the file has %*ph; read twice more as the file\n",
+					 a + (k & ~3), 4, v.buf + (k & ~3), 4, v.b[i].data + w + (k & ~3));
+				rereads++;
+				continue;
+			}
+			if (tries == CS40L26_VERIFY_WRITES) {
+				dev_err(h->dev,
+					"readback at 0x%x is %*ph, the file has %*ph, after %u writes again: DSP not started\n",
+					a + (k & ~3), 4, again + (k & ~3), 4, v.b[i].data + w + (k & ~3), tries);
+				ret = -EIO;
+				goto out;
+			}
+			dev_warn(h->dev, "readback at 0x%x is %*ph, the file has %*ph, read again %*ph\n",
+				 a + (k & ~3), 4, v.buf + (k & ~3), 4, v.b[i].data + w + (k & ~3),
+				 4, again + (k & ~3));
+			tries++;
+			rewrites++;
+			ret = cs40l26_rewrite(h, &v, i);
+			if (ret)
+				goto out;
+			goto retry;	/* the block again from its start */
 		}
-		bytes += b[i].len;
+		bytes += v.b[i].len;
 	}
 	if (!ret)
-		dev_info(h->dev, "firmware and tuning read back: %u blocks, %u bytes, as written\n", n, bytes);
+		dev_info(h->dev,
+			 "firmware and tuning read back: %u blocks, %u bytes, as written (%u bytes written later through the other view, checked there; %u reads read again; %u blocks written again)\n",
+			 v.n, bytes, cross, rereads, rewrites);
 out:
-	kfree(buf);
-	kvfree(b);
+	for (i = 0; i < CS40L26_MEMS; i++)
+		kvfree(v.own[i]);
+	kfree(again);
+	kfree(v.buf);
+	bitmap_free(v.mark);
+	kvfree(v.b);
 	return ret;
 }
 
