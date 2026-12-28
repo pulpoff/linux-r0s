@@ -66,6 +66,7 @@
 #define CS40L26_DSP_VIRTUAL1_MBOX_1	0x13020
 #define CS40L26_A1_PM_TIMEOUT_TICKS	0x02800368
 #define CS40L26_XM_FW_ID		0x0280000c	/* stock CL_DSP_HALO_XM_FW_ID_REG */
+#define CS40L26_XM_FW_REV		0x02800010	/* + CL_DSP_HALO_ALGO_REV_OFFSET, cl_dsp.c:763 */
 #define CS40L26_A1_PM_CUR_STATE		0x02800370
 #define CS40L26_A1_PM_STATE_LOCKS	0x02800380
 #define CS40L26_DSP_LOCK3		BIT(1)
@@ -1602,12 +1603,26 @@ static const struct regmap_config cs40l26_regmap = {
 	.cache_type = REGCACHE_NONE,
 };
 
+/* reads only, for the log: what the chip reports before and after the reset pulse */
+static void cs40l26_log_state(struct cs40l26 *h, const char *when)
+{
+	unsigned int id, rev, halo, refclk, dac;
+
+	if (cs40l26_read(h, CS40L26_XM_FW_ID, &id) || cs40l26_read(h, CS40L26_XM_FW_REV, &rev) ||
+	    cs40l26_read(h, CS40L26_A1_DSP_HALO_STATE, &halo) ||
+	    cs40l26_read(h, CS40L26_REFCLK_INPUT, &refclk) ||
+	    cs40l26_read(h, CS40L26_TST_DAC_MSM_CONFIG, &dac))
+		return;
+	dev_info(h->dev, "%s: firmware ID 0x%06x rev 0x%06x, HALO state %u, REFCLK_INPUT 0x%x, TST_DAC_MSM_CONFIG 0x%08x\n",
+		 when, id, rev, halo, refclk, dac);
+}
+
 static int cs40l26_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct cs40l26 *h;
-	unsigned int val, id = 0;
-	int ret, i;
+	unsigned int val = 0, id = 0, rev = 0, first = 0, refclk = 0, dac = 0;
+	int ret, i, dat = -1;
 
 	h = devm_kzalloc(dev, sizeof(*h), GFP_KERNEL);
 	if (!h)
@@ -1633,19 +1648,33 @@ static int cs40l26_probe(struct i2c_client *client)
 		return PTR_ERR(h->regmap);
 
 	/*
-	 * Stock's probe (cs40l26.c:5926-5941): the reset line requested low, held
+	 * Stock's probe (cs40l26.c:5926-5941): the reset line driven low, held
 	 * for the minimum pulse width, then high, then the control port's ready
-	 * delay (cs40l26.h:904-905). The chip keeps the RAM firmware through a
-	 * reboot that leaves its power on, and only this pulse brings back the
-	 * ROM that the boot below starts from. Without a reset line (a device
-	 * instantiated by hand) the chip is taken as it is.
+	 * delay (cs40l26.h:904-905), after which stock takes the chip to run its
+	 * ROM. Stock's DT has the line GPIO_ACTIVE_HIGH, so 0 is the low level
+	 * that holds the chip in reset (and stock's remove sets 0, :6066). The
+	 * line is taken as it is first, so that the log can show the chip's
+	 * state before the pulse. Without a reset line (a device instantiated by
+	 * hand) the chip is taken as it is.
 	 */
-	h->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
+	h->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_ASIS);
 	if (IS_ERR(h->reset))
 		return dev_err_probe(dev, PTR_ERR(h->reset), "reset gpio\n");
 	if (h->reset) {
+		cs40l26_log_state(h, "before the reset pulse");
+		/*
+		 * On Exynos, direction_output writes DAT, then CON's function 1
+		 * (pinctrl-samsung.c:684-700, :629-657), and returns 0; the
+		 * value read back is the DAT register (:597-620).
+		 */
+		ret = gpiod_direction_output(h->reset, 0);
+		if (ret)
+			return dev_err_probe(dev, ret, "reset gpio low\n");
+		dat = gpiod_get_value_cansleep(h->reset);
 		usleep_range(CS40L26_MIN_RESET_PULSE_US, CS40L26_MIN_RESET_PULSE_US + 100);
 		gpiod_set_value_cansleep(h->reset, 1);
+		dev_info(dev, "reset pulse: line set to output low, read %d for 1.5 ms, then %d\n",
+			 dat, gpiod_get_value_cansleep(h->reset));
 	}
 	usleep_range(CS40L26_CONTROL_PORT_READY_US, CS40L26_CONTROL_PORT_READY_US + 100);
 
@@ -1674,28 +1703,61 @@ static int cs40l26_probe(struct i2c_client *client)
 				     val, CS40L26_BST_IPK_STOCK);
 
 	/*
-	 * The ROM's addresses below mean nothing while RAM firmware runs. After
-	 * the reset pulse the ROM must be running (HALO state RUN) with its own
-	 * firmware ID; it is given up to 100 ms (stock's 100 tries, 1 ms apart).
+	 * The ROM must run: HALO state RUN at the ROM's address, as stock's
+	 * pre-config requires (:655-662); it is given up to 100 ms after the
+	 * pulse (stock's 100 tries, 1 ms apart). The XM firmware ID does not tell
+	 * ROM from RAM: it sits in XM, and on the r0s it reads 0x1800d4 also with
+	 * none of the writes of this driver's or stock's boot in the control
+	 * registers or the ROM's EVENT_MAPs. Stock reads it only after its
+	 * download (cs40l26_fw_upload, :5425-5434), as B4a does.
 	 */
 	for (i = 0; i < CS40L26_RETRIES; i++) {
-		ret = cs40l26_read(h, CS40L26_XM_FW_ID, &id);
-		if (!ret)
-			ret = cs40l26_read(h, CS40L26_A1_DSP_HALO_STATE, &val);
+		ret = cs40l26_read(h, CS40L26_A1_DSP_HALO_STATE, &val);
 		if (ret)
 			return ret;
-		if (!h->reset || (id != CS40L26_FW_ID && val == CS40L26_DSP_HALO_STATE_RUN))
+		if (!i)
+			first = val;
+		if (val == CS40L26_DSP_HALO_STATE_RUN)
 			break;
 		usleep_range(CS40L26_RETRY_US, CS40L26_RETRY_US + 100);
 	}
-	dev_info(dev, "running firmware ID 0x%06x%s\n", id, h->reset ? " after the reset pulse" : "");
-	if (id == CS40L26_FW_ID)
-		return dev_err_probe(dev, -EBUSY, h->reset ?
-				     "RAM firmware 0x%x still running after the reset pulse\n" :
-				     "RAM firmware 0x%x running, and no reset line to bring back the ROM\n",
-				     id);
+	ret = cs40l26_read(h, CS40L26_XM_FW_ID, &id);
+	if (!ret)
+		ret = cs40l26_read(h, CS40L26_XM_FW_REV, &rev);
+	if (!ret)
+		ret = cs40l26_read(h, CS40L26_REFCLK_INPUT, &refclk);
+	if (!ret)
+		ret = cs40l26_read(h, CS40L26_TST_DAC_MSM_CONFIG, &dac);
+	if (ret)
+		return ret;
+	dev_info(dev, "%s: HALO state %u after %d reads (first %u), firmware ID 0x%06x rev 0x%06x, REFCLK_INPUT 0x%x, TST_DAC_MSM_CONFIG 0x%08x\n",
+		 h->reset ? "after the reset pulse" : "no reset line", val,
+		 min(i + 1, CS40L26_RETRIES), first, id, rev, refclk, dac);
 	if (val != CS40L26_DSP_HALO_STATE_RUN)
 		return dev_err_probe(dev, -ENODEV, "ROM firmware not running (HALO state %u)\n", val);
+	/*
+	 * Control registers, which the reset returns to their defaults: every
+	 * probe of this driver and of stock's sets the open loop and hi-z below
+	 * (:5953, :5973-5976), and every RAM boot puts hi-z in the power-on sequence
+	 * (0x1133 in TST_DAC_MSM_CONFIG's high half, stock :1805-1832), which
+	 * restores it at each wake; the ROM sets neither. One still set after
+	 * the pulse: the pulse did not reset the chip, and what runs may be RAM
+	 * firmware.
+	 */
+	if (h->reset && ((refclk & CS40L26_PLL_REFCLK_OPEN_LOOP) || (dac & CS40L26_SPK_DEFAULT_HIZ)))
+		return dev_err_probe(dev, -EBUSY,
+				     "REFCLK_INPUT 0x%x, TST_DAC_MSM_CONFIG 0x%08x keep an earlier boot's writes: the reset pulse did not reset the chip\n",
+				     refclk, dac);
+	/*
+	 * Without a reset line, the RAM firmware's own ID and branch (stock
+	 * cs40l26.h:876-883) mean it may run from an earlier bind: refused, as
+	 * the ROM's addresses below would mean nothing then.
+	 */
+	if (!h->reset && id == CS40L26_FW_ID &&
+	    (((rev >> 16) & 0xff) == CS40L26_FW_BRANCH || ((rev >> 16) & 0xff) == CS40L26_FW_MAINT_BRANCH))
+		return dev_err_probe(dev, -EBUSY,
+				     "firmware 0x%x rev 0x%06x may be the RAM's, and no reset line\n",
+				     id, rev);
 
 	/* the stock probe's writes before any effect (cs40l26.c:5953-5980) */
 	ret = cs40l26_update(h, CS40L26_REFCLK_INPUT, CS40L26_PLL_REFCLK_OPEN_LOOP,
