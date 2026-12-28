@@ -8,8 +8,23 @@
  * LineageOS android_kernel_samsung_s5e9925, drivers/staging/nanohub, the
  * "nh" below), speaks the hub's CIPC queues in SRAM and its mailbox, and on
  * top of them Samsung's SSP sensor messages, the same ones the S9/S10e
- * BCM4775 hub driver uses. The accelerometer and the gyroscope are IIO
- * devices; each is enabled on first read and switched off when idle.
+ * BCM4775 hub driver uses. The accelerometer, the gyroscope and the front
+ * light sensor are IIO devices; each is enabled on first read and switched
+ * off when idle. The compass is a tilt-compensated heading worked out here
+ * from the hub's calibrated magnetometer and its accelerometer, as on the
+ * S10e, and is pushed into an IIO buffer for iio-sensor-proxy.
+ *
+ * Factory calibration: stock's daemon reads /efs/FactoryApp for the hub
+ * driver (nh ssp_iio.c:428-460). Here the kit copies the two cited files
+ * read-only into /run/vibeos-fw/sensorhub/cal/ and the driver reads them as
+ * it reads the firmware; nothing is ever written back. Only zero/nonzero
+ * counts of their fields are logged, never the values.
+ *
+ * System sleep: stock's four PM steps (nh chub.c:815-990, the non-SHUB
+ * values of ipc_chub.h:54-63) in shared register 3 with mailbox interrupt
+ * 15, the registers of the boot's ALIVE step. Unlike stock, the streaming
+ * sensors are removed before sleep and added back after it, and the
+ * mailbox is a wake source only with irq_wake=1.
  *
  * Boot, in stock's order (nh chub.c:672-778 probe, chub_bootup.c:453-560
  * contexthub_poweron; the reset path chub_bootup.c:229-401):
@@ -40,7 +55,11 @@
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/hex.h>
+#include <linux/iio/buffer.h>
 #include <linux/iio/iio.h>
+#include <linux/iio/trigger.h>
+#include <linux/iio/trigger_consumer.h>
+#include <linux/iio/triggered_buffer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel_read_file.h>
@@ -105,7 +124,12 @@
 #define IRQ_NUM_CHUB_ALIVE		15
 #define SR_CHUB_ALIVE			3	/* IPC_VAL_HW_AP_STATUS */
 #define AP_WAKE				0x1
+#define AP_SLEEP			0x2	/* ipc_chub.h:54-63; CONFIG_SHUB is off for s5e9925 */
+#define CHUB_PG_IN			0x3
+#define CHUB_PG_OUT			0x4
 #define CHUB_REBOOT_REQ			0xff
+/* contexthub_alive_noirq: 100 x mdelay(1), nh chub.c:815-850 */
+#define PM_ALIVE_POLL_MS		100
 
 /* SRAM layout (nh ipc_chub.h, ipc_common.h) */
 #define SRAM_SIZE			0x180000
@@ -165,6 +189,17 @@
 #define SSP_SENSOR_FORMATION		0xf1
 #define SSP_SENSOR_SCANNING		0xf4
 #define SSP_SET_FCD_AXIS_THRES		0x64
+#define SSP_FUSEROM			0x01	/* nh ssp.h:231-298 */
+#define SSP_MAG_CAL_PARAM		0x46
+#define SSP_SET_LIGHT_CAL		0x54
+#define SSP_SET_LCD_TYPE		0x56
+#define SSP_SET_FCD_MATRIX		0x65
+#define SSP_PANEL_INFORMATION		0x91
+#define SSP_SET_GYRO_CAL		0xcd
+#define SSP_SET_ACCEL_CAL		0xce
+#define SSP_SET_MAG_STATIC_MATRIX	0xfd
+#define MAG_MATRIX_LEN			27	/* dt ssp-mag-array, fcd-array */
+#define MAG_CAL_LEN			13	/* magnetometer.c CALIBRATION_MAX */
 
 #define HUB_LIBRARY_DATA		0x01
 #define HUB_DEBUG_DATA			0x03
@@ -179,8 +214,11 @@
 #define HUB_PROX_CAL_DONE		0x97
 #define HUB_TS_OFFSET			0xa8
 
-#define SENSOR_ACCEL			0
+#define SENSOR_ACCEL			0	/* sensor_list.h:21-73 */
 #define SENSOR_GYRO			1
+#define SENSOR_MAG_UNCAL		2	/* its SCANNING bit gates the mag matrices */
+#define SENSOR_MAG			4	/* GEOMAGNETIC_SENSOR: hub-calibrated */
+#define SENSOR_LIGHT			9
 #define SENSOR_TYPES			53	/* SENSOR_MAX, sensor_list.h */
 
 #define CHUB_FW_DIR			"/run/vibeos-fw/sensorhub/"
@@ -192,6 +230,8 @@
 #define CHUB_READ_MS			1000	/* nh ssp_i2c.c ssp_spi_sync(.., 1000) */
 #define CHUB_IDLE_OFF_MS		5000
 #define CHUB_FIRST_SAMPLE_MS		500
+#define CHUB_CAL_DIR			CHUB_FW_DIR "cal/"
+#define CHUB_CAL_MAX			256	/* a larger file is refused */
 
 static char *fw = CHUB_FW_DEFAULT;
 module_param(fw, charp, 0444);
@@ -216,6 +256,27 @@ MODULE_PARM_DESC(ap_wakeup, "after init, tell the hub the AP is awake (stock: on
 static bool hub_log;
 module_param(hub_log, bool, 0644);
 MODULE_PARM_DESC(hub_log, "copy the hub firmware's log into the kernel log also after the boot (it always is during it)");
+
+static bool cal = true;
+module_param(cal, bool, 0444);
+MODULE_PARM_DESC(cal, "send the factory calibration copied from EFS into " CHUB_CAL_DIR
+		 " (zeros for a missing file, as stock)");
+
+static bool light_cal;
+module_param(light_cal, bool, 0444);
+MODULE_PARM_DESC(light_cal, "send the light calibration although the panel's cell ID cannot be compared (stock sends it only on a match)");
+
+static bool irq_wake;
+module_param(irq_wake, bool, 0444);
+MODULE_PARM_DESC(irq_wake, "the mailbox wakes the system from sleep, as stock (default: not a wake source)");
+
+static bool acc_turned = true;
+module_param(acc_turned, bool, 0444);
+MODULE_PARM_DESC(acc_turned, "the hub's accelerometer is turned 180 degrees from Android's axes (the mount matrix -1,-1,1): turn it back for the heading");
+
+static bool mag_turned;
+module_param(mag_turned, bool, 0444);
+MODULE_PARM_DESC(mag_turned, "the hub's magnetometer is turned 180 degrees from Android's axes: turn it back for the heading");
 
 /* ----------------------------------------------------------------- SRAM structures */
 
@@ -311,18 +372,28 @@ static const char * const chub_state_name[] = {
 	"off", "booting", "running", "stopped", "failed",
 };
 
-enum { CHUB_ACC, CHUB_GYRO, CHUB_NSENS };
+enum { CHUB_ACC, CHUB_GYRO, CHUB_MAG, CHUB_LIGHT, CHUB_NSENS };
+
+/* hub sensor type and report period of each: the light reports on change */
+static const struct { u8 type; u16 delay_ms; } chub_sens_info[CHUB_NSENS] = {
+	[CHUB_ACC] = { SENSOR_ACCEL, 100 },
+	[CHUB_GYRO] = { SENSOR_GYRO, 100 },
+	[CHUB_MAG] = { SENSOR_MAG, 100 },
+	[CHUB_LIGHT] = { SENSOR_LIGHT, 200 },
+};
 
 struct chub;
 
 struct chub_sensor {
 	struct chub *ch;
-	struct iio_dev *indio;
+	struct iio_dev *indio;		/* the compass for CHUB_MAG */
 	u8 type;
 	bool enabled;
+	bool held;			/* the compass buffer keeps it on: no idle-off */
+	bool resume_on;			/* on before system sleep: added back after it */
 	bool have_sample;
 	u32 delay_ms;
-	u8 data[16];
+	u8 data[32];
 	wait_queue_head_t wait;
 	struct delayed_work idle;
 };
@@ -340,6 +411,13 @@ struct chub {
 	u32 baaw_values[2][5 * 8];
 	int irq_mb, irq_wdt;
 	u32 acc_pos, mag_pos, ap_type, fcd_axis, fcd_thres;
+	u8 mag_matrix[MAG_MATRIX_LEN], fcd_matrix[MAG_MATRIX_LEN];
+	bool have_mag_matrix, have_fcd_matrix;
+
+	/* factory calibration from the EFS copies: never logged, never written back */
+	s32 acc_cal[3], gyro_cal[3];
+	u8 mag_cal[MAG_CAL_LEN], light_cal_data[8];
+	bool acc_cal_ok, light_cal_ok;
 
 	struct mutex lock;		/* boot, stop, state */
 	struct mutex io_lock;		/* one SSP transfer at a time */
@@ -375,7 +453,18 @@ struct chub {
 	u64 frames, items;
 	struct chub_sensor sens[CHUB_NSENS];
 
-	char log[3072];
+	struct iio_trigger *compass_trig;
+	bool compass_on;		/* buffer enabled: mag and accel held on */
+	s32 heading;			/* millidegrees, rx_lock */
+	u8 mag_accuracy;
+
+	struct mutex pm_lock;		/* one pm_cycle at a time */
+	bool pm_asleep;			/* the hub was told AP_SLEEP */
+	bool pm_wake_armed;		/* enable_irq_wake done (irq_wake=1) */
+	int pm_alive_ms;		/* PG_OUT's ALIVE answer, -1 none */
+	u32 pm_sleeps, pm_wakes;
+
+	char log[3584];
 	size_t log_len;
 };
 
@@ -665,23 +754,100 @@ static void chub_log_work(struct work_struct *w)
 
 /* ----------------------------------------------------------------- SSP */
 
+/* atan2 in millidegrees, 0..359999, about 0.25 degree worst case (shub:797-819) */
+static s32 chub_atan2_mdeg(s64 y, s64 x)
+{
+	u64 ay = abs(y), ax = abs(x), z;
+	s32 a;
+
+	if (!ax && !ay)
+		return 0;
+	while (ax > U32_MAX || ay > U32_MAX) {
+		ax >>= 1;
+		ay >>= 1;
+	}
+	/* atan(z) ~ 45 z + 15.64 z (1 - z) degrees for 0 <= z <= 1, z in Q16 */
+	z = ax >= ay ? div64_u64(ay << 16, ax) : div64_u64(ax << 16, ay);
+	a = (45000 * z + div64_u64(15642 * z * (65536 - z), 65536)) >> 16;
+	if (ay > ax)
+		a = 90000 - a;
+	if (x < 0)
+		a = 180000 - a;
+	if (y < 0)
+		a = 360000 - a;
+	return a % 360000;
+}
+
+/*
+ * shub_compute_heading (shub:822-855): Android's getRotationMatrix() and
+ * azimuth. H = E x A points east, M = A x H north; the heading of the
+ * device's y axis is atan2(Hy / |H|, My / |M|), and |M| = |A| |H|. Both
+ * vectors in Android's axes: the hub gives them so from the positions sent
+ * in FORMATION, turned back here only where a board has one turned. The
+ * magnetometer is s32 on this hub (s16 on the S10e): halved down to 24 bits
+ * first, which keeps the products within s64 and the ratio unchanged.
+ * Called with rx_lock held.
+ */
+static void chub_compute_heading(struct chub *ch)
+{
+	const u8 *m = ch->sens[CHUB_MAG].data, *g = ch->sens[CHUB_ACC].data;
+	s64 ex = (s32)get_unaligned_le32(m), ey = (s32)get_unaligned_le32(m + 4);
+	s64 ez = (s32)get_unaligned_le32(m + 8);
+	s64 ax = (s16)get_unaligned_le16(g), ay = (s16)get_unaligned_le16(g + 2);
+	s64 az = (s16)get_unaligned_le16(g + 4);
+	s64 hx, hy, hz, my;
+	u64 na;
+
+	while (abs(ex) > BIT(24) || abs(ey) > BIT(24) || abs(ez) > BIT(24)) {
+		ex /= 2;
+		ey /= 2;
+		ez /= 2;
+	}
+	if (acc_turned) {
+		ax = -ax;
+		ay = -ay;
+	}
+	if (mag_turned) {
+		ex = -ex;
+		ey = -ey;
+	}
+	hx = ey * az - ez * ay;
+	hy = ez * ax - ex * az;
+	hz = ex * ay - ey * ax;
+	my = az * hx - ax * hz;
+	na = int_sqrt64(ax * ax + ay * ay + az * az);
+	ch->mag_accuracy = m[12];
+	if (!na || (!hx && !hy && !hz))
+		return;
+	ch->heading = chub_atan2_mdeg(hy * (s64)na, my);
+}
+
 static void chub_sample(struct chub *ch, u8 type, const u8 *d)
 {
+	bool push = false;
 	int i;
 
 	for (i = 0; i < CHUB_NSENS; i++) {
 		struct chub_sensor *s = &ch->sens[i];
 
-		if (s->indio && s->type == type) {
+		if (s->type == type && s->indio) {
 			unsigned long flags;
 
 			spin_lock_irqsave(&ch->rx_lock, flags);
-			memcpy(s->data, d, chub_data_len[type]);
+			memcpy(s->data, d, min_t(u32, chub_data_len[type], sizeof(s->data)));
 			s->have_sample = true;
+			if (i == CHUB_MAG && READ_ONCE(ch->compass_on) &&
+			    ch->sens[CHUB_ACC].have_sample) {
+				chub_compute_heading(ch);
+				push = true;
+			}
 			spin_unlock_irqrestore(&ch->rx_lock, flags);
 			wake_up(&s->wait);
 		}
 	}
+	/* from the mailbox thread: the trigger's handler runs nested here */
+	if (push && ch->compass_trig)
+		iio_trigger_poll_nested(ch->compass_trig);
 }
 
 /* parse_dataframe (nh ssp_data.c:493-647): only what this driver uses is acted on */
@@ -1074,12 +1240,116 @@ static int chub_alive(struct chub *ch)
 	return -ETIMEDOUT;
 }
 
+/* one EFS copy, read as the firmware is; returns its size */
+static ssize_t chub_read_cal(struct chub *ch, const char *name, u8 *buf, size_t len)
+{
+	char path[96];
+	void *data = NULL;
+	size_t fsize;
+	ssize_t n;
+
+	snprintf(path, sizeof(path), CHUB_CAL_DIR "%s", name);
+	n = kernel_read_file_from_path(path, 0, &data, CHUB_CAL_MAX, &fsize, READING_FIRMWARE);
+	if (n < 0) {
+		chub_note(ch, "cal: %s: %zd (zeros are sent, as stock)", name, n);
+		return n;
+	}
+	memcpy(buf, data, min_t(size_t, n, len));
+	vfree(data);
+	return n;
+}
+
+static int chub_nonzero(const u8 *p, size_t n)
+{
+	int c = 0;
+
+	while (n--)
+		c += !!*p++;
+	return c;
+}
+
+/*
+ * The fields stock reads from /efs/FactoryApp (offsets: accelerometer.c:53,
+ * gyroscope.c:50, magnetometer.c:366-372 at 3 * sizeof(int), light.c:262 at
+ * LIGHT_CAL_FILE_INDEX 25). Only sizes and zero/nonzero counts are logged.
+ */
+static void chub_load_cal(struct chub *ch)
+{
+	u8 b[64] = { 0 };
+	ssize_t n;
+	int i, nz;
+
+	memset(ch->acc_cal, 0, sizeof(ch->acc_cal));
+	memset(ch->gyro_cal, 0, sizeof(ch->gyro_cal));
+	memset(ch->mag_cal, 0, sizeof(ch->mag_cal));
+	memset(ch->light_cal_data, 0, sizeof(ch->light_cal_data));
+	ch->acc_cal_ok = true;
+	ch->light_cal_ok = false;
+	if (!cal) {
+		chub_note(ch, "cal: off (cal=0): no calibration is sent");
+		return;
+	}
+
+	n = chub_read_cal(ch, "calibration_data", b, sizeof(b));
+	if (n >= 12) {
+		nz = 0;
+		for (i = 0; i < 3; i++) {
+			ch->acc_cal[i] = (s32)get_unaligned_le32(b + 4 * i);
+			nz += !!ch->acc_cal[i];
+			/* stock sends s16 (accelerometer.c:68-77): a value that does not fit is no cal */
+			if (ch->acc_cal[i] != (s16)ch->acc_cal[i])
+				ch->acc_cal_ok = false;
+		}
+		chub_note(ch, "cal: calibration_data %zd bytes: accel %d of 3 nonzero, %s", n, nz,
+			  ch->acc_cal_ok ? "within s16" : "NOT within s16: not sent");
+	} else if (n >= 0) {
+		chub_note(ch, "cal: calibration_data %zd bytes: too short, zeros are sent", n);
+	}
+	if (!ch->acc_cal_ok)
+		memset(ch->acc_cal, 0, sizeof(ch->acc_cal));
+
+	memset(b, 0, sizeof(b));
+	n = chub_read_cal(ch, "gyro_cal_data", b, sizeof(b));
+	if (n < 0)
+		return;
+	if (n >= 12) {
+		nz = 0;
+		for (i = 0; i < 3; i++) {
+			ch->gyro_cal[i] = (s32)get_unaligned_le32(b + 4 * i);
+			nz += !!ch->gyro_cal[i];
+		}
+		chub_note(ch, "cal: gyro_cal_data %zd bytes: gyro %d of 3 nonzero", n, nz);
+	}
+	if (n >= 12 + MAG_CAL_LEN) {
+		memcpy(ch->mag_cal, b + 12, MAG_CAL_LEN);
+		chub_note(ch, "cal: gyro_cal_data: mag param %d of %d bytes nonzero",
+			  chub_nonzero(ch->mag_cal, MAG_CAL_LEN), MAG_CAL_LEN);
+	}
+	if (n >= 25 + 8) {
+		memcpy(ch->light_cal_data, b + 25, 8);
+		ch->light_cal_ok = true;
+		chub_note(ch, "cal: gyro_cal_data: light cal %d of 8 bytes nonzero (%s)",
+			  chub_nonzero(ch->light_cal_data, 8),
+			  light_cal ? "sent: light_cal=1" : "not sent: the panel cell ID cannot be compared");
+	}
+	if (n < 12 + MAG_CAL_LEN)
+		chub_note(ch, "cal: gyro_cal_data %zd bytes: no mag param, zeros are sent", n);
+}
+
+static void chub_ssp_send(struct chub *ch, const char *what, u8 cmd, const void *buf, u16 len)
+{
+	int ret = ssp_write(ch, cmd, buf, len);
+
+	chub_note(ch, "%s: 0x%02x, %u bytes: %d", what, cmd, len, ret);
+}
+
 static int chub_ssp_init(struct chub *ch)
 {
 	u8 b[8] = { 0 };
 	u8 pos[3] = { ch->acc_pos, ch->acc_pos, ch->mag_pos };
 	u8 fcd[5];
 	u8 info[2] = { ch->ap_type, 0 };
+	u8 panel[12] = { 0 }, lcd_type = 0, acc[6], gyro[12];
 	int ret, i;
 
 	/* initialize_mcu (nh ssp_dev.c:261-357), the steps that need no EFS data */
@@ -1108,6 +1378,34 @@ static int chub_ssp_init(struct chub *ch)
 	chub_note(ch, "SCANNING: %d, 0x%016llx", ret, ch->scanning);
 	if (ret || !ch->scanning)
 		return ret ?: -ENODEV;
+
+	/* initialize_magnetic_sensor (nh factory/magnetometer.c:625-640, magnetic_ak09918c.c:55-125) */
+	memset(b, 0, sizeof(b));
+	ret = ssp_read(ch, SSP_FUSEROM, b, 3);
+	chub_note(ch, "mag fuse ROM: %d", ret);
+	if (ch->scanning & BIT_ULL(SENSOR_MAG_UNCAL)) {
+		if (ch->have_mag_matrix)
+			chub_ssp_send(ch, "mag static matrix", SSP_SET_MAG_STATIC_MATRIX,
+				      ch->mag_matrix, MAG_MATRIX_LEN);
+		else
+			chub_note(ch, "mag static matrix: no ssp-mag-array in the node, not sent");
+	}
+	if (cal)
+		chub_ssp_send(ch, "mag cal param", SSP_MAG_CAL_PARAM, ch->mag_cal, MAG_CAL_LEN);
+	if (ch->scanning & BIT_ULL(SENSOR_MAG_UNCAL)) {
+		if (ch->have_fcd_matrix)
+			chub_ssp_send(ch, "mag fcd matrix", SSP_SET_FCD_MATRIX, ch->fcd_matrix,
+				      MAG_MATRIX_LEN);
+		else
+			chub_note(ch, "mag fcd matrix: no fcd-array in the node, not sent");
+	}
+
+	/* initialize_light_sensor (nh factory/light.c:378-392): stock's lcd_type_flag is always 0 */
+	chub_ssp_send(ch, "lcd type", SSP_SET_LCD_TYPE, &lcd_type, 1);
+	if (light_cal && cal && ch->light_cal_ok)
+		chub_ssp_send(ch, "light cal", SSP_SET_LIGHT_CAL, ch->light_cal_data,
+			      sizeof(ch->light_cal_data));
+
 	memset(b, 0, sizeof(b));
 	if (!ssp_read(ch, SSP_FW_REV, b, 4))
 		ch->fw_rev = get_unaligned_le32(b);
@@ -1115,6 +1413,21 @@ static int chub_ssp_init(struct chub *ch)
 	if (!ssp_read(ch, SSP_GET_ACCEL_RANGE, b, 1))
 		ch->accel_range = b[0];
 	chub_note(ch, "accel range: %u", ch->accel_range);
+
+	/* send_panel_information (nh ssp_dev.c:328, 484-507): zeros until a panel event */
+	chub_ssp_send(ch, "panel information", SSP_PANEL_INFORMATION, panel, sizeof(panel));
+
+	/* sync_sensor_state (nh ssp_debug.c:79-93): gyro, then accel; each only if present */
+	if (cal && (ch->scanning & BIT_ULL(SENSOR_GYRO))) {
+		for (i = 0; i < 3; i++)
+			put_unaligned_le32(ch->gyro_cal[i], gyro + 4 * i);
+		chub_ssp_send(ch, "gyro cal", SSP_SET_GYRO_CAL, gyro, sizeof(gyro));
+	}
+	if (cal && ch->acc_cal_ok && (ch->scanning & BIT_ULL(SENSOR_ACCEL))) {
+		for (i = 0; i < 3; i++)
+			put_unaligned_le16((s16)ch->acc_cal[i], acc + 2 * i);
+		chub_ssp_send(ch, "accel cal", SSP_SET_ACCEL_CAL, acc, sizeof(acc));
+	}
 	if (ap_wakeup) {
 		ssp_write(ch, SSP_AP_STATUS_WAKEUP, NULL, 0);
 		ssp_write(ch, SSP_AP_STATUS_SCONTEXT_WAKEUP, NULL, 0);
@@ -1163,6 +1476,7 @@ static int chub_boot_locked(struct chub *ch)
 	ret = chub_load_fw(ch, &img, &isize);
 	if (ret)
 		return ret;
+	chub_load_cal(ch);
 
 	ch->state = CHUB_BOOTING;
 	reinit_completion(&ch->init_done);
@@ -1332,7 +1646,7 @@ static void chub_idle(struct work_struct *w)
 	struct chub_sensor *s = container_of(to_delayed_work(w), struct chub_sensor, idle);
 
 	mutex_lock(&s->ch->lock);
-	if (s->enabled && s->ch->state == CHUB_RUN)
+	if (s->enabled && !s->held && s->ch->state == CHUB_RUN)
 		chub_sensor_set(s, false);
 	mutex_unlock(&s->ch->lock);
 }
@@ -1346,6 +1660,8 @@ static int chub_get_sample(struct chub_sensor *s, u8 *out)
 	mutex_lock(&ch->lock);
 	if (ch->state != CHUB_RUN)
 		ret = -ENODEV;
+	else if (ch->pm_asleep)		/* told AP_SLEEP: nothing is added until AP_WAKE */
+		ret = -EAGAIN;
 	else if (!s->enabled)
 		ret = chub_sensor_set(s, true);
 	if (!ret)	/* armed only while running, under the lock: remove cancels it after */
@@ -1380,11 +1696,75 @@ static const struct iio_chan_spec chub_gyro_channels[] = {
 	CHUB_AXIS(IIO_ANGL_VEL, X, 0), CHUB_AXIS(IIO_ANGL_VEL, Y, 1), CHUB_AXIS(IIO_ANGL_VEL, Z, 2),
 };
 
+#define CHUB_INTENSITY(mod, off) {					\
+	.type = IIO_INTENSITY,						\
+	.modified = 1,							\
+	.channel2 = IIO_MOD_LIGHT_##mod,				\
+	.address = off,							\
+	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),			\
+}
+
+/*
+ * light data (nh ssp.h:417-428): u32 lux, s32 cct, u32 r, g, b, w, u16 a_gain,
+ * a_time, u8 brightness, min_lux_flag. The lux is the hub's own:
+ * in_illuminance_input, which iio-sensor-proxy's iio-poll-light reads.
+ */
+static const struct iio_chan_spec chub_light_channels[] = {
+	{
+		.type = IIO_LIGHT,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED),
+	},
+	{
+		.type = IIO_COLORTEMP,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED),
+	},
+	CHUB_INTENSITY(RED, 8),
+	CHUB_INTENSITY(GREEN, 12),
+	CHUB_INTENSITY(BLUE, 16),
+	CHUB_INTENSITY(CLEAR, 20),
+};
+
+/* the heading for iio-sensor-proxy's iio-buffer-compass (shub:1903-1918) */
+static const struct iio_chan_spec chub_compass_channels[] = {
+	{
+		.type = IIO_ROT,
+		.modified = 1,
+		.channel2 = IIO_MOD_NORTH_MAGN_TILT_COMP,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
+		.scan_index = 0,
+		.scan_type = {
+			.sign = 's',
+			.realbits = 32,
+			.storagebits = 32,
+		},
+	},
+	IIO_CHAN_SOFT_TIMESTAMP(1),
+};
+
+static int chub_read_heading(struct chub *ch, int *val)
+{
+	unsigned long flags;
+	u8 d[32];
+	int ret;
+
+	ret = chub_get_sample(&ch->sens[CHUB_ACC], d);
+	if (!ret)
+		ret = chub_get_sample(&ch->sens[CHUB_MAG], d);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&ch->rx_lock, flags);
+	chub_compute_heading(ch);
+	*val = ch->heading;
+	spin_unlock_irqrestore(&ch->rx_lock, flags);
+	return IIO_VAL_INT;
+}
+
 static int chub_read_raw(struct iio_dev *indio, struct iio_chan_spec const *chan,
 			 int *val, int *val2, long mask)
 {
 	struct chub_sensor *s = *(struct chub_sensor **)iio_priv(indio);
-	u8 d[16];
+	u8 d[32];
 	int ret;
 
 	switch (mask) {
@@ -1392,6 +1772,11 @@ static int chub_read_raw(struct iio_dev *indio, struct iio_chan_spec const *chan
 		*val = 1000 / s->delay_ms;
 		return IIO_VAL_INT;
 	case IIO_CHAN_INFO_SCALE:
+		if (chan->type == IIO_ROT) {
+			*val = 0;
+			*val2 = 1000;		/* millidegrees */
+			return IIO_VAL_INT_PLUS_MICRO;
+		}
 		if (chan->type == IIO_ACCEL) {
 			/* LSM6DSO through the hub: 4096 counts a g (accel_lsm6dso.c MAX_ACCEL_1G) */
 			*val = 0;
@@ -1403,13 +1788,31 @@ static int chub_read_raw(struct iio_dev *indio, struct iio_chan_spec const *chan
 		*val2 = 1637022;
 		return IIO_VAL_FRACTIONAL;
 	case IIO_CHAN_INFO_RAW:
+	case IIO_CHAN_INFO_PROCESSED:
+		if (chan->type == IIO_ROT)
+			return chub_read_heading(s->ch, val);
 		ret = chub_get_sample(s, d);
 		if (ret)
 			return ret;
-		if (chan->type == IIO_ACCEL)
+		switch (chan->type) {
+		case IIO_ACCEL:
 			*val = (s16)get_unaligned_le16(d + 2 * chan->address);
-		else
+			break;
+		case IIO_ANGL_VEL:
 			*val = (s32)get_unaligned_le32(d + 4 * chan->address);
+			break;
+		case IIO_LIGHT:
+			*val = min_t(u32, get_unaligned_le32(d), INT_MAX);
+			break;
+		case IIO_COLORTEMP:
+			*val = (s32)get_unaligned_le32(d + 4);
+			break;
+		case IIO_INTENSITY:
+			*val = min_t(u32, get_unaligned_le32(d + chan->address), INT_MAX);
+			break;
+		default:
+			return -EINVAL;
+		}
 		return IIO_VAL_INT;
 	}
 	return -EINVAL;
@@ -1419,7 +1822,96 @@ static const struct iio_info chub_iio_info = {
 	.read_raw = chub_read_raw,
 };
 
-static int chub_add_sensor(struct chub *ch, int idx, const char *name, u8 type,
+static irqreturn_t chub_compass_handler(int irq, void *p)
+{
+	struct iio_poll_func *pf = p;
+	struct iio_dev *indio = pf->indio_dev;
+	struct chub *ch = (*(struct chub_sensor **)iio_priv(indio))->ch;
+	struct {
+		s32 heading;
+		aligned_s64 ts;
+	} scan;
+	unsigned long flags;
+
+	memset(&scan, 0, sizeof(scan));
+	spin_lock_irqsave(&ch->rx_lock, flags);
+	scan.heading = ch->heading;
+	spin_unlock_irqrestore(&ch->rx_lock, flags);
+	iio_push_to_buffers_with_ts(indio, &scan, sizeof(scan), iio_get_time_ns(indio));
+	iio_trigger_notify_done(indio->trig);
+	return IRQ_HANDLED;
+}
+
+/* the buffer holds mag and accel on; off, mag goes and accel idles off as after a read */
+static int chub_compass_set(struct iio_dev *indio, bool on)
+{
+	struct chub *ch = (*(struct chub_sensor **)iio_priv(indio))->ch;
+	struct chub_sensor *acc = &ch->sens[CHUB_ACC], *mag = &ch->sens[CHUB_MAG];
+	int ret = 0;
+
+	mutex_lock(&ch->lock);
+	WRITE_ONCE(ch->compass_on, false);
+	acc->held = false;
+	mag->held = false;
+	if (ch->state != CHUB_RUN || ch->pm_asleep) {
+		ret = on ? (ch->pm_asleep ? -EBUSY : -ENODEV) : 0;
+	} else if (on) {
+		acc->held = true;
+		mag->held = true;
+		if (!acc->enabled)
+			ret = chub_sensor_set(acc, true);
+		if (!ret && !mag->enabled)
+			ret = chub_sensor_set(mag, true);
+		if (ret) {
+			acc->held = false;
+			mag->held = false;
+		} else {
+			WRITE_ONCE(ch->compass_on, true);
+		}
+	}
+	if (ch->state == CHUB_RUN && !ch->pm_asleep && !acc->held) {
+		if (mag->enabled)
+			chub_sensor_set(mag, false);
+		if (acc->enabled)
+			mod_delayed_work(system_wq, &acc->idle, msecs_to_jiffies(CHUB_IDLE_OFF_MS));
+	}
+	mutex_unlock(&ch->lock);
+	return ret;
+}
+
+static int chub_compass_postenable(struct iio_dev *indio)
+{
+	return chub_compass_set(indio, true);
+}
+
+static int chub_compass_predisable(struct iio_dev *indio)
+{
+	return chub_compass_set(indio, false);
+}
+
+static const struct iio_buffer_setup_ops chub_compass_buffer_ops = {
+	.postenable = chub_compass_postenable,
+	.predisable = chub_compass_predisable,
+};
+
+/* iio-sensor-proxy looks for a trigger named "<device>-dev<n>" (shub:1980-1996) */
+static int chub_compass_setup(struct chub *ch, struct iio_dev *indio)
+{
+	int ret;
+
+	ch->compass_trig = devm_iio_trigger_alloc(ch->dev, "%s-dev%d", indio->name,
+						  iio_device_id(indio));
+	if (!ch->compass_trig)
+		return -ENOMEM;
+	ret = devm_iio_trigger_register(ch->dev, ch->compass_trig);
+	if (ret)
+		return ret;
+	indio->trig = iio_trigger_get(ch->compass_trig);
+	return devm_iio_triggered_buffer_setup(ch->dev, indio, NULL, chub_compass_handler,
+					       &chub_compass_buffer_ops);
+}
+
+static int chub_add_sensor(struct chub *ch, int idx, const char *name,
 			   const struct iio_chan_spec *chans, int n)
 {
 	struct chub_sensor *s = &ch->sens[idx];
@@ -1428,7 +1920,7 @@ static int chub_add_sensor(struct chub *ch, int idx, const char *name, u8 type,
 
 	if (s->indio)
 		return 0;
-	if (!(ch->scanning & BIT_ULL(type)))
+	if (!(ch->scanning & BIT_ULL(s->type)))
 		return -ENODEV;
 	indio = devm_iio_device_alloc(ch->dev, sizeof(s));
 	if (!indio)
@@ -1439,11 +1931,18 @@ static int chub_add_sensor(struct chub *ch, int idx, const char *name, u8 type,
 	indio->modes = INDIO_DIRECT_MODE;
 	indio->channels = chans;
 	indio->num_channels = n;
+	if (chans == chub_compass_channels) {
+		ret = chub_compass_setup(ch, indio);
+		if (ret)
+			return ret;
+	}
+	s->indio = indio;	/* before register: a first read's sample must not be dropped */
 	ret = devm_iio_device_register(ch->dev, indio);
-	if (ret)
+	if (ret) {
+		s->indio = NULL;
 		return ret;
-	s->indio = indio;
-	chub_note(ch, "IIO %s (sensor %u)", name, type);
+	}
+	chub_note(ch, "IIO %s (sensor %u)", name, s->type);
 	return 0;
 }
 
@@ -1451,16 +1950,184 @@ static int chub_register_iio(struct chub *ch)
 {
 	int ret;
 
-	ret = chub_add_sensor(ch, CHUB_ACC, "chub-accel", SENSOR_ACCEL, chub_accel_channels,
+	ret = chub_add_sensor(ch, CHUB_ACC, "chub-accel", chub_accel_channels,
 			      ARRAY_SIZE(chub_accel_channels));
 	if (ret)
 		chub_note(ch, "no accelerometer: %d", ret);
-	ret = chub_add_sensor(ch, CHUB_GYRO, "chub-gyro", SENSOR_GYRO, chub_gyro_channels,
+	ret = chub_add_sensor(ch, CHUB_GYRO, "chub-gyro", chub_gyro_channels,
 			      ARRAY_SIZE(chub_gyro_channels));
 	if (ret)
 		chub_note(ch, "no gyroscope: %d", ret);
+	/* the heading needs the accelerometer too */
+	ret = ch->sens[CHUB_ACC].indio ?
+	      chub_add_sensor(ch, CHUB_MAG, "chub-compass", chub_compass_channels,
+			      ARRAY_SIZE(chub_compass_channels)) : -ENODEV;
+	if (ret)
+		chub_note(ch, "no compass: %d", ret);
+	ret = chub_add_sensor(ch, CHUB_LIGHT, "chub-light", chub_light_channels,
+			      ARRAY_SIZE(chub_light_channels));
+	if (ret)
+		chub_note(ch, "no light sensor: %d", ret);
 	return ch->sens[CHUB_ACC].indio ? 0 : -ENODEV;
 }
+
+/* ----------------------------------------------------------------- system sleep */
+
+/* stock's ipc_write_hw_value(IPC_VAL_HW_AP_STATUS) + ipc_hw_gen_interrupt(.., IRQ_NUM_CHUB_ALIVE) */
+static void chub_ap_status(struct chub *ch, u32 v)
+{
+	writel(v, ch->mb + MB_ISSR(SR_CHUB_ALIVE));
+	writel(BIT(IRQ_NUM_CHUB_ALIVE), ch->mb + MB_INTGR1);
+}
+
+/*
+ * contexthub_suspend (nh chub.c:887-920): stock waits for the log reader (it
+ * runs under ch->lock here), writes AP_SLEEP and raises the ALIVE interrupt.
+ * Before that, unlike stock, every streaming sensor is removed and marked
+ * to be added back, so the hub has nothing to send while the AP sleeps.
+ */
+static void chub_pm_sleep(struct chub *ch)
+{
+	int i;
+
+	for (i = 0; i < CHUB_NSENS; i++)
+		cancel_delayed_work_sync(&ch->sens[i].idle);
+	mutex_lock(&ch->lock);
+	if (ch->state == CHUB_RUN && READ_ONCE(ch->hw_on) && chub_domain_on(ch)) {
+		for (i = 0; i < CHUB_NSENS; i++) {
+			struct chub_sensor *s = &ch->sens[i];
+
+			s->resume_on = s->enabled;
+			if (s->enabled)
+				chub_sensor_set(s, false);
+		}
+		chub_drain_log(ch);
+		ch->pm_alive_ms = -1;
+		chub_ap_status(ch, AP_SLEEP);
+		ch->pm_asleep = true;
+		ch->pm_sleeps++;
+	}
+	mutex_unlock(&ch->lock);
+}
+
+/*
+ * contexthub_suspend_noirq (nh chub.c:867-885). Under ch->lock, as are the
+ * other steps: the watchdog's stop work is not frozen for sleep, and the
+ * mailbox is touched only while the domain is on.
+ */
+static void chub_pm_sleep_noirq(struct chub *ch, bool system)
+{
+	mutex_lock(&ch->lock);
+	if (ch->pm_asleep && READ_ONCE(ch->hw_on) && chub_domain_on(ch)) {
+		if (system && irq_wake && !enable_irq_wake(ch->irq_mb))
+			ch->pm_wake_armed = true;
+		chub_ap_status(ch, CHUB_PG_IN);
+	}
+	mutex_unlock(&ch->lock);
+}
+
+/*
+ * contexthub_resume_noirq / contexthub_alive_noirq (nh chub.c:815-865):
+ * CHUB_PG_OUT, then the hub's ALIVE answer polled, 1 ms apart, for 100 ms.
+ * A stale answer (to PG_IN) is cleared first so that only this one counts.
+ */
+static void chub_pm_wake_noirq(struct chub *ch)
+{
+	u32 bit = BIT(IRQ_NUM_CHUB_ALIVE + MB0_BIT_OFFSET);
+	int i;
+
+	mutex_lock(&ch->lock);
+	if (!ch->pm_asleep)
+		goto out;
+	if (ch->pm_wake_armed) {
+		disable_irq_wake(ch->irq_mb);
+		ch->pm_wake_armed = false;
+	}
+	if (!READ_ONCE(ch->hw_on) || !chub_domain_on(ch))
+		goto out;
+	writel(bit, ch->mb + MB_INTCR0);
+	chub_ap_status(ch, CHUB_PG_OUT);
+	for (i = 1; i <= PM_ALIVE_POLL_MS; i++) {
+		mdelay(1);
+		if (readl(ch->mb + MB_INTSR0) & bit) {
+			writel(bit, ch->mb + MB_INTCR0);
+			ch->pm_alive_ms = i;
+			break;
+		}
+	}
+out:
+	mutex_unlock(&ch->lock);
+}
+
+/*
+ * contexthub_resume (nh chub.c:924-950): AP_WAKE and the ALIVE interrupt;
+ * then the sensors that were on are added back. No ALIVE after PG_OUT, or
+ * the domain gone: the hub is stopped and stays stopped (one boot a phone
+ * boot).
+ */
+static int chub_pm_wake(struct chub *ch)
+{
+	int i, ret = 0;
+
+	mutex_lock(&ch->lock);
+	if (!ch->pm_asleep)
+		goto out;
+	ch->pm_asleep = false;
+	ch->pm_wakes++;
+	if (ch->state != CHUB_RUN)
+		goto out;
+	if (!chub_domain_on(ch) || ch->pm_alive_ms < 0) {
+		chub_note(ch, "resume: %s: stopping the hub",
+			  chub_domain_on(ch) ? "no ALIVE after PG_OUT" : "the CHUB domain is off");
+		chub_stop_locked(ch, "resume");
+		ch->state = CHUB_FAILED;
+		ret = -EIO;
+		goto out;
+	}
+	chub_ap_status(ch, AP_WAKE);
+	for (i = 0; i < CHUB_NSENS; i++) {
+		struct chub_sensor *s = &ch->sens[i];
+
+		if (!s->resume_on)
+			continue;
+		s->resume_on = false;
+		if (!chub_sensor_set(s, true) && !s->held)
+			mod_delayed_work(system_wq, &s->idle, msecs_to_jiffies(CHUB_IDLE_OFF_MS));
+	}
+	dev_info(ch->dev, "resume: ALIVE after %d ms, sensors back\n", ch->pm_alive_ms);
+out:
+	mutex_unlock(&ch->lock);
+	return ret;
+}
+
+static int chub_suspend(struct device *dev)
+{
+	chub_pm_sleep(dev_get_drvdata(dev));
+	return 0;
+}
+
+static int chub_suspend_noirq(struct device *dev)
+{
+	chub_pm_sleep_noirq(dev_get_drvdata(dev), true);
+	return 0;
+}
+
+static int chub_resume_noirq(struct device *dev)
+{
+	chub_pm_wake_noirq(dev_get_drvdata(dev));
+	return 0;
+}
+
+static int chub_resume(struct device *dev)
+{
+	chub_pm_wake(dev_get_drvdata(dev));
+	return 0;
+}
+
+static const struct dev_pm_ops chub_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(chub_suspend, chub_resume)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(chub_suspend_noirq, chub_resume_noirq)
+};
 
 /* ----------------------------------------------------------------- sysfs */
 
@@ -1527,16 +2194,66 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
 		       "whoami 0x%02x fw_rev %u scanning 0x%016llx accel_range %u frames %llu items %llu ipc_err %u\n",
 		       chub_state_name[ch->state], cfg, st, opt, out, cpu, vts, ch->whoami,
 		       ch->fw_rev, ch->scanning, ch->accel_range, ch->frames, ch->items, ch->ipc_err);
+	n += sysfs_emit_at(buf, n, "compass %s heading %d accuracy %u\n"
+			   "pm sleeps %u wakes %u last_alive_ms %d asleep %d irq_wake %d\n"
+			   "cal %d light_cal %d acc_turned %d mag_turned %d\n",
+			   READ_ONCE(ch->compass_on) ? "on" : "off", READ_ONCE(ch->heading),
+			   READ_ONCE(ch->mag_accuracy), ch->pm_sleeps, ch->pm_wakes, ch->pm_alive_ms,
+			   ch->pm_asleep, irq_wake, cal, light_cal, acc_turned, mag_turned);
 	n += sysfs_emit_at(buf, n, "%s", ch->log);
 	mutex_unlock(&ch->lock);
 	return n;
 }
 static DEVICE_ATTR_RO(state);
 
+/*
+ * The hub's side of system sleep without a system sleep: the same four
+ * steps, with the mailbox interrupt disabled between the noirq ones as the
+ * PM core has it, 200 ms apart. The S22 cannot sleep yet.
+ */
+static ssize_t pm_cycle_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct chub *ch = dev_get_drvdata(dev);
+	bool running;
+	int ret = 0;
+
+	if (!sysfs_streq(buf, "1"))
+		return -EINVAL;
+	mutex_lock(&ch->pm_lock);
+	mutex_lock(&ch->lock);
+	running = ch->state == CHUB_RUN && ch->irqs_on;
+	mutex_unlock(&ch->lock);
+	if (!running) {
+		ret = -ENODEV;
+		goto out;
+	}
+	chub_pm_sleep(ch);
+	if (!ch->pm_asleep) {
+		ret = -ENODEV;
+		goto out;
+	}
+	disable_irq(ch->irq_mb);
+	chub_pm_sleep_noirq(ch, false);
+	msleep(200);
+	chub_pm_wake_noirq(ch);
+	enable_irq(ch->irq_mb);
+	ret = chub_pm_wake(ch);
+	mutex_lock(&ch->lock);
+	chub_note(ch, "pm_cycle: ALIVE after PG_OUT: %d ms; %s", ch->pm_alive_ms,
+		  ret ? "the hub was stopped" : "sensors back");
+	mutex_unlock(&ch->lock);
+out:
+	mutex_unlock(&ch->pm_lock);
+	return ret ?: count;
+}
+static DEVICE_ATTR_WO(pm_cycle);
+
 static struct attribute *chub_attrs[] = {
 	&dev_attr_boot.attr,
 	&dev_attr_stop.attr,
 	&dev_attr_state.attr,
+	&dev_attr_pm_cycle.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(chub);
@@ -1577,6 +2294,8 @@ static int chub_probe(struct platform_device *pdev)
 	ch->dev = dev;
 	mutex_init(&ch->lock);
 	mutex_init(&ch->io_lock);
+	mutex_init(&ch->pm_lock);
+	ch->pm_alive_ms = -1;
 	spin_lock_init(&ch->rx_lock);
 	init_completion(&ch->alive);
 	init_completion(&ch->init_done);
@@ -1628,11 +2347,16 @@ static int chub_probe(struct platform_device *pdev)
 	of_property_read_u32(np, "ssp-ap-type", &ch->ap_type);
 	of_property_read_u32(np, "fcd-axis", &ch->fcd_axis);
 	of_property_read_u32(np, "fcd-threshold", &ch->fcd_thres);
+	/* stock's of_property_read_u8_array (nh ssp_dev.c:422, 434) */
+	ch->have_mag_matrix = !of_property_read_u8_array(np, "ssp-mag-array", ch->mag_matrix,
+							 MAG_MATRIX_LEN);
+	ch->have_fcd_matrix = !of_property_read_u8_array(np, "fcd-array", ch->fcd_matrix,
+							 MAG_MATRIX_LEN);
 
 	for (i = 0; i < CHUB_NSENS; i++) {
 		ch->sens[i].ch = ch;
-		ch->sens[i].type = i == CHUB_ACC ? SENSOR_ACCEL : SENSOR_GYRO;
-		ch->sens[i].delay_ms = 100;
+		ch->sens[i].type = chub_sens_info[i].type;
+		ch->sens[i].delay_ms = chub_sens_info[i].delay_ms;
 		init_waitqueue_head(&ch->sens[i].wait);
 		INIT_DELAYED_WORK(&ch->sens[i].idle, chub_idle);
 	}
@@ -1690,9 +2414,10 @@ static struct platform_driver chub_driver = {
 		.name = "exynos2200-chub",
 		.of_match_table = chub_of_match,
 		.dev_groups = chub_groups,
+		.pm = pm_sleep_ptr(&chub_pm_ops),
 	},
 };
 module_platform_driver(chub_driver);
 
-MODULE_DESCRIPTION("Exynos 2200 context hub: boot, CIPC, SSP accelerometer and gyroscope");
+MODULE_DESCRIPTION("Exynos 2200 context hub: boot, CIPC, SSP accelerometer, gyroscope, compass and light");
 MODULE_LICENSE("GPL");

@@ -5,14 +5,18 @@ config EXYNOS2200_CHUB
 	depends on ARM64 && HAVE_ARM_SMCCC
 	depends on MFD_SYSCON && OF
 	select CRYPTO_LIB_SHA256
+	select IIO_BUFFER
+	select IIO_TRIGGERED_BUFFER
 	help
 	  The sensor hub of the Exynos 2200 (s5e9925) SoC, a Cortex-M in
 	  the SoC that owns the motion, magnetic, light, proximity and
 	  pressure sensors of the Galaxy S22. The driver boots the hub with
 	  Samsung's firmware from the phone's own vendor partition (copied
 	  to /run/vibeos-fw/sensorhub), talks to it through its mailbox and
-	  SRAM queues, and exposes the accelerometer and the gyroscope as
-	  IIO devices.
+	  SRAM queues, and exposes the accelerometer, the gyroscope, the
+	  front light sensor and a tilt-compensated compass heading as IIO
+	  devices. Factory calibration is read from copies of the phone's
+	  EFS files in /run/vibeos-fw/sensorhub/cal; EFS is never written.
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called exynos2200-chub.
