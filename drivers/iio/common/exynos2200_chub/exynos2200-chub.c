@@ -265,6 +265,12 @@
 #define CHUB_FW_DEFAULT			"shub_pamir_rainbow.bin"	/* stock dt:4705 os-name */
 #define CHUB_FW_SHA256			"8e00d86d931553c2dc4d7c5540e3359b1c5c12c4cf61837dc1521c6844eccbac"
 #define CHUB_READY_MS			5000
+/*
+ * The hub's log ring holds 230 lines (LOGBUF_NUM) and the boot holds ch->lock, so the IRQ's log work
+ * waits until the boot is over: the ring wraps during the hub's sensor probes and their first lines
+ * are lost. The ready wait drains it itself, every CHUB_LOG_POLL_MS.
+ */
+#define CHUB_LOG_POLL_MS		20
 #define CHUB_ALIVE_TRIES		4	/* nh chub_bootup.c:79-88: ++trycnt > WAIT_TRY_CNT (3) */
 #define CHUB_ALIVE_MS			200	/* nh chub_ipc_if.c:420-436 */
 #define CHUB_READ_MS			1000	/* nh ssp_i2c.c ssp_spi_sync(.., 1000) */
@@ -1575,6 +1581,41 @@ static void chub_ssp_send(struct chub *ch, const char *what, u8 cmd, const void 
 	chub_note(ch, "%s: 0x%02x, %u bytes: %d", what, cmd, len, ret);
 }
 
+/* the sensor types of the hub's list, by bit (stock sensor_list.h:21-73) */
+static const char * const chub_sensor_name[SENSOR_TYPES] = {
+	[0] = "accel", [1] = "gyro", [2] = "mag_uncal", [3] = "mag_raw", [4] = "mag",
+	[5] = "pressure", [6] = "gesture", [7] = "prox", [8] = "temp_humid", [9] = "light",
+	[10] = "prox_raw", [12] = "orientation", [13] = "step_det", [14] = "sig_motion",
+	[15] = "gyro_uncal", [16] = "game_rv", [17] = "rv", [18] = "step_count",
+	[19] = "hrm_raw", [20] = "hrm_raw_fac", [21] = "hrm_lib", [23] = "shake_cam",
+	[24] = "light_ir", [25] = "int_gyro", [26] = "tilt", [27] = "pickup", [28] = "bulk",
+	[29] = "gps", [30] = "prox_alert",
+	[31] = "light_flicker", [32] = "light_cct", [33] = "accel_uncal", [34] = "thermistor",
+	[35] = "prox_pocket", [36] = "wake_motion", [37] = "move_det", [38] = "call_gesture",
+	[39] = "prox_adc_cal", [40] = "light_uncal", [41] = "pocket", [42] = "led_cover",
+	[44] = "tap_tracker", [45] = "shake_tracker", [47] = "light_seamless",
+	[48] = "autorotation", [49] = "flip_cover", [50] = "sar_backoff", [52] = "seq_step",
+};
+
+/*
+ * Bulk (28) is the firmware's own batching sensor, there without any chip: a list of bulk alone
+ * means the hub's probes found none of its chips (the IMU, the magnetometer, the barometer, the
+ * light and proximity sensor).
+ */
+static void chub_note_scanning(struct chub *ch)
+{
+	char buf[256];
+	int i, n = 0;
+
+	buf[0] = 0;
+	for (i = 0; i < SENSOR_TYPES; i++)
+		if (ch->scanning & BIT_ULL(i))
+			n += scnprintf(buf + n, sizeof(buf) - n, " %s",
+				       chub_sensor_name[i] ?: "?");
+	chub_note(ch, "the hub's sensors:%s%s", n ? buf : " none",
+		  ch->scanning == BIT_ULL(28) ? " (bulk alone: no chip answered the hub's probe)" : "");
+}
+
 static int chub_ssp_init(struct chub *ch)
 {
 	u8 b[8] = { 0 };
@@ -1608,6 +1649,7 @@ static int chub_ssp_init(struct chub *ch)
 	ret = ssp_read(ch, SSP_SENSOR_SCANNING, b, 8);
 	ch->scanning = get_unaligned_le64(b);
 	chub_note(ch, "SCANNING: %d, 0x%016llx", ret, ch->scanning);
+	chub_note_scanning(ch);
 	if (ret || !ch->scanning)
 		return ret ?: -ENODEV;
 
@@ -1675,7 +1717,8 @@ static int chub_boot_locked(struct chub *ch)
 	unsigned long deadline;
 	void *img = NULL;
 	size_t isize;
-	u32 cfg = 0, st = 0, opt = 0, out = 0, cpu = 0, vts = 0, j, i;
+	u32 cfg = 0, st = 0, opt = 0, out = 0, cpu = 0, vts = 0, j, i, ready_ms;
+	bool ready;
 	int ret;
 
 	if (ch->state == CHUB_RUN || ch->state == CHUB_BOOTING)
@@ -1843,10 +1886,18 @@ static int chub_boot_locked(struct chub *ch)
 		  readl(ch->upmu + UPMU_SYSTEM_CTRL));
 
 	/* the firmware's ready message: SENSOR_INIT_DONE, within the 5 s from the CPU release */
-	if (time_before(jiffies, deadline) &&
-	    wait_for_completion_timeout(&ch->init_done, deadline - jiffies))
-		chub_note(ch, "ready: SENSOR_INIT_DONE after %u ms",
-			  CHUB_READY_MS - jiffies_to_msecs(deadline - jiffies));
+	ready = false;
+	ready_ms = 0;
+	while (!ready && time_before(jiffies, deadline)) {
+		ready = wait_for_completion_timeout(&ch->init_done,
+						    min_t(unsigned long, deadline - jiffies,
+							  msecs_to_jiffies(CHUB_LOG_POLL_MS)));
+		if (ready)
+			ready_ms = CHUB_READY_MS - jiffies_to_msecs(deadline - jiffies);
+		chub_drain_log(ch);
+	}
+	if (ready)
+		chub_note(ch, "ready: SENSOR_INIT_DONE after %u ms", ready_ms);
 	else
 		chub_note(ch, "ready: no SENSOR_INIT_DONE within %d ms (stock goes on after 2 s)",
 			  CHUB_READY_MS);
