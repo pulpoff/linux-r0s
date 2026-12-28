@@ -1253,9 +1253,11 @@ config TOUCHSCREEN_ST1232
 config TOUCHSCREEN_STM_FTS_SPI
 	tristate "STMicroelectronics FTS SPI touchscreen"
 	depends on SPI
+	depends on IIO
 	help
 	  Say Y here for the SPI STMicroelectronics FTS touchscreen
-	  (FTS2BA61Y), as found in the Samsung Galaxy S22 Ultra.
+	  (FTS2BA61Y), as found in the Samsung Galaxy S22 and S22 Ultra.
+	  Its ear detection is an IIO proximity sensor.
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called stm-fts-spi.

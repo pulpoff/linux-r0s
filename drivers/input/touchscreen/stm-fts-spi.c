@@ -6,6 +6,15 @@
  * Protocol from Samsung's stm_ts driver: writes are prefixed with 0xc0
  * except for a few raw commands, events are 16 bytes read with 0x87
  * (one dummy byte after the command), byte 7 counts the events left.
+ *
+ * Ear detection: the controller senses a head close to the top of the
+ * panel (stock DT "support_ear_detect_mode" on r0s). Stock turns it on with
+ * command 0x41 and the mode (stm_fn.c stm_ts_ear_detect_enable(): 0 off,
+ * 1 mutual, 2 self, 3 mutual + self) and reports it as a vendor-info status
+ * event, id 0x6a, the state in its byte 2 (stm_core.c stm_ts_status_event()).
+ * Here it is an IIO proximity channel for iio-sensor-proxy: reading
+ * in_proximity_raw turns ear detection on, and it goes off again when
+ * nobody has read it for FTS_ED_IDLE_MS.
  */
 
 #include <linux/bits.h>
@@ -14,15 +23,20 @@
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
 #include <linux/interrupt.h>
+#include <linux/iio/iio.h>
+#include <linux/iio/sysfs.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spi/spi.h>
+#include <linux/workqueue.h>
 
 #define FTS_CMD_SENSE_ON		0x10
 #define FTS_CMD_READ_EVENT		0x87
 #define FTS_CMD_CLEAR_ALL_EVENT		0x62
 #define FTS_CMD_REG_W			0xfa
+#define FTS_CMD_EAR_DETECT		0x41	/* stock STM_TS_CMD_SET_EAR_DETECT */
 #define FTS_WRITE_PREFIX		0xc0
 
 #define FTS_EVENT_SIZE			16
@@ -39,6 +53,14 @@
 #define FTS_ACTION_MOVE			2
 #define FTS_ACTION_RELEASE		3
 #define FTS_LEFT_EVENTS(b)		((b) & 0x1f)
+#define FTS_STYPE(b)			(((b) >> 2) & 0xf)
+
+/* status event (eid 1), type vendor info (7), id 0x6a: ear detection */
+#define FTS_STYPE_VENDORINFO		7
+#define FTS_VENDOR_EAR_DETECT		0x6a
+
+#define FTS_ED_OFF			0
+#define FTS_ED_IDLE_MS			3000
 
 /* status event (eid 1), type info (2), id ready (0) */
 #define FTS_EVENT_READY			0x09
@@ -51,10 +73,35 @@ struct fts_spi {
 	struct touchscreen_properties prop;
 	struct regulator_bulk_data supplies[2];
 	unsigned int errors;
+	struct mutex lock;		/* commands vs. the event reads, the ear state */
+	struct delayed_work ed_off;
+	bool ed_on;
+	bool near;
+	int ed_raw;			/* last ear-detect byte since it went on, -1 none */
+	unsigned int ed_events;
 	u8 tx[4 + FTS_EVENT_SIZE * FTS_MAX_EVENTS] ____cacheline_aligned;
 	u8 rx[4 + FTS_EVENT_SIZE * FTS_MAX_EVENTS];
 	u8 ev[FTS_EVENT_SIZE * FTS_MAX_EVENTS];	/* this interrupt's events */
 };
+
+/* 1 mutual, 2 self, 3 mutual + self (LineageOS's ProToS HAL: 3 with the screen on) */
+static unsigned int ed_mode = 3;
+module_param(ed_mode, uint, 0644);
+MODULE_PARM_DESC(ed_mode, "ear detection mode: 1 mutual, 2 self, 3 both");
+
+/*
+ * LineageOS (s5e9925 kernel 3b832e024fbf, "Fix inverted proximity sensor
+ * states") found byte 2 to be 0 with a head at the panel on these
+ * controllers, the opposite of sec_input's PROX_EVENT_TYPE_NP_FAR (0).
+ * 0: near when the byte is 0 (LineageOS); 1: near when it is not 0.
+ */
+static unsigned int ed_polarity;
+module_param(ed_polarity, uint, 0644);
+MODULE_PARM_DESC(ed_polarity, "0: byte 0 is near (LineageOS), 1: non-zero is near");
+
+static bool ed_log;
+module_param(ed_log, bool, 0644);
+MODULE_PARM_DESC(ed_log, "log every status event");
 
 static int fts_spi_write(struct fts_spi *ts, bool prefix, const u8 *data,
 			 size_t len)
@@ -129,6 +176,57 @@ static void fts_spi_release_all(struct fts_spi *ts)
 	}
 }
 
+static void fts_spi_status(struct fts_spi *ts, const u8 *ev)
+{
+	if (ed_log && FTS_STYPE(ev[0]))
+		dev_info_ratelimited(&ts->spi->dev, "status %*ph\n", 8, ev);
+
+	if (FTS_STYPE(ev[0]) != FTS_STYPE_VENDORINFO || ev[1] != FTS_VENDOR_EAR_DETECT)
+		return;
+	if (!ts->ed_on)
+		return;		/* as stock: ignored while ear detection is off */
+
+	ts->ed_raw = ev[2];
+	ts->ed_events++;
+	ts->near = ed_polarity ? ev[2] != 0 : ev[2] == 0;
+}
+
+/* ear detection on or off; ts->lock held */
+static int fts_spi_ed_set(struct fts_spi *ts, bool on)
+{
+	u8 cmd[2] = { FTS_CMD_EAR_DETECT, FTS_ED_OFF };
+	int ret;
+
+	if (ts->ed_on == on)
+		return 0;
+	if (on) {
+		if (ed_mode < 1 || ed_mode > 3)
+			return -EINVAL;
+		cmd[1] = ed_mode;
+	}
+
+	ret = fts_spi_write(ts, true, cmd, sizeof(cmd));
+	if (ret) {
+		dev_err(&ts->spi->dev, "ear detection %s: %d\n", on ? "on" : "off", ret);
+		return ret;
+	}
+	ts->ed_on = on;
+	ts->near = false;
+	ts->ed_raw = -1;
+	dev_dbg(&ts->spi->dev, "ear detection %s (mode %u)\n", on ? "on" : "off", cmd[1]);
+
+	return 0;
+}
+
+static void fts_spi_ed_off_work(struct work_struct *work)
+{
+	struct fts_spi *ts = container_of(work, struct fts_spi, ed_off.work);
+
+	mutex_lock(&ts->lock);
+	fts_spi_ed_set(ts, false);
+	mutex_unlock(&ts->lock);
+}
+
 static irqreturn_t fts_spi_irq(int irq, void *data)
 {
 	static const u8 clear_all[] = { FTS_CMD_CLEAR_ALL_EVENT };
@@ -136,6 +234,8 @@ static irqreturn_t fts_spi_irq(int irq, void *data)
 	unsigned long released = 0;
 	unsigned int left, i;
 	const u8 *ev;
+
+	mutex_lock(&ts->lock);
 
 	/*
 	 * Each read pops events off the controller's FIFO: the first event, then exactly
@@ -147,7 +247,7 @@ static irqreturn_t fts_spi_irq(int irq, void *data)
 	ts->errors = 0;
 	ev = ts->rx + 2;
 	if (!ev[0])
-		return IRQ_HANDLED;		/* FIFO empty */
+		goto out;			/* FIFO empty */
 	memcpy(ts->ev, ev, FTS_EVENT_SIZE);
 
 	left = FTS_LEFT_EVENTS(ev[7]);
@@ -165,13 +265,19 @@ static irqreturn_t fts_spi_irq(int irq, void *data)
 
 	for (i = 0; i <= left; i++) {
 		ev = ts->ev + i * FTS_EVENT_SIZE;
-		if (ev[0] && FTS_EID(ev[0]) == FTS_EID_COORDINATE)
+		if (!ev[0])
+			continue;
+		if (FTS_EID(ev[0]) == FTS_EID_COORDINATE)
 			fts_spi_report(ts, ev, &released);
+		else if (FTS_EID(ev[0]) == FTS_EID_STATUS)
+			fts_spi_status(ts, ev);
 	}
 sync:
 
 	input_mt_sync_frame(ts->input);
 	input_sync(ts->input);
+out:
+	mutex_unlock(&ts->lock);
 
 	return IRQ_HANDLED;
 
@@ -181,7 +287,7 @@ err:
 		dev_err(&ts->spi->dev, "too many SPI errors, touch disabled\n");
 		disable_irq_nosync(irq);
 	}
-	return IRQ_HANDLED;
+	goto out;
 }
 
 static int fts_spi_wait_ready(struct fts_spi *ts)
@@ -224,6 +330,103 @@ static int fts_spi_start(struct fts_spi *ts)
 	return fts_spi_write(ts, true, sense_on, sizeof(sense_on));
 }
 
+static int fts_spi_prox_read_raw(struct iio_dev *indio_dev,
+				  struct iio_chan_spec const *chan,
+				  int *val, int *val2, long mask)
+{
+	struct fts_spi *ts = *(struct fts_spi **)iio_priv(indio_dev);
+	int ret;
+
+	if (mask != IIO_CHAN_INFO_RAW)
+		return -EINVAL;
+
+	mutex_lock(&ts->lock);
+	ret = fts_spi_ed_set(ts, true);
+	*val = ts->near;
+	mutex_unlock(&ts->lock);
+	if (ret)
+		return ret;
+
+	mod_delayed_work(system_wq, &ts->ed_off, msecs_to_jiffies(FTS_ED_IDLE_MS));
+
+	return IIO_VAL_INT;
+}
+
+static ssize_t fts_spi_ear_show(struct device *dev, struct device_attribute *attr,
+				char *buf)
+{
+	struct fts_spi *ts = *(struct fts_spi **)iio_priv(dev_to_iio_dev(dev));
+	ssize_t n;
+
+	mutex_lock(&ts->lock);
+	n = sysfs_emit(buf, "on %d raw %d events %u near %d\n", ts->ed_on,
+		       ts->ed_raw, ts->ed_events, ts->near);
+	mutex_unlock(&ts->lock);
+
+	return n;
+}
+static IIO_DEVICE_ATTR(ear_detect, 0444, fts_spi_ear_show, NULL, 0);
+
+static struct attribute *fts_spi_prox_attrs[] = {
+	&iio_dev_attr_ear_detect.dev_attr.attr,
+	NULL
+};
+
+static const struct attribute_group fts_spi_prox_group = {
+	.attrs = fts_spi_prox_attrs,
+};
+
+static const struct iio_info fts_spi_prox_info = {
+	.read_raw = fts_spi_prox_read_raw,
+	.attrs = &fts_spi_prox_group,
+};
+
+static const struct iio_chan_spec fts_spi_prox_channel = {
+	.type = IIO_PROXIMITY,
+	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+};
+
+/* after the IIO device is gone: no reads left to re-arm the work */
+static void fts_spi_ed_stop(void *data)
+{
+	struct fts_spi *ts = data;
+
+	cancel_delayed_work_sync(&ts->ed_off);
+	mutex_lock(&ts->lock);
+	fts_spi_ed_set(ts, false);
+	mutex_unlock(&ts->lock);
+}
+
+static int fts_spi_prox_init(struct fts_spi *ts)
+{
+	struct device *dev = &ts->spi->dev;
+	struct iio_dev *indio_dev;
+	int ret;
+
+	indio_dev = devm_iio_device_alloc(dev, sizeof(ts));
+	if (!indio_dev)
+		return -ENOMEM;
+	*(struct fts_spi **)iio_priv(indio_dev) = ts;
+	indio_dev->name = "stm-fts-prox";
+	indio_dev->info = &fts_spi_prox_info;
+	indio_dev->modes = INDIO_DIRECT_MODE;
+	indio_dev->channels = &fts_spi_prox_channel;
+	indio_dev->num_channels = 1;
+
+	ret = devm_add_action_or_reset(dev, fts_spi_ed_stop, ts);
+	if (ret)
+		return ret;
+
+	return devm_iio_device_register(dev, indio_dev);
+}
+
+static void fts_spi_power_off(void *data)
+{
+	struct fts_spi *ts = data;
+
+	regulator_bulk_disable(ARRAY_SIZE(ts->supplies), ts->supplies);
+}
+
 static int fts_spi_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
@@ -234,6 +437,9 @@ static int fts_spi_probe(struct spi_device *spi)
 	if (!ts)
 		return -ENOMEM;
 	ts->spi = spi;
+	ts->ed_raw = -1;
+	mutex_init(&ts->lock);
+	INIT_DELAYED_WORK(&ts->ed_off, fts_spi_ed_off_work);
 	spi_set_drvdata(spi, ts);
 
 	spi->mode = SPI_MODE_0;
@@ -249,6 +455,9 @@ static int fts_spi_probe(struct spi_device *spi)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to get supplies\n");
 	ret = regulator_bulk_enable(ARRAY_SIZE(ts->supplies), ts->supplies);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, fts_spi_power_off, ts);
 	if (ret)
 		return ret;
 	msleep(20);
@@ -269,28 +478,27 @@ static int fts_spi_probe(struct spi_device *spi)
 	/* the firmware reports changes only (a resting finger sends nothing), and every lift */
 	ret = input_mt_init_slots(ts->input, FTS_MAX_FINGERS, INPUT_MT_DIRECT);
 	if (ret)
-		goto err_off;
+		return ret;
 
 	ret = input_register_device(ts->input);
 	if (ret)
-		goto err_off;
+		return ret;
 
 	ret = fts_spi_start(ts);
-	if (ret) {
-		dev_err(dev, "failed to start: %d\n", ret);
-		goto err_off;
-	}
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to start\n");
 
 	ret = devm_request_threaded_irq(dev, spi->irq, NULL, fts_spi_irq,
 					IRQF_ONESHOT, "stm-fts-spi", ts);
 	if (ret)
-		goto err_off;
+		return ret;
+
+	/* touch works without it */
+	ret = fts_spi_prox_init(ts);
+	if (ret)
+		dev_warn(dev, "no ear-detect proximity: %d\n", ret);
 
 	return 0;
-
-err_off:
-	regulator_bulk_disable(ARRAY_SIZE(ts->supplies), ts->supplies);
-	return ret;
 }
 
 static const struct of_device_id fts_spi_of_match[] = {
