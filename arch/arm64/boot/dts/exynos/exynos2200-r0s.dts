@@ -419,11 +419,40 @@
 				samsung,rtc;
 
 				regulators {
+					/*
+					 * The sensor hub's chips need these three: off,
+					 * as the bootloader leaves them, the hub finds
+					 * none of its sensors. Stock keeps them on (its
+					 * vdd_ldo22, 27, 29: always-on, no consumer).
+					 * Stock's initial modes (3, 3, 1) are left out:
+					 * the driver sets no mode, so all are plainly on.
+					 */
+					ldo22m: ldo22m {
+						regulator-name = "vdd_ldo22";
+						regulator-min-microvolt = <1600000>;
+						regulator-max-microvolt = <1900000>;
+						regulator-always-on;
+					};
+
+					ldo27m: ldo27m {
+						regulator-name = "vdd_ldo27";
+						regulator-min-microvolt = <1600000>;
+						regulator-max-microvolt = <1900000>;
+						regulator-always-on;
+					};
+
 					ldo28m: ldo28m {
 						regulator-name = "tsp_io";
 						regulator-min-microvolt = <1800000>;
 						regulator-max-microvolt = <1800000>;
 						regulator-boot-on;
+					};
+
+					ldo29m: ldo29m {
+						regulator-name = "vdd_ldo29";
+						regulator-min-microvolt = <1800000>;
+						regulator-max-microvolt = <1800000>;
+						regulator-always-on;
 					};
 				};
 			};
@@ -668,6 +697,41 @@
 };
 
 &{/soc@0} {
+	/*
+	 * The context hub (CHUB), a Cortex-M that owns the sensors, booted by
+	 * exynos2200-chub with Samsung's firmware from the phone's own vendor
+	 * partition. Stock's contexthub node, re-expressed: the mailbox, SRAM,
+	 * the dump GPRs, the two BAAW windows and the uPMU, then the alive MCT's
+	 * counter (stock's chub_mct_alive_base + chub_mct_frc_offset); the
+	 * BAAW values and the sensor positions are stock's.
+	 */
+	chub@14cc0000 {
+		compatible = "samsung,exynos2200-chub";
+		reg = <0x14cc0000 0x200>, <0x02800000 0x180000>, <0x148f0000 0x100>,
+		      <0x15530000 0xc0>, <0x15540000 0xc0>, <0x15560000 0x200>,
+		      <0x15890110 0x10>;
+		reg-names = "mailbox", "sram", "dumpgpr", "baaw_c_chub", "baaw_ld_chub", "upmu",
+			    "mct_alive";
+		interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 304 IRQ_TYPE_LEVEL_HIGH 0>;
+		interrupt-names = "mailbox", "wdt";
+		baaw,sizes = <4 1>;
+		baaw,values = <0x00 0x60000 0x100000 0x60000 0x00
+			       0x70 0x14e00 0x15200 0x14e00 0x80000003
+			       0x90 0x50000 0x50001 0x50000 0x80000003
+			       0xa0 0x40a60 0x40a70 0x15560 0x80000003
+			       0x80 0x50000 0x50001 0x10000 0x80000003>;
+		ssp-acc-position = <6>;
+		ssp-mag-position = <5>;
+		ssp-ap-type = <0>;
+		fcd-axis = <0>;
+		fcd-threshold = <0xfffffe0c>;
+		ssp-mag-array = [fa 54 88 f3 96 ec 01 e7 cf 34 60 ad ed e4 01 d7
+				 00 16 90 a1 c4 ff 26 b4 0f e7 2b];
+		fcd-array = [fa 54 88 f3 96 ec 01 e7 cf 34 60 ad ed e4 01 d7
+			     00 16 90 a1 c4 ff 26 b4 0f e7 2b];
+	};
+
 	apm_sram: sram@2060000 {
 		compatible = "mmio-sram";
 		reg = <0x2060000 0x50000>;
