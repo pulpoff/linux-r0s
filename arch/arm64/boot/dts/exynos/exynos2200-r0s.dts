@@ -156,6 +156,23 @@
 		};
 	};
 
+	/*
+	 * The motor's CS40L26A haptic driver. Samsung has it at 0x40 on I3C9 (i3c@11cd0000,
+	 * legacy I2C at 400 kHz, pins gpc9-0/gpc9-1); mainline has no Exynos I3C master, so the
+	 * two pins are bit-banged: SCL gpc9-0, SDA gpc9-1 (as found on the phone). No driver
+	 * binds the chip yet: userspace reaches it through /dev/i2c-N. Its reset line is kept
+	 * released by the hog on gpg0-0 below.
+	 */
+	i2c-haptic {
+		compatible = "i2c-gpio";
+		scl-gpios = <&gpc9 0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN | GPIO_PULL_UP)>;
+		sda-gpios = <&gpc9 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN | GPIO_PULL_UP)>;
+		i2c-gpio,delay-us = <20>;
+		i2c-gpio,timeout-ms = <100>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+
 	/* Samsung's battery data: 4.4 V float, 3150 mA fast charge, 3700 mAh (r0s = S22, SM-S901) */
 	battery: battery {
 		compatible = "simple-battery";
@@ -880,6 +897,20 @@
 		samsung,pin-function = <EXYNOS_PIN_FUNC_F>;
 		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
 		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV4>;
+	};
+};
+
+/*
+ * The CS40L26A's reset line (stock motor-rst, an output): released (high), the state S-Boot
+ * leaves it in and the one stock's probe ends in. The chip then runs its ROM firmware and
+ * drives nothing until told to.
+ */
+&gpg0 {
+	cs40l26-reset-hog {
+		gpio-hog;
+		gpios = <0 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "cs40l26-reset";
 	};
 };
 
