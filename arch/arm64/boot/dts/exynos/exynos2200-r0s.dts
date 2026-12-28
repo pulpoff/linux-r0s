@@ -944,17 +944,19 @@
 
 &usb_dwc3 {
 	/*
-	 * Forced peripheral for the first bring-up. b0s runs dr_mode="otg" with a
-	 * usb-role-switch driven by the max77705 Type-C PD firmware; until that
-	 * driver is up the role is undetermined and nothing enumerates. Pinning
-	 * dr_mode="peripheral" (no role-switch) makes dwc3 a gadget the moment it
-	 * probes, independent of the PMIC/Type-C stack. The eUSB2 link init already
-	 * force-sets BVALID/VBUSVALID in the PHY, so the gadget pulls up D+ and the
-	 * host enumerates on cable connect. maximum-speed caps it at USB2 (HS PHY
-	 * only). The port/endpoint below is kept only so the Type-C connector graph
-	 * still resolves; with no usb-role-switch, dwc3 ignores it.
+	 * Dual role, as b0s: a usb-role-switch that starts as a peripheral, so dwc3
+	 * is a gadget the moment it probes, as with the dr_mode="peripheral" of the
+	 * first bring-up, whether or not the Type-C driver is loaded. The eUSB2 link
+	 * init force-sets BVALID/VBUSVALID in the PHY, so the gadget pulls up D+ and
+	 * the host enumerates on cable connect. max77705_usbc (a module) switches
+	 * the role from the CCIC's data role through the port/endpoint below: host
+	 * with an OTG adapter, back to the default on detach. Without it the role
+	 * only changes from userspace (/sys/class/usb_role). maximum-speed caps it
+	 * at USB2 (HS PHY only), in both roles.
 	 */
-	dr_mode = "peripheral";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
 	maximum-speed = "high-speed";
 	phys = <&usb32drd 0>;
 	phy-names = "usb2-phy";
