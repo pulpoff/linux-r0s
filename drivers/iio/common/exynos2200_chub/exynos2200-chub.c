@@ -245,6 +245,7 @@
 #define HUB_DEBUG_DATA			0x03
 #define HUB_META_DATA			0x05
 #define HUB_GYRO_CAL			0x08
+#define HUB_MAG_CAL			0x09
 #define HUB_INIT_DONE			0x0a
 #define HUB_SCONTEXT_DATA		0x0c
 #define HUB_SENSOR_NAME			0x0d
@@ -960,6 +961,9 @@ static void chub_frame(struct chub *ch, const u8 *p, u32 len)
 			break;
 		case HUB_GYRO_CAL:
 			i += 12;
+			break;
+		case HUB_MAG_CAL:	/* nh ssp_data.c:582-586, factory/magnetometer.c:420-455 */
+			i += MAG_CAL_LEN;
 			break;
 		case HUB_SCONTEXT_DATA:
 			i += 72;
