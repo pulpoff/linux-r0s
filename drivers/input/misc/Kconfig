@@ -158,6 +158,19 @@ config INPUT_BMA150
 	  To compile this driver as a module, choose M here: the
 	  module will be called bma150.
 
+config INPUT_CS40L26_ROM
+	tristate "Cirrus Logic CS40L26 haptics, ROM effects only"
+	depends on I2C
+	select REGMAP_I2C
+	select INPUT_FF_MEMLESS
+	help
+	  Say Y here for the CS40L26 haptic driver of the Samsung Galaxy S22
+	  (r0s), played from the chip's ROM firmware: one ROM wavetable
+	  effect per force-feedback start, no RAM firmware.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called cs40l26-rom.
+
 config INPUT_CS40L50_VIBRA
 	tristate "CS40L50 Haptic Driver support"
 	depends on MFD_CS40L50_CORE
