@@ -123,9 +123,30 @@ static const struct nci_driver_ops nxp_nci_core_ops[] = {
 	},
 };
 
+/*
+ * Nothing to set up after CORE_INIT: the controller runs the firmware and the
+ * configuration in its own memory, which the phone's stock stack keeps. Say
+ * which, once per power-up, as stock's HAL reads them to compare with the
+ * image it carries: the manufacturer specific information of CORE_RESET_NTF
+ * (NCI 2.0) or CORE_INIT_RSP (1.x), in reply order hardware, ROM code and
+ * firmware major.minor on NXP's controllers (the Galaxy S22's SN220: NCI 2.0).
+ * One byte a field, so that no run of bytes looks like an identifier in a log.
+ */
+static int nxp_nci_post_setup(struct nci_dev *ndev)
+{
+	u32 info = ndev->manufact_specific_info;
+
+	nfc_info(&ndev->nfc_dev->dev,
+		 "NCI %u.%u, manufacturer %#04x, hw %#04x rom %#04x fw %02x.%02x\n",
+		 ndev->nci_ver >> 4, ndev->nci_ver & 0xf, ndev->manufact_id,
+		 info & 0xff, (info >> 8) & 0xff, (info >> 16) & 0xff, info >> 24);
+	return 0;
+}
+
 static const struct nci_ops nxp_nci_ops = {
 	.open = nxp_nci_open,
 	.close = nxp_nci_close,
+	.post_setup = nxp_nci_post_setup,
 	.send = nxp_nci_send,
 	.fw_download = nxp_nci_fw_download,
 	.core_ops = nxp_nci_core_ops,
