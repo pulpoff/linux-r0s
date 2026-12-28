@@ -35,9 +35,12 @@
  *   f  SRAM cleared, the image copied in (read from /run/vibeos-fw/sensorhub)
  *   g  HVC 0xc6000110 (verify, CHUB = s2mpu index 5), HVC 0xc6000111 (stage 2)
  *   h  IPC: the map in SRAM, the CIPC queues from the image's init map,
- *      dumpgpr control, the boot time
+ *      stock's status reset (boot mode in shared register 0; hub clock, cold
+ *      boot mode and log level in the boot arguments), dumpgpr control, the
+ *      boot time
  *   i  the hub CPU out of reset (PMU 0x3840 bit 0, wait 0x3844), HVC 0xc6000111
  *   j  ALIVE: AP_WAKE in shared register 3, mailbox interrupt 15, the answer
+ *      (none: the hub's registers and SRAM state are read out, as stock dumps)
  *   k  uPMU
  * then the SSP init stock's initialize_mcu sends (the parts that need no
  * EFS data). A failure after the domain is on stops the hub as stock's
@@ -53,6 +56,7 @@
 #include <linux/arm-smccc.h>
 #include <linux/bitfield.h>
 #include <linux/completion.h>
+#include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/hex.h>
 #include <linux/iio/buffer.h>
@@ -122,6 +126,7 @@
 #define IRQ_NUM_EVT_END			14
 #define IRQ_NUM_CHUB_LOG		14
 #define IRQ_NUM_CHUB_ALIVE		15
+#define SR_BOOT_MODE			0	/* IPC_VAL_HW_BOOTMODE, nh ipc_chub.h:111 */
 #define SR_CHUB_ALIVE			3	/* IPC_VAL_HW_AP_STATUS */
 #define AP_WAKE				0x1
 #define AP_SLEEP			0x2	/* ipc_chub.h:54-63; CONFIG_SHUB is off for s5e9925 */
@@ -130,6 +135,18 @@
 #define CHUB_REBOOT_REQ			0xff
 /* contexthub_alive_noirq: 100 x mdelay(1), nh chub.c:815-850 */
 #define PM_ALIVE_POLL_MS		100
+
+/* contexthub_status_reset (nh chub.h:467-485): what the hub reads when it starts */
+#define CHUB_OS_LOAD			1	/* chub->os_load, nh chub.c:182 */
+#define BOOTMODE_COLD			0x7733	/* nh ipc_chub.h:50 */
+#define CHUB_RT_LOG_DUMP_PRT		2	/* enum ipc_fw_loglevel, nh ipc_chub.h:239-243 */
+#define CHUB_CLK_BASE			393216000	/* nh s5e9925.h:15 */
+
+/* dumpgpr (nh chub_dbg.h:35-37), read as stock's chub_dbg_dump_gpr does (chub_dbg.c:90-110) */
+#define DUMPGPR_CTRL			0x0
+#define DUMPGPR_PCR			0x4
+#define DUMPGPR_GP0R			0x10
+#define DUMPGPR_NUM			16
 
 /* SRAM layout (nh ipc_chub.h, ipc_common.h) */
 #define SRAM_SIZE			0x180000
@@ -244,6 +261,15 @@ MODULE_PARM_DESC(fw_sha256, "the image's sha256 (hex); the boot refuses any othe
 static bool mct_boottime;
 module_param(mct_boottime, bool, 0444);
 MODULE_PARM_DESC(mct_boottime, "read the alive MCT for the boot time, as stock does (default: the kernel's boot time, stock's other branch)");
+
+/*
+ * The hub's clock for its boot arguments: stock passes clk_get_rate("chub_bus"), the node's
+ * <&clock DOUT_CLKALIVE_CHUBVTS_NOC> (dt:4681, dt-bindings/clock/s5e9925.h:22), whose source is
+ * RCO_400 at 393216000 Hz (cmucal-node.c:4826) = CHUB_CLK_BASE; #14's node has no clock.
+ */
+static uint chubclk = CHUB_CLK_BASE;
+module_param(chubclk, uint, 0444);
+MODULE_PARM_DESC(chubclk, "the hub clock in Hz written to its boot arguments (default 393216000, stock's CHUB_CLK_BASE)");
 
 static bool stop_on_fail = true;
 module_param(stop_on_fail, bool, 0444);
@@ -1182,6 +1208,13 @@ static int chub_load_fw(struct chub *ch, void **img, size_t *size)
 	ch->fw_ver = ba->fw_ver;
 	chub_note(ch, "image %s: %zd bytes, sha256 %*phN, ipc 0x%x-0x%x, fw_ver %u", path, n, 8, got,
 		  ch->ipc_start, ch->ipc_end, ch->fw_ver);
+	/* where the hub's PC can be: the image's own map, its first two vector words (SP, reset) */
+	chub_note(ch, "image map: bl 0x%x-0x%x, os 0x%x-0x%x, ram 0x%x-0x%x, dump 0x%x-0x%x",
+		  ba->bl_start, ba->bl_end, ba->code_start, ba->code_end,
+		  ba->ram_start, ba->ram_end, ba->dump_start, ba->dump_end);
+	chub_note(ch, "image: vectors %08x %08x; header chubclk %u bootmode %04x runtimelog %u",
+		  get_unaligned_le32(*img), get_unaligned_le32(*img + 4),
+		  ba->chubclk, ba->bootmode, ba->runtimelog);
 	return 0;
 bad:
 	vfree(*img);
@@ -1220,6 +1253,57 @@ static void chub_set_boottime(struct chub *ch)
 	chub_note(ch, "boot time: alive MCT %llu, gap %llu", mct, mct - tick);
 }
 
+/* the hub CPU's PC: stock's chub_dbg_dump_gpr enables the dump, then reads (chub_dbg.c:96-103) */
+static u32 chub_hub_pc(struct chub *ch)
+{
+	writel(1, ch->dumpgpr + DUMPGPR_CTRL);
+	return readl(ch->dumpgpr + DUMPGPR_PCR);
+}
+
+/*
+ * Reads only, while the domain is on: the hub's registers as stock's no-response handling dumps
+ * them first (contexthub_alive_check -> contexthub_handle_debug(CHUB_ERR_CHUB_NO_RESPONSE),
+ * nh chub_bootup.c:99-102; chub_dbg_dump_hw -> chub_dbg_dump_gpr, chub_dbg.c:550-560, 90-110),
+ * the shared registers, and what the hub writes into SRAM itself once it runs: its IPC map magic
+ * (ipc_set_map's CHUB_IPC branch, ipc_chub.c:426-437), the sensor map magic, the log ring.
+ */
+static void chub_dump_hub(struct chub *ch)
+{
+	void __iomem *m = ch->sram + ch->ipc_start;
+	char magic[17], smap[17];
+	u32 r[DUMPGPR_NUM];
+	int i;
+
+	writel(1, ch->dumpgpr + DUMPGPR_CTRL);
+	for (i = 0; i < DUMPGPR_NUM; i++)
+		r[i] = readl(ch->dumpgpr + DUMPGPR_GP0R + i * 4);
+	chub_note(ch, "hub gpr: r0 %08x r1 %08x r2 %08x r3 %08x r4 %08x r5 %08x r6 %08x r7 %08x",
+		  r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+	chub_note(ch, "hub gpr: r8 %08x r9 %08x r10 %08x r11 %08x r12 %08x sp %08x lr %08x r15 %08x",
+		  r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]);
+	chub_note(ch, "hub pc %08x", readl(ch->dumpgpr + DUMPGPR_PCR));
+	chub_note(ch, "ISSR0-3: %08x %08x %08x %08x; INTGR1 %08x INTMR1 %08x INTMSR1 %08x",
+		  readl(ch->mb + MB_ISSR(0)), readl(ch->mb + MB_ISSR(1)),
+		  readl(ch->mb + MB_ISSR(2)), readl(ch->mb + MB_ISSR(3)),
+		  readl(ch->mb + MB_INTGR1), readl(ch->mb + MB_INTMR1), readl(ch->mb + MB_INTMSR1));
+	memcpy_fromio(magic, m + offsetof(struct chub_ipc_map_area, magic), 16);
+	memcpy_fromio(smap, m + offsetof(struct chub_ipc_map_area, smap_magic), 16);
+	magic[16] = 0;
+	smap[16] = 0;
+	for (i = 0; i < 16; i++) {
+		if (magic[i] && !isprint(magic[i]))
+			magic[i] = '.';
+		if (smap[i] && !isprint(smap[i]))
+			smap[i] = '.';
+	}
+	chub_note(ch, "SRAM: ipc magic \"%s\", sensor map \"%s\", log eq %u dq %u loglevel %u",
+		  magic, smap, readl(m + LOG_OFF(eq)), readl(m + LOG_OFF(dq)),
+		  readb(m + LOG_OFF(loglevel)));
+	chub_note(ch, "SRAM: boot args chubclk %u, bootmode/runtimelog %08x",
+		  readl(ch->sram + FW_HEADER_OFFSET + offsetof(struct chub_bootargs, chubclk)),
+		  readl(ch->sram + FW_HEADER_OFFSET + offsetof(struct chub_bootargs, bootmode)));
+}
+
 static int chub_alive(struct chub *ch)
 {
 	int i;
@@ -1233,10 +1317,13 @@ static int chub_alive(struct chub *ch)
 			chub_note(ch, "ALIVE answered (try %d)", i + 1);
 			return 0;
 		}
+		chub_note(ch, "ALIVE try %d: no answer, hub pc %08x, INTSR1 %08x", i + 1,
+			  chub_hub_pc(ch), readl(ch->mb + MB_INTSR1));
 	}
 	chub_note(ch, "ALIVE: no answer in %d x %d ms; INTSR0 %08x INTMSR0 %08x INTSR1 %08x",
 		  CHUB_ALIVE_TRIES, CHUB_ALIVE_MS, readl(ch->mb + MB_INTSR0),
 		  readl(ch->mb + MB_INTMSR0), readl(ch->mb + MB_INTSR1));
+	chub_dump_hub(ch);
 	return -ETIMEDOUT;
 }
 
@@ -1553,7 +1640,23 @@ static int chub_boot_locked(struct chub *ch)
 	if (ret)
 		goto fail;
 	WRITE_ONCE(ch->ipc_ready, true);
-	writel(1, ch->dumpgpr);		/* IPC_HW_WRITE_DUMPGPR_CTRL, nh chub_bootup.c:495 */
+	/*
+	 * contexthub_status_reset (nh chub_bootup.c:487, chub.h:467-485), which C1 left out:
+	 * the boot mode in shared register 0 (ipc_write_hw_value(IPC_VAL_HW_BOOTMODE, os_load),
+	 * ipc_chub.c:266-267), and in the boot arguments the hub clock (ipc_set_chub_clk,
+	 * ipc_chub_ap.c:30-35), the cold boot mode and the runtime log level
+	 * (ipc_set_chub_bootmode, ipc_chub.c:131-137): two u16 in one aligned word.
+	 */
+	writel(CHUB_OS_LOAD, ch->mb + MB_ISSR(SR_BOOT_MODE));
+	writel(chubclk, ch->sram + FW_HEADER_OFFSET + offsetof(struct chub_bootargs, chubclk));
+	writel(BOOTMODE_COLD | CHUB_RT_LOG_DUMP_PRT << 16,
+	       ch->sram + FW_HEADER_OFFSET + offsetof(struct chub_bootargs, bootmode));
+	chub_note(ch, "h: status reset: ISSR0 %x; boot args chubclk %u, bootmode/runtimelog %08x",
+		  readl(ch->mb + MB_ISSR(SR_BOOT_MODE)),
+		  readl(ch->sram + FW_HEADER_OFFSET + offsetof(struct chub_bootargs, chubclk)),
+		  readl(ch->sram + FW_HEADER_OFFSET + offsetof(struct chub_bootargs, bootmode)));
+	chub_note(ch, "h: cipc magic %08x", readl(ch->sram + ch->ipc_start + CIPC_START_OFFSET));
+	writel(1, ch->dumpgpr + DUMPGPR_CTRL);	/* IPC_HW_WRITE_DUMPGPR_CTRL, chub_bootup.c:495 */
 	chub_set_boottime(ch);
 	vfree(img);
 	img = NULL;
