@@ -83,4 +83,16 @@ config EXYNOS2200_G3D_POWER
 	  Debugfs-driven power-on of the Exynos 2200 GPU block (PMU sequence
 	  and TZPC restore), for bringing up the Xclipse 920.
 
+config EXYNOS2200_SLEEP_GUARD
+	tristate "Exynos 2200 suspend-to-idle guard"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on PM_SLEEP && MFD_SYSCON
+	help
+	  For bringing up sleep on Exynos 2200 phones (Galaxy S22): while
+	  loaded, only suspend-to-idle is allowed; devices that cannot sleep
+	  yet (the UFS host, the watchdog, the HSI1 and VTS pin controllers)
+	  are kept out of system sleep; per-CPU timers panic if a suspend or
+	  resume step hangs; an optional timer wakes the system; power-domain
+	  states are logged around each transition.
+
 endif
