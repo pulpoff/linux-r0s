@@ -145,6 +145,7 @@
 
 #define CS40L26_RETRIES			100	/* CS40L26_DSP_TIMEOUT_COUNT */
 #define CS40L26_RETRY_US		1000	/* CS40L26_DSP_TIMEOUT_US_MIN */
+#define CS40L26_MIN_RESET_PULSE_US	1500	/* stock CS40L26_MIN_RESET_PULSE_WIDTH, cs40l26.h:904 */
 #define CS40L26_CONTROL_PORT_READY_US	6000
 #define CS40L26_STATE_ATTEMPTS		5
 #define CS40L26_SHUTDOWN_ATTEMPTS	10
@@ -240,6 +241,7 @@ static const struct {
 struct cs40l26 {
 	struct device *dev;
 	struct regmap *regmap;
+	struct gpio_desc *reset;	/* optional: none when instantiated by hand */
 	struct input_dev *input;
 	struct cs_dsp dsp;
 	struct cs_dsp_wseq wseq;
@@ -1603,10 +1605,9 @@ static const struct regmap_config cs40l26_regmap = {
 static int cs40l26_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
-	struct gpio_desc *reset;
 	struct cs40l26 *h;
-	unsigned int val;
-	int ret;
+	unsigned int val, id = 0;
+	int ret, i;
 
 	h = devm_kzalloc(dev, sizeof(*h), GFP_KERNEL);
 	if (!h)
@@ -1631,10 +1632,21 @@ static int cs40l26_probe(struct i2c_client *client)
 	if (IS_ERR(h->regmap))
 		return PTR_ERR(h->regmap);
 
-	/* Out of reset, where the stock probe leaves it; no pulse. */
-	reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
-	if (IS_ERR(reset))
-		return dev_err_probe(dev, PTR_ERR(reset), "reset gpio\n");
+	/*
+	 * Stock's probe (cs40l26.c:5926-5941): the reset line requested low, held
+	 * for the minimum pulse width, then high, then the control port's ready
+	 * delay (cs40l26.h:904-905). The chip keeps the RAM firmware through a
+	 * reboot that leaves its power on, and only this pulse brings back the
+	 * ROM that the boot below starts from. Without a reset line (a device
+	 * instantiated by hand) the chip is taken as it is.
+	 */
+	h->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(h->reset))
+		return dev_err_probe(dev, PTR_ERR(h->reset), "reset gpio\n");
+	if (h->reset) {
+		usleep_range(CS40L26_MIN_RESET_PULSE_US, CS40L26_MIN_RESET_PULSE_US + 100);
+		gpiod_set_value_cansleep(h->reset, 1);
+	}
 	usleep_range(CS40L26_CONTROL_PORT_READY_US, CS40L26_CONTROL_PORT_READY_US + 100);
 
 	ret = cs40l26_read(h, CS40L26_DEVID, &h->devid);
@@ -1662,19 +1674,26 @@ static int cs40l26_probe(struct i2c_client *client)
 				     val, CS40L26_BST_IPK_STOCK);
 
 	/*
-	 * The ROM's addresses below mean nothing once RAM firmware has been
-	 * loaded (by an earlier bind in this boot): only a reset clears it.
+	 * The ROM's addresses below mean nothing while RAM firmware runs. After
+	 * the reset pulse the ROM must be running (HALO state RUN) with its own
+	 * firmware ID; it is given up to 100 ms (stock's 100 tries, 1 ms apart).
 	 */
-	ret = cs40l26_read(h, CS40L26_XM_FW_ID, &val);
-	if (ret)
-		return ret;
-	dev_info(dev, "running firmware ID 0x%06x\n", val);
-	if (val == CS40L26_FW_ID)
-		return dev_err_probe(dev, -EBUSY, "RAM firmware 0x%x already loaded: reboot first\n", val);
-
-	ret = cs40l26_read(h, CS40L26_A1_DSP_HALO_STATE, &val);
-	if (ret)
-		return ret;
+	for (i = 0; i < CS40L26_RETRIES; i++) {
+		ret = cs40l26_read(h, CS40L26_XM_FW_ID, &id);
+		if (!ret)
+			ret = cs40l26_read(h, CS40L26_A1_DSP_HALO_STATE, &val);
+		if (ret)
+			return ret;
+		if (!h->reset || (id != CS40L26_FW_ID && val == CS40L26_DSP_HALO_STATE_RUN))
+			break;
+		usleep_range(CS40L26_RETRY_US, CS40L26_RETRY_US + 100);
+	}
+	dev_info(dev, "running firmware ID 0x%06x%s\n", id, h->reset ? " after the reset pulse" : "");
+	if (id == CS40L26_FW_ID)
+		return dev_err_probe(dev, -EBUSY, h->reset ?
+				     "RAM firmware 0x%x still running after the reset pulse\n" :
+				     "RAM firmware 0x%x running, and no reset line to bring back the ROM\n",
+				     id);
 	if (val != CS40L26_DSP_HALO_STATE_RUN)
 		return dev_err_probe(dev, -ENODEV, "ROM firmware not running (HALO state %u)\n", val);
 
@@ -1732,13 +1751,16 @@ static void cs40l26_remove(struct i2c_client *client)
 		cs40l26_write(h, CS40L26_DSP_VIRTUAL1_MBOX_1, CS40L26_MBOX_ALLOW_HIBER);
 	mutex_unlock(&h->lock);
 	/*
-	 * The firmware keeps running in the chip; only our state is freed (also
-	 * the algorithm regions of a download that failed half-way). No
-	 * cs_dsp_stop: it would send the firmware a shutdown event, which stock
-	 * never does.
+	 * Our state is freed (also the algorithm regions of a download that
+	 * failed half-way). No cs_dsp_stop: it would send the firmware a
+	 * shutdown event, which stock never does. Then the chip is held in
+	 * reset, as stock's remove does (cs40l26.c:6066); without a reset line
+	 * the firmware keeps running in it.
 	 */
 	cs_dsp_power_down(&h->dsp);
 	cs_dsp_remove(&h->dsp);
+	if (h->reset)
+		gpiod_set_value_cansleep(h->reset, 0);
 }
 
 static const struct i2c_device_id cs40l26_id[] = {
