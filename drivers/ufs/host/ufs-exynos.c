@@ -1830,6 +1830,14 @@ static int exynos_ufs_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
 
+	/*
+	 * A system sleep at level 0 with the host kept running (see
+	 * exynos_ufs_system_suspend()) lost nothing: no PHY, SMU or FMP restore.
+	 */
+	if ((ufs->opts & EXYNOS_UFS_OPT_KEEP_HOST_AT_LVL0) && pm_op == UFS_SYSTEM_PM &&
+	    ufshcd_is_link_active(hba))
+		return 0;
+
 	if (!ufshcd_is_link_active(hba))
 		phy_power_on(ufs->phy);
 
@@ -2306,6 +2314,13 @@ static int exynos2200_ufs_drv_init(struct exynos_ufs *ufs)
 {
 	u32 misc = hci_readl(ufs, HCI_MISC);
 
+	/*
+	 * System sleep at level 0 (device and link active) with the host kept
+	 * running: the deeper levels' SSU, Hibern8, PHY power-off and FMP
+	 * restore are untested here. Runtime PM keeps the core's default.
+	 */
+	ufs->hba->spm_lvl = UFS_PM_LVL_0;
+
 	/* Keep the M-PHY APB clock running: the vendor driver only ungates it around
 	 * each PMA access (pma_readl/pma_writel); a PMA access while it is stopped SErrors. */
 	hci_writel(ufs, misc & ~EXYNOS2200_MISC_MPHY_APBCLK_CAL, HCI_MISC);
@@ -2420,7 +2435,8 @@ static const struct exynos_ufs_drv_data exynos2200_ufs_drvs = {
 	.opts			= EXYNOS_UFS_OPT_SKIP_CONFIG_PHY_ATTR |
 				  EXYNOS_UFS_OPT_UFSPR_SECURE |
 				  EXYNOS_UFS_OPT_TIMER_TICK_SELECT |
-				  EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL,	/* vendor: auto HCI clk ctrl off */
+				  EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL |	/* vendor: auto HCI clk ctrl off */
+				  EXYNOS_UFS_OPT_KEEP_HOST_AT_LVL0,
 	.iocc_mask		= EXYNOS2200_SHARABLE,
 	.drv_init		= exynos2200_ufs_drv_init,
 	.pre_link		= exynos2200_ufs_pre_link,
@@ -2465,8 +2481,38 @@ static const struct of_device_id exynos_ufs_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, exynos_ufs_of_match);
 
+/*
+ * EXYNOS_UFS_OPT_KEEP_HOST_AT_LVL0: a system sleep at level 0 leaves the host
+ * alone. ufshcd_system_suspend() would disable its IRQ and stop its clocks
+ * under the live link (the device W-LUN keeps the device and link active at
+ * level 0), which a later access does not survive.
+ */
+static int exynos_ufs_system_suspend(struct device *dev)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
+
+	ufs->sleep_skipped = (ufs->opts & EXYNOS_UFS_OPT_KEEP_HOST_AT_LVL0) &&
+			     hba->spm_lvl == UFS_PM_LVL_0;
+	if (ufs->sleep_skipped)
+		return 0;
+	return ufshcd_system_suspend(dev);
+}
+
+static int exynos_ufs_system_resume(struct device *dev)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
+
+	if (ufs->sleep_skipped) {
+		ufs->sleep_skipped = false;
+		return 0;
+	}
+	return ufshcd_system_resume(dev);
+}
+
 static const struct dev_pm_ops exynos_ufs_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(ufshcd_system_suspend, ufshcd_system_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(exynos_ufs_system_suspend, exynos_ufs_system_resume)
 	SET_RUNTIME_PM_OPS(ufshcd_runtime_suspend, ufshcd_runtime_resume, NULL)
 	.prepare	 = ufshcd_suspend_prepare,
 	.complete	 = ufshcd_resume_complete,

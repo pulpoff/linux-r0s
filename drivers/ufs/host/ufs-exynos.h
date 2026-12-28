@@ -245,6 +245,8 @@ struct exynos_ufs {
 #define EXYNOS_UFS_OPT_SKIP_CONFIG_PHY_ATTR	BIT(5)
 #define EXYNOS_UFS_OPT_UFSPR_SECURE		BIT(6)
 #define EXYNOS_UFS_OPT_TIMER_TICK_SELECT	BIT(7)
+#define EXYNOS_UFS_OPT_KEEP_HOST_AT_LVL0	BIT(8)
+	bool sleep_skipped;	/* KEEP_HOST_AT_LVL0: the host's system suspend was skipped */
 };
 
 #define for_each_ufs_rx_lane(ufs, i) \
