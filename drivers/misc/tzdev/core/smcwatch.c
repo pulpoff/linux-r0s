@@ -51,23 +51,22 @@ static unsigned int tz_smcwatch_index(u32 fid)
 	return fid & 0xffff;
 }
 
+/* Both called with preemption off, around one SMC on this CPU. */
 void tz_smcwatch_enter(u32 fid)
 {
-	struct tz_smcwatch_cpu *w = get_cpu_ptr(&tz_smcwatch_cpu);
+	struct tz_smcwatch_cpu *w = this_cpu_ptr(&tz_smcwatch_cpu);
 
-	w->fid = fid;
+	WRITE_ONCE(w->fid, fid);
 	WRITE_ONCE(w->start_ns, ktime_get_mono_fast_ns() | 1);
 	smp_mb();	/* published before the CPU leaves for the secure world */
-	put_cpu_ptr(&tz_smcwatch_cpu);
 }
 
 void tz_smcwatch_exit(u32 fid, u32 ret)
 {
-	struct tz_smcwatch_cpu *w = get_cpu_ptr(&tz_smcwatch_cpu);
+	struct tz_smcwatch_cpu *w = this_cpu_ptr(&tz_smcwatch_cpu);
 	unsigned int i = tz_smcwatch_index(fid);
 
 	WRITE_ONCE(w->start_ns, 0);
-	put_cpu_ptr(&tz_smcwatch_cpu);
 
 	if (i == TZ_SMCWATCH_NR_FIDS) {
 		atomic_inc(&tz_smc_other);

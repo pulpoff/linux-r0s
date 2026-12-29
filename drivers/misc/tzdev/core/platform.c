@@ -17,6 +17,7 @@
 #include <linux/fs.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/preempt.h>
 
 #include "tzdev_internal.h"
 #include "core/log.h"
@@ -92,16 +93,24 @@ void tzdev_platform_unregister(void)
  * SMCCC client ID), SMC #0; x0-x3 come back. Samsung's asm left x7 as it
  * happened to be and did not mark x4-x17 as clobbered; arm_smccc_smc() is a
  * real function call, so the compiler saves what the callee may change.
+ *
+ * Preemption is off from the watch's entry to its exit, so its per-CPU
+ * record is the CPU the SMC runs on. Most callers have it off already (the
+ * aux channel's get_cpu_var(), the direct SCHEDULE's get_cpu()); the per-CPU
+ * workers and the init are only bound to their CPU. The secure world returns
+ * on a normal-world interrupt, and the scheduler can run right after.
  */
 int tzdev_platform_smc_call(struct tzdev_smc_data *data)
 {
 	struct arm_smccc_res res;
 	u32 fid = data->args[0] | TZDEV_SMC_MAGIC;
 
+	preempt_disable();
 	tz_smcwatch_enter(fid);
 	arm_smccc_smc(fid, data->args[1], data->args[2], data->args[3],
 		      data->args[4], data->args[5], data->args[6], 0, &res);
 	tz_smcwatch_exit(fid, (u32)res.a0);
+	preempt_enable();
 
 	data->args[0] = res.a0;
 	data->args[1] = res.a1;
