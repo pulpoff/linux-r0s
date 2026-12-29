@@ -238,6 +238,9 @@
 #define SSP_SET_GYRO_CAL		0xcd
 #define SSP_SET_ACCEL_CAL		0xce
 #define SSP_SET_MAG_STATIC_MATRIX	0xfd
+#define SSP_SET_PROX_CALL_MIN		0x58	/* nh ssp.h:278 */
+#define SSP_SET_PROX_CAL		0xcf	/* nh ssp.h:193 */
+#define SSP_PROX_THRESHOLD		0xf2	/* nh ssp.h:220 */
 #define MAG_MATRIX_LEN			27	/* dt ssp-mag-array, fcd-array */
 #define MAG_CAL_LEN			13	/* magnetometer.c CALIBRATION_MAX */
 
@@ -259,6 +262,7 @@
 #define SENSOR_GYRO			1
 #define SENSOR_MAG_UNCAL		2	/* its SCANNING bit gates the mag matrices */
 #define SENSOR_MAG			4	/* GEOMAGNETIC_SENSOR: hub-calibrated */
+#define SENSOR_PROX			7	/* PROXIMITY_SENSOR: wake-up, on change */
 #define SENSOR_LIGHT			9
 #define SENSOR_TYPES			53	/* SENSOR_MAX, sensor_list.h */
 
@@ -344,6 +348,14 @@ MODULE_PARM_DESC(acc_turned, "the hub's accelerometer is turned 180 degrees from
 static bool mag_turned;
 module_param(mag_turned, bool, 0444);
 MODULE_PARM_DESC(mag_turned, "the hub's magnetometer is turned 180 degrees from Android's axes: turn it back for the heading");
+
+/*
+ * The hub's proximity sensor as IIO chub-prox, and stock's proximity messages at the hub's boot (nh
+ * ssp_dev.c:318, 338; ssp_debug.c:119). Off: the hub is booted exactly as before.
+ */
+static bool prox;
+module_param(prox, bool, 0444);
+MODULE_PARM_DESC(prox, "the hub's proximity sensor as IIO chub-prox, with stock's proximity messages at the hub's boot");
 
 /* ----------------------------------------------------------------- SRAM structures */
 
@@ -439,14 +451,15 @@ static const char * const chub_state_name[] = {
 	"off", "booting", "running", "stopped", "failed",
 };
 
-enum { CHUB_ACC, CHUB_GYRO, CHUB_MAG, CHUB_LIGHT, CHUB_NSENS };
+enum { CHUB_ACC, CHUB_GYRO, CHUB_MAG, CHUB_LIGHT, CHUB_PROX, CHUB_NSENS };
 
-/* hub sensor type and report period of each: the light reports on change */
+/* hub sensor type and report period of each: the light and the proximity report on change */
 static const struct { u8 type; u16 delay_ms; } chub_sens_info[CHUB_NSENS] = {
 	[CHUB_ACC] = { SENSOR_ACCEL, 100 },
 	[CHUB_GYRO] = { SENSOR_GYRO, 100 },
 	[CHUB_MAG] = { SENSOR_MAG, 100 },
 	[CHUB_LIGHT] = { SENSOR_LIGHT, 200 },
+	[CHUB_PROX] = { SENSOR_PROX, 200 },
 };
 
 struct chub;
@@ -491,6 +504,10 @@ struct chub {
 	struct delayed_work cal_work;	/* the rate-limited S22_CHUB_CAL=new uevent */
 	unsigned long cal_next;		/* jiffies: no event before this */
 	u32 cal_events;
+	/* the hub's proximity reports: CALL_MIN logged, CAL_DONE counted; never saved */
+	s32 prox_call_min;
+	u32 prox_cal_done;
+	u32 prox_reports;		/* type 7 samples since the hub's boot, rx_lock */
 
 	struct mutex lock;		/* boot, stop, state */
 	struct mutex io_lock;		/* one SSP transfer at a time */
@@ -909,6 +926,8 @@ static void chub_sample(struct chub *ch, u8 type, const u8 *d)
 			spin_lock_irqsave(&ch->rx_lock, flags);
 			memcpy(s->data, d, min_t(u32, chub_data_len[type], sizeof(s->data)));
 			s->have_sample = true;
+			if (i == CHUB_PROX)
+				ch->prox_reports++;
 			if (i == CHUB_MAG && READ_ONCE(ch->compass_on) &&
 			    ch->sens[CHUB_ACC].have_sample) {
 				chub_compute_heading(ch);
@@ -1026,10 +1045,16 @@ static void chub_frame(struct chub *ch, const u8 *p, u32 len)
 		case HUB_SCONTEXT_DATA:
 			i += 72;
 			break;
-		case HUB_PROX_CAL_DONE:
+		case HUB_PROX_CAL_DONE:	/* nh ssp_data.c:606-609: stock's EFS save, not here */
+			if (i + 8 > len)
+				goto bad;
+			WRITE_ONCE(ch->prox_cal_done, ch->prox_cal_done + 1);
 			i += 8;
 			break;
-		case HUB_PROX_CALL_MIN:
+		case HUB_PROX_CALL_MIN:	/* nh ssp_data.c:614-617: stock's, for its next init */
+			if (i + 4 > len)
+				goto bad;
+			WRITE_ONCE(ch->prox_call_min, (s32)get_unaligned_le32(p + i));
 			i += 4;
 			break;
 		case HUB_SENSOR_NAME:
@@ -1706,6 +1731,7 @@ static int chub_ssp_init(struct chub *ch)
 	u8 fcd[5];
 	u8 info[2] = { ch->ap_type, 0 };
 	u8 panel[12] = { 0 }, lcd_type = 0, acc[6], gyro[12];
+	static const u8 prox_zero[8];
 	int ret, i;
 
 	/* initialize_mcu (nh ssp_dev.c:261-357), the steps that need no EFS data */
@@ -1762,6 +1788,13 @@ static int chub_ssp_init(struct chub *ch)
 	if (light_cal && cal && ch->light_cal_ok)
 		chub_ssp_send(ch, "light cal", SSP_SET_LIGHT_CAL, ch->light_cal_data,
 			      sizeof(ch->light_cal_data));
+	/*
+	 * set_prox_cal_to_ssp (nh ssp_dev.c:318, factory/proximity.c:583-610): int[2] from EFS
+	 * gyro_cal_data offset 33, zeros when it cannot be read (proximity.c:297-313), as here;
+	 * only with the sensor listed
+	 */
+	if (prox && (ch->scanning & BIT_ULL(SENSOR_PROX)))
+		chub_ssp_send(ch, "prox cal", SSP_SET_PROX_CAL, prox_zero, 8);
 
 	memset(b, 0, sizeof(b));
 	if (!ssp_read(ch, SSP_FW_REV, b, 4))
@@ -1773,6 +1806,11 @@ static int chub_ssp_init(struct chub *ch)
 
 	/* send_panel_information (nh ssp_dev.c:328, 484-507): zeros until a panel event */
 	chub_ssp_send(ch, "panel information", SSP_PANEL_INFORMATION, panel, sizeof(panel));
+	/* set_prox_call_min_to_ssp (nh ssp_dev.c:338, ssp_i2c.c:750-768): -1 (ssp_dev.c:768) */
+	if (prox) {
+		put_unaligned_le32((u32)-1, b);
+		chub_ssp_send(ch, "prox call min", SSP_SET_PROX_CALL_MIN, b, 4);
+	}
 
 	/* sync_sensor_state (nh ssp_debug.c:79-93): gyro, then accel; each only if present */
 	if (cal && (ch->scanning & BIT_ULL(SENSOR_GYRO))) {
@@ -1785,6 +1823,13 @@ static int chub_ssp_init(struct chub *ch)
 			put_unaligned_le16((s16)ch->acc_cal[i], acc + 2 * i);
 		chub_ssp_send(ch, "accel cal", SSP_SET_ACCEL_CAL, acc, sizeof(acc));
 	}
+	/*
+	 * set_proximity_threshold (nh ssp_debug.c:119, ssp_i2c.c:405-440): hi and lo, big-endian.
+	 * The r0s has CONFIG_SENSORS_SSP_PROX_FACTORYCAL off, so stock's thresholds are the
+	 * kzalloc'd zeros
+	 */
+	if (prox && (ch->scanning & BIT_ULL(SENSOR_PROX)))
+		chub_ssp_send(ch, "prox threshold", SSP_PROX_THRESHOLD, prox_zero, 4);
 	if (ap_wakeup) {
 		ssp_write(ch, SSP_AP_STATUS_WAKEUP, NULL, 0);
 		ssp_write(ch, SSP_AP_STATUS_SCONTEXT_WAKEUP, NULL, 0);
@@ -2020,6 +2065,14 @@ static int chub_sensor_set(struct chub_sensor *s, bool on)
 	u8 b[10] = { s->type };
 	int ret;
 
+	/* the proximity's thresholds before its ADD (nh ssp_sysfs.c:119-125): zeros, as at boot */
+	if (on && s->type == SENSOR_PROX) {
+		static const u8 thresholds[4];
+
+		ret = ssp_write(s->ch, SSP_PROX_THRESHOLD, thresholds, sizeof(thresholds));
+		if (ret)
+			return ret;
+	}
 	/* enable_sensor / ADD_SENSOR (nh ssp_sysfs.c:138-143): delay ms, batch latency 0, options 0 */
 	put_unaligned_le32(s->delay_ms, b + 1);
 	ret = ssp_write(s->ch, on ? SSP_SENSOR_ADD : SSP_SENSOR_REMOVE, b, on ? 10 : 5);
@@ -2058,6 +2111,11 @@ static int chub_get_sample(struct chub_sensor *s, u8 *out)
 	mutex_unlock(&ch->lock);
 	if (ret)
 		return ret;
+	/* the proximity reads far until the hub's first report: never dark on no value */
+	if (s->type == SENSOR_PROX && !READ_ONCE(s->have_sample)) {
+		memset(out, 0, sizeof(s->data));
+		return 0;
+	}
 	if (!wait_event_timeout(s->wait, READ_ONCE(s->have_sample),
 				msecs_to_jiffies(max_t(u32, CHUB_FIRST_SAMPLE_MS, 2 * s->delay_ms))))
 		return -EAGAIN;
@@ -2111,6 +2169,26 @@ static const struct iio_chan_spec chub_light_channels[] = {
 	CHUB_INTENSITY(GREEN, 12),
 	CHUB_INTENSITY(BLUE, 16),
 	CHUB_INTENSITY(CLEAR, 20),
+};
+
+/*
+ * proximity_sensor (nh ssp.h:474-479, sensor_list.h:110): u8 detect, u16 adc, u32 light,
+ * u32 light_diff. The hub decides near itself: in_proximity_raw is 1 near, 0 far
+ * (iio-sensor-proxy's PROXIMITY_NEAR_LEVEL 0.5, as the S10 family's bcm4775-prox); the raw count
+ * is a second channel.
+ */
+static const struct iio_chan_spec chub_prox_channels[] = {
+	{
+		.type = IIO_PROXIMITY,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+	},
+	{
+		.type = IIO_PROXIMITY,
+		.indexed = 1,
+		.channel = 1,
+		.extend_name = "adc",
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+	},
 };
 
 /* the heading for iio-sensor-proxy's iio-buffer-compass (shub:1903-1918) */
@@ -2198,6 +2276,12 @@ static int chub_read_raw(struct iio_dev *indio, struct iio_chan_spec const *chan
 			break;
 		case IIO_INTENSITY:
 			*val = min_t(u32, get_unaligned_le32(d + chan->address), INT_MAX);
+			break;
+		case IIO_PROXIMITY:
+			if (chan->channel)
+				*val = get_unaligned_le16(d + 1);
+			else
+				*val = d[0] == 1;
 			break;
 		default:
 			return -EINVAL;
@@ -2357,6 +2441,12 @@ static int chub_register_iio(struct chub *ch)
 			      ARRAY_SIZE(chub_light_channels));
 	if (ret)
 		chub_note(ch, "no light sensor: %d", ret);
+	if (prox) {
+		ret = chub_add_sensor(ch, CHUB_PROX, "chub-prox", chub_prox_channels,
+				      ARRAY_SIZE(chub_prox_channels));
+		if (ret)
+			chub_note(ch, "no proximity sensor: %d", ret);
+	}
 	return ch->sens[CHUB_ACC].indio ? 0 : -ENODEV;
 }
 
@@ -2586,12 +2676,14 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
 	n += sysfs_emit_at(buf, n, "compass %s heading %d accuracy %u\n"
 			   "pm sleeps %u wakes %u last_alive_ms %d asleep %d irq_wake %d\n"
 			   "cal %d light_cal %d acc_turned %d mag_turned %d\n"
-			   "learned gyro %u mag %u events %u\n",
+			   "learned gyro %u mag %u events %u\n"
+			   "prox %d call_min %d cal_done %u reports %u\n",
 			   READ_ONCE(ch->compass_on) ? "on" : "off", READ_ONCE(ch->heading),
 			   READ_ONCE(ch->mag_accuracy), ch->pm_sleeps, ch->pm_wakes, ch->pm_alive_ms,
 			   ch->pm_asleep, irq_wake, cal, light_cal, acc_turned, mag_turned,
 			   READ_ONCE(ch->rt_gyro_n), READ_ONCE(ch->rt_mag_n),
-			   READ_ONCE(ch->cal_events));
+			   READ_ONCE(ch->cal_events), prox, READ_ONCE(ch->prox_call_min),
+			   READ_ONCE(ch->prox_cal_done), READ_ONCE(ch->prox_reports));
 	n += sysfs_emit_at(buf, n, "%s", ch->log);
 	mutex_unlock(&ch->lock);
 	return n;
@@ -2756,6 +2848,7 @@ static int chub_probe(struct platform_device *pdev)
 	INIT_WORK(&ch->stop_work, chub_stop_work);
 	INIT_WORK(&ch->log_work, chub_log_work);
 	INIT_DELAYED_WORK(&ch->cal_work, chub_cal_work);
+	ch->prox_call_min = -1;		/* stock's "none" (nh ssp_dev.c:768) */
 	ch->rxbuf = devm_kmalloc(dev, 4096, GFP_KERNEL);
 	if (!ch->rxbuf)
 		return -ENOMEM;
