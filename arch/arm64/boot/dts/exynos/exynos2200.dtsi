@@ -271,7 +271,7 @@
 		};
 
 		watchdog_cl0: watchdog@10050000 {
-			compatible = "samsung,exynos2200-wdt", "samsung,exynos850-wdt";
+			compatible = "samsung,exynos2200-wdt";
 			reg = <0x10050000 0x100>;
 			interrupts = <GIC_SPI 941 IRQ_TYPE_LEVEL_HIGH 0>;
 			clocks = <&xtcxo>, <&xtcxo>;
