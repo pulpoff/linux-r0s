@@ -88,6 +88,22 @@
 #define EXYNOS990_CLUSTER2_NONCPU_INT_EN	0x1644
 #define EXYNOS990_CLUSTER2_WDTRESET_BIT		23
 
+/*
+ * Exynos2200 (s5e9925): the values Samsung's own driver uses for its
+ * "samsung,s5e9925-v1-wdt" (cluster 0) and "samsung,s5e9925-v2-wdt"
+ * (cluster 2) watchdogs. The second watchdog belongs to cluster 2, as on
+ * Exynos990. Samsung writes no NONCPU_OUT counter-enable bit on this SoC.
+ */
+#define EXYNOS2200_CLUSTER0_NONCPU_INT_EN	0x1244
+#define EXYNOS2200_CLUSTER2_NONCPU_INT_EN	0x1744
+#define EXYNOS2200_CLUSTER0_WDTRESET_BIT	24
+#define EXYNOS2200_CLUSTER2_WDTRESET_BIT	25
+
+/* PMU set/clear aliases for the PMU_ALIVE registers (offsets 0 - 0x3fff) */
+#define EXYNOS_PMU_ALIVE_MAX			0x3fff
+#define EXYNOS_PMU_ATOMIC_CLR			0x8000
+#define EXYNOS_PMU_ATOMIC_SET			0xc000
+
 /**
  * DOC: Quirk flags for different Samsung watchdog IP-cores
  *
@@ -129,6 +145,12 @@
  * %QUIRK_HAS_32BIT_CNT: WTDAT and WTCNT are 32-bit registers. With these
  * 32-bit registers, larger values will be set, which means that larger timeouts
  * value can be set.
+ *
+ * %QUIRK_HAS_PMU_ATOMIC_BITS: the PMU has set/clear aliases for its PMU_ALIVE
+ * registers: writing a bit number to (offset | 0xc000) sets that bit, and
+ * writing it to (offset | 0x8000) clears it. The PMU is shared with other
+ * masters (the APM), so the reset mask bit is changed through these aliases
+ * instead of a read-modify-write, as the vendor kernel does.
  */
 #define QUIRK_HAS_WTCLRINT_REG			BIT(0)
 #define QUIRK_HAS_PMU_MASK_RESET		BIT(1)
@@ -137,6 +159,7 @@
 #define QUIRK_HAS_PMU_CNT_EN			BIT(4)
 #define QUIRK_HAS_DBGACK_BIT			BIT(5)
 #define QUIRK_HAS_32BIT_CNT			BIT(6)
+#define QUIRK_HAS_PMU_ATOMIC_BITS		BIT(7)
 
 /* These quirks require that we have a PMU register map */
 #define QUIRKS_HAVE_PMUREG \
@@ -292,6 +315,33 @@ static const struct s3c2410_wdt_variant drv_data_exynos990_cl2 = {
 		  QUIRK_HAS_DBGACK_BIT,
 };
 
+/*
+ * No QUIRK_HAS_PMU_CNT_EN: the vendor driver sets no NONCPU_OUT bit on this
+ * SoC, and CLUSTER0_NONCPU_OUT bit 7 (the Exynos850 counter enable) is not
+ * known to mean the same thing here. The counter runs without it.
+ */
+static const struct s3c2410_wdt_variant drv_data_exynos2200_cl0 = {
+	.mask_reset_reg = EXYNOS2200_CLUSTER0_NONCPU_INT_EN,
+	.mask_bit = 2,
+	.mask_reset_inv = true,
+	.rst_stat_reg = EXYNOS5_RST_STAT_REG_OFFSET,
+	.rst_stat_bit = EXYNOS2200_CLUSTER0_WDTRESET_BIT,
+	.quirks = QUIRK_HAS_WTCLRINT_REG | QUIRK_HAS_PMU_MASK_RESET |
+		  QUIRK_HAS_PMU_RST_STAT | QUIRK_HAS_DBGACK_BIT |
+		  QUIRK_HAS_PMU_ATOMIC_BITS,
+};
+
+static const struct s3c2410_wdt_variant drv_data_exynos2200_cl2 = {
+	.mask_reset_reg = EXYNOS2200_CLUSTER2_NONCPU_INT_EN,
+	.mask_bit = 3,
+	.mask_reset_inv = true,
+	.rst_stat_reg = EXYNOS5_RST_STAT_REG_OFFSET,
+	.rst_stat_bit = EXYNOS2200_CLUSTER2_WDTRESET_BIT,
+	.quirks = QUIRK_HAS_WTCLRINT_REG | QUIRK_HAS_PMU_MASK_RESET |
+		  QUIRK_HAS_PMU_RST_STAT | QUIRK_HAS_DBGACK_BIT |
+		  QUIRK_HAS_PMU_ATOMIC_BITS,
+};
+
 static const struct s3c2410_wdt_variant drv_data_exynosautov9_cl0 = {
 	.mask_reset_reg = EXYNOS850_CLUSTER0_NONCPU_INT_EN,
 	.mask_bit = 2,
@@ -383,6 +433,8 @@ static const struct of_device_id s3c2410_wdt_match[] = {
 	  .data = &drv_data_exynos7 },
 	{ .compatible = "samsung,exynos850-wdt",
 	  .data = &drv_data_exynos850_cl0 },
+	{ .compatible = "samsung,exynos2200-wdt",
+	  .data = &drv_data_exynos2200_cl0 },
 	{ .compatible = "samsung,exynos990-wdt",
 	  .data = &drv_data_exynos990_cl0 },
 	{ .compatible = "samsung,exynosautov9-wdt",
@@ -427,6 +479,32 @@ static int s3c2410wdt_disable_wdt_reset(struct s3c2410_wdt *wdt, bool mask)
 	return ret;
 }
 
+static int s3c2410wdt_pmu_atomic_bit(struct s3c2410_wdt *wdt, u32 reg,
+				     u32 bit, bool set)
+{
+	u32 alias = reg | (set ? EXYNOS_PMU_ATOMIC_SET : EXYNOS_PMU_ATOMIC_CLR);
+	u32 readback;
+	int ret;
+
+	if (reg > EXYNOS_PMU_ALIVE_MAX)
+		return -EINVAL;
+
+	ret = regmap_write(wdt->pmureg, alias, bit);
+	if (ret < 0)
+		return ret;
+
+	/* Read the register itself, never the alias */
+	ret = regmap_read(wdt->pmureg, reg, &readback);
+	if (ret < 0)
+		return ret;
+
+	if (!!(readback & BIT(bit)) != set)
+		dev_warn(wdt->dev, "PMU %#x bit %u did not %s (%#x)\n",
+			 reg, bit, set ? "set" : "clear", readback);
+
+	return 0;
+}
+
 static int s3c2410wdt_mask_wdt_reset(struct s3c2410_wdt *wdt, bool mask)
 {
 	const u32 mask_val = BIT(wdt->drv_data->mask_bit);
@@ -434,8 +512,14 @@ static int s3c2410wdt_mask_wdt_reset(struct s3c2410_wdt *wdt, bool mask)
 	const u32 val = (mask ^ val_inv) ? mask_val : 0;
 	int ret;
 
-	ret = regmap_update_bits(wdt->pmureg, wdt->drv_data->mask_reset_reg,
-				 mask_val, val);
+	if (wdt->drv_data->quirks & QUIRK_HAS_PMU_ATOMIC_BITS)
+		ret = s3c2410wdt_pmu_atomic_bit(wdt,
+						wdt->drv_data->mask_reset_reg,
+						wdt->drv_data->mask_bit, !!val);
+	else
+		ret = regmap_update_bits(wdt->pmureg,
+					 wdt->drv_data->mask_reset_reg,
+					 mask_val, val);
 	if (ret < 0)
 		dev_err(wdt->dev, "failed to update reg(%d)\n", ret);
 
@@ -705,6 +789,7 @@ s3c2410_get_wdt_drv_data(struct platform_device *pdev, struct s3c2410_wdt *wdt)
 
 	/* Choose Exynos850/ExynosAutov9 driver data w.r.t. cluster index */
 	if (variant == &drv_data_exynos850_cl0 ||
+	    variant == &drv_data_exynos2200_cl0 ||
 	    variant == &drv_data_exynosautov9_cl0 ||
 	    variant == &drv_data_gs101_cl0 ||
 	    variant == &drv_data_exynosautov920_cl0 ||
@@ -729,10 +814,15 @@ s3c2410_get_wdt_drv_data(struct platform_device *pdev, struct s3c2410_wdt *wdt)
 				variant = &drv_data_gs101_cl1;
 			else if (variant == &drv_data_exynosautov920_cl0)
 				variant = &drv_data_exynosautov920_cl1;
+			else if (variant == &drv_data_exynos2200_cl0)
+				return dev_err_probe(dev, -EINVAL,
+						     "wrong cluster index: %u\n", index);
 			break;
 		case 2:
 			if (variant == &drv_data_exynos990_cl0)
 				variant = &drv_data_exynos990_cl2;
+			else if (variant == &drv_data_exynos2200_cl0)
+				variant = &drv_data_exynos2200_cl2;
 			break;
 		default:
 			return dev_err_probe(dev, -EINVAL, "wrong cluster index: %u\n", index);
