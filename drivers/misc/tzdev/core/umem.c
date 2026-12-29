@@ -25,6 +25,7 @@
 #include "core/log.h"
 #include "core/mem.h"
 #include "core/notifier.h"
+#include "core/umem.h"
 #include "core/subsystem.h"
 #include "debug/pmf.h"
 
@@ -130,8 +131,8 @@ static int tzdev_mem_op_mmap(struct file *filp, struct vm_area_struct *vma)
 		goto out;
 	}
 
-	vma->vm_flags |= VM_DONTCOPY | VM_DONTEXPAND;
-	vma->vm_flags &= ~VM_MAYEXEC;
+	vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND);
+	vm_flags_clear(vma, VM_MAYEXEC);
 
 	BUG_ON(tzdev_mem_find(priv->id, &mem));
 

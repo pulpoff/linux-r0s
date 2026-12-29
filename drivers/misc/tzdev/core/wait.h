@@ -14,61 +14,26 @@
 #ifndef __TZ_WAIT_H__
 #define __TZ_WAIT_H__
 
-#include <linux/freezer.h>
-#include <linux/version.h>
+#include <linux/sched/signal.h>
 #include <linux/wait.h>
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 10, 0)
-#include <linux/sched.h>
-#else
-#include <linux/sched/signal.h>
-#endif
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(3, 13, 0)
-#define __wait_event_uninterruptible_freezable(wq_head, condition)		\
-do {										\
-	DEFINE_WAIT(__wait);							\
-										\
-	for (;;) {								\
-		prepare_to_wait(&wq_head, &__wait, TASK_UNINTERRUPTIBLE);	\
-		if (condition)							\
-			break;							\
-		freezable_schedule();						\
-	}									\
-	finish_wait(&wq_head, &__wait);						\
-} while (0)
-
-#define wait_event_uninterruptible_freezable_nested(wq_head, condition)		\
-do {										\
-	if (condition)								\
-		break;								\
-	__wait_event_uninterruptible_freezable(wq_head, condition);		\
-} while (0)
-
-#define wait_event_interruptible_nested(wq, condition)				\
-	wait_event_interruptible(wq, condition)
-#elif LINUX_VERSION_CODE < KERNEL_VERSION(3, 19, 0)
-#define wait_event_uninterruptible_freezable_nested(wq_head, condition)		\
-do {										\
-	might_sleep();								\
-	if (condition)								\
-		break;								\
-	__wait_event(wq_head, condition, TASK_UNINTERRUPTIBLE, 0, 0,		\
-			freezable_schedule);					\
-} while (0)
-
-#define wait_event_interruptible_nested(wq, condition)				\
-	wait_event_interruptible(wq, condition)
-#else
+/*
+ * Port to Linux 7.3. Samsung's "uninterruptible freezable" wait slept in
+ * TASK_UNINTERRUPTIBLE between freezer_do_not_count() and freezer_count(),
+ * which no longer exist. Kernel sockets (ree_time's, the kernel TEE client's)
+ * wait here for as long as the secure world is quiet, which is forever when
+ * nothing uses them; in TASK_UNINTERRUPTIBLE that is a hung task, and the
+ * S22 kernel panics on one after 240 s (BOOTPARAM_HUNG_TASK_PANIC). TASK_IDLE
+ * is the same uninterruptible sleep without the hung-task check and without
+ * counting in the load average. The waiters here are kernel threads, which
+ * the freezer skips anyway.
+ */
 #define wait_event_uninterruptible_freezable_nested(wq, condition)		\
 ({										\
 	DEFINE_WAIT_FUNC(wait, woken_wake_function);				\
 	add_wait_queue(&wq, &wait);						\
-	freezer_do_not_count();							\
 	while (!(condition))							\
-		wait_woken(&wait, TASK_UNINTERRUPTIBLE,				\
-			MAX_SCHEDULE_TIMEOUT);					\
-	freezer_count();							\
+		wait_woken(&wait, TASK_IDLE, MAX_SCHEDULE_TIMEOUT);		\
 	remove_wait_queue(&wq, &wait);						\
 })
 
@@ -88,6 +53,5 @@ do {										\
 	remove_wait_queue(&wq, &wait);						\
 	__ret;									\
 })
-#endif
 
 #endif /* __TZ_WAIT_H__ */

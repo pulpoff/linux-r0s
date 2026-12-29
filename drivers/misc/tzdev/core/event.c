@@ -12,7 +12,7 @@
  */
 
 #include <linux/kernel.h>
-#include <asm/atomic.h>
+#include <linux/atomic.h>
 
 #include "core/event.h"
 #include "core/sysdep.h"

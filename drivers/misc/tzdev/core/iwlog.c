@@ -228,7 +228,8 @@ static int tz_iwlog_kthread_handler(void *data)
 			continue;
 		}
 #endif
-		wait_event(tz_iwlog_wq,
+		/* Port: wait_event_idle, not wait_event: see core/wait.h */
+		wait_event_idle(tz_iwlog_wq,
 				atomic_xchg(&tz_iwlog_request, TZ_IWLOG_WAIT) == TZ_IWLOG_BUSY ||
 				kthread_should_stop());
 		tz_iwlog_read_buffers();

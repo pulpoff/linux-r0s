@@ -11,54 +11,49 @@
  * GNU General Public License for more details.
  */
 
+/*
+ * Port: stock registers a transition notifier with Samsung's exynos-acme
+ * cpufreq driver, which mainline does not have. A mainline transition notifier
+ * would turn off schedutil's fast frequency switching on every CPU, so this
+ * port only fills the iwservice channel's cpu_freq[] once, when tzdev is up,
+ * with each CPU's frequency at that moment (cpufreq_quick_get(), in kHz like
+ * stock's freqs->new). What TEEGRIS uses these numbers for is not known.
+ */
 #include <linux/cpufreq.h>
-#include <linux/module.h>
+#include <linux/cpumask.h>
 #include <linux/notifier.h>
-#include <soc/samsung/exynos-acme.h>
+
 #include "core/iwservice.h"
 #include "core/log.h"
+#include "core/notifier.h"
 #include "core/subsystem.h"
+#include "extensions/cpufreq_trans.h"
 
-static void cpufreq_trans_postchange_action(struct cpufreq_freqs *freqs)
+static int cpufreq_trans_fill(struct notifier_block *nb, unsigned long event, void *data)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0)
 	unsigned int cpu;
 
-	log_info(tzdev_cpufreq, "post-transition: cpumask %*pb, old %u, new %u\n",
-			cpumask_pr_args(freqs->policy->cpus), freqs->old, freqs->new);
+	(void)nb;
+	(void)event;
+	(void)data;
 
-	for_each_cpu(cpu, freqs->policy->cpus)
-		tz_iwservice_set_cpu_freq(cpu, freqs->new);
-#else
-	log_info(tzdev_cpufreq, "post-transition: cpu %u old %u, new %u\n",
-			freqs->cpu, freqs->old, freqs->new);
-	tz_iwservice_set_cpu_freq(freqs->cpu, freqs->new);
-#endif
-}
+	for_each_possible_cpu(cpu) {
+		unsigned int khz = cpufreq_quick_get(cpu);
 
-static int cpufreq_trans_callback(struct notifier_block *nb,
-				unsigned long event, void *data)
-{
-	struct cpufreq_freqs *freqs = data;
-
-	log_info(tzdev_cpufreq, "transition callback event %lu\n", event);
-	switch (event) {
-	case CPUFREQ_POSTCHANGE:
-		cpufreq_trans_postchange_action(freqs);
-		break;
+		tz_iwservice_set_cpu_freq(cpu, khz);
+		log_info(tzdev_cpufreq, "cpu %u at %u kHz\n", cpu, khz);
 	}
 
-	return NOTIFY_OK;
+	return NOTIFY_DONE;
 }
 
-static struct notifier_block cpufreq_trans_notifier = {
-	.notifier_call = cpufreq_trans_callback,
+static struct notifier_block cpufreq_trans_init_notifier = {
+	.notifier_call = cpufreq_trans_fill,
 };
 
 int cpufreq_trans_init(void)
 {
-	return exynos_cpufreq_register_notifier(&cpufreq_trans_notifier,
-		CPUFREQ_TRANSITION_NOTIFIER);
+	return tzdev_blocking_notifier_register(TZDEV_INIT_NOTIFIER, &cpufreq_trans_init_notifier);
 }
 
 tzdev_late_initcall(cpufreq_trans_init);

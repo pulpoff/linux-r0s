@@ -16,13 +16,12 @@
 
 #include "tzdev_internal.h"
 #include "core/iwsock.h"
+#include "core/notifier.h"
 #include "core/ree_time.h"
 #include "core/sysdep.h"
 #include "core/subsystem.h"
 
 MODULE_AUTHOR("Konstantin Karasev");
-MODULE_DESCRIPTION("REE Time service");
-MODULE_LICENSE("GPL");
 
 #define TZ_REE_TIME_SOCK_NAME	"ree_time_socket"
 
@@ -83,18 +82,44 @@ out:
 	return ret;
 }
 
+/*
+ * Port: the thread starts from the TZDEV_INIT notifier, after SYSCONF, not at
+ * module load. Stock starts it at load and it listens as soon as iwsock is
+ * ready, racing the end of tzdev's init (IWIs, SYSCONF) on another CPU; here
+ * the order is fixed to the one stock gets when that thread runs late.
+ */
+static int tz_ree_time_start(struct notifier_block *cb, unsigned long code, void *unused)
+{
+	struct task_struct *t;
+
+	(void)cb;
+	(void)code;
+	(void)unused;
+
+	t = kthread_run(tz_ree_time_kthread, NULL, "ree_time");
+	if (IS_ERR(t)) {
+		ERR("failed to start the REE time thread, err = %ld\n", PTR_ERR(t));
+		return NOTIFY_DONE;
+	}
+	ree_time_kthread = t;
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block tz_ree_time_init_notifier = {
+	.notifier_call = tz_ree_time_start,
+};
+
 int tz_ree_time_init(void)
 {
-	ree_time_kthread = kthread_run(tz_ree_time_kthread, NULL, "ree_time");
-	if (IS_ERR(ree_time_kthread))
-		return PTR_ERR(ree_time_kthread);
-
-	return 0;
+	return tzdev_blocking_notifier_register(TZDEV_INIT_NOTIFIER, &tz_ree_time_init_notifier);
 }
 
 void tz_ree_time_fini(void)
 {
-	kthread_stop(ree_time_kthread);
+	tzdev_blocking_notifier_unregister(TZDEV_INIT_NOTIFIER, &tz_ree_time_init_notifier);
+	if (ree_time_kthread)
+		kthread_stop(ree_time_kthread);
 }
 
 tzdev_initcall(tz_ree_time_init);

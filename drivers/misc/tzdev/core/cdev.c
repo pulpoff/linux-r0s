@@ -23,7 +23,7 @@ int tz_cdev_register(struct tz_cdev *cdev)
 		goto alloc_chrdev_region_failed;
 	}
 
-	cdev->class = class_create(cdev->owner, cdev->name);
+	cdev->class = class_create(cdev->name);
 	if (IS_ERR(cdev->class)) {
 		err = PTR_ERR(cdev->class);
 		goto class_create_failed;

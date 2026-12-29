@@ -12,7 +12,6 @@
  */
 
 #include <linux/atomic.h>
-#include <linux/buffer_head.h>
 #include <linux/completion.h>
 #include <linux/cpu.h>
 #include <linux/export.h>
@@ -35,10 +34,13 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
-#include <linux/syscore_ops.h>
 #include <linux/time.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
+#include <linux/ctype.h>
+#include <linux/moduleparam.h>
+
+#include <tzdev/tzdev.h>
 
 #include "tzdev_internal.h"
 #include "core/cdev.h"
@@ -52,6 +54,7 @@
 #include "core/mem.h"
 #include "core/notifier.h"
 #include "core/platform.h"
+#include "core/smcwatch.h"
 #include "core/subsystem.h"
 #include "core/sysdep.h"
 #include "debug/iw_boot_log.h"
@@ -244,14 +247,25 @@ static struct tz_cdev tzdev_cdev = {
 	.owner = THIS_MODULE,
 };
 
+/* Port: irq_to_desc() is not exported any more; irq_get_irq_data() is. */
 static unsigned int tzdev_virq_to_hwirq(unsigned int virq)
 {
-	struct irq_desc *desc = irq_to_desc(virq);
-	struct irq_data *data = irq_desc_get_irq_data(desc);
+	struct irq_data *data = irq_get_irq_data(virq);
 
 	data = data->parent_data ? : data;
 
 	return irqd_to_hwirq(data);
+}
+
+static struct device_node *tzdev_iwi_node(void)
+{
+	struct device_node *node;
+
+	node = of_find_compatible_node(NULL, NULL, "samsung,blowfish");
+	if (!node)
+		node = of_find_compatible_node(NULL, NULL, "samsung,teegris");
+
+	return node;
 }
 
 static unsigned int tzdev_get_iwi(unsigned int idx)
@@ -259,10 +273,7 @@ static unsigned int tzdev_get_iwi(unsigned int idx)
 	unsigned int iwi;
 	struct device_node *node;
 
-	node = of_find_compatible_node(NULL, NULL, "samsung,blowfish");
-	if (!node)
-		node = of_find_compatible_node(NULL, NULL, "samsung,teegris");
-
+	node = tzdev_iwi_node();
 	if (!node)
 		return 0;
 
@@ -272,6 +283,12 @@ static unsigned int tzdev_get_iwi(unsigned int idx)
 	return iwi;
 }
 
+/*
+ * Port: Samsung fell back to CONFIG_TZDEV_IWI_EVENT/PANIC (900/901) when the
+ * DT has no teegris node. Those are GIC numbers; request_irq() takes Linux
+ * IRQ numbers, which on this kernel are something else. Without the node,
+ * refuse.
+ */
 static int tzdev_register_iwis(void)
 {
 	int ret;
@@ -282,35 +299,42 @@ static int tzdev_register_iwis(void)
 
 	iwi_event = tzdev_get_iwi(TZDEV_IWI_EVENT);
 	if (!iwi_event) {
-		iwi_event = CONFIG_TZDEV_IWI_EVENT;
-		hw_iwi_event = iwi_event;
-	} else
-		hw_iwi_event = tzdev_virq_to_hwirq(iwi_event);
+		log_error(tzdev, "No IWI_EVENT interrupt: the DT needs a \"samsung,teegris\" node\n");
+		return -ENODEV;
+	}
+	hw_iwi_event = tzdev_virq_to_hwirq(iwi_event);
 
 	ret = request_irq(iwi_event, tzdev_event_handler, 0, "tzdev_iwi_event", NULL);
 	if (ret) {
 		log_error(tzdev, "Event IWI registration failed: %d\n", ret);
+		iwi_event = 0;
 		return ret;
 	}
 
 #if CONFIG_TZDEV_IWI_PANIC != 0
 	iwi_panic = tzdev_get_iwi(TZDEV_IWI_PANIC);
 	if (!iwi_panic) {
-		iwi_panic = CONFIG_TZDEV_IWI_PANIC;
-		hw_iwi_panic = iwi_panic;
-	} else
-		hw_iwi_panic = tzdev_virq_to_hwirq(iwi_panic);
+		log_error(tzdev, "No IWI_PANIC interrupt in the \"samsung,teegris\" node\n");
+		free_irq(iwi_event, 0);
+		iwi_event = 0;
+		return -ENODEV;
+	}
+	hw_iwi_panic = tzdev_virq_to_hwirq(iwi_panic);
 
 	ret = request_irq(iwi_panic, tzdev_panic_handler, 0, "tzdev_iwi_panic", NULL);
 	if (ret) {
 		log_error(tzdev, "Panic IWI registration failed: %d\n", ret);
 		free_irq(iwi_event, 0);
 		iwi_event = 0;
+		iwi_panic = 0;
 		return ret;
 	}
 	tz_sysconf.nwd_sysconf.iwi_panic = hw_iwi_panic;
 #endif
 	tz_sysconf.nwd_sysconf.iwi_event = hw_iwi_event;
+
+	log_info(tzdev, "IWIs: event irq %u (hwirq %u), panic irq %u (hwirq %u)\n",
+		 iwi_event, hw_iwi_event, iwi_panic, tz_sysconf.nwd_sysconf.iwi_panic);
 
 	return ret;
 }
@@ -344,6 +368,7 @@ static void dump_kernel_panic_bh(struct work_struct *work)
 	panic("tzdev: IWI_PANIC raised\n");
 #else
 	tzdev_run_fini_sequence();
+	tzdev_set_result("SWD-PANIC: IWI_PANIC raised, tzdev stopped until the reboot");
 	printk("tzdev: IWI_PANIC raised\n");
 #endif
 }
@@ -357,22 +382,231 @@ static irqreturn_t tzdev_panic_handler(int irq, void *ptr)
 }
 #endif
 
+/*
+ * Port: how far the module goes when it loads, so a bring-up kit can test the
+ * secure world step by step. Each real stage runs once per boot: the module
+ * never unloads (as stock: pages given to the secure world are never freed).
+ *   0 dry        logs the plan, makes no SMC, refuses to stay loaded (default)
+ *   1 handshake  only CONNECT_AUX per CPU, BOOT_LOG_READ and SYSCONF; no
+ *                interrupt, kthread, channel, socket or device node
+ *   2 init       Samsung's full init sequence, the IWIs, the kthread pool, the
+ *                REE time service and /dev/tzdev, /dev/tziwsock, /dev/tziwshmem;
+ *                no trusted application is loaded: that needs user space
+ */
+static unsigned int stage;
+module_param(stage, uint, 0444);
+MODULE_PARM_DESC(stage, "0: dry run, no call (default); 1: handshake only; 2: full init");
+
+static char tzdev_result[256] = "not run";
+module_param_string(result, tzdev_result, sizeof(tzdev_result), 0444);
+MODULE_PARM_DESC(result, "outcome of the stage that ran (read only)");
+
+static char tzdev_swd_sysconf[512] = "none";
+module_param_string(swd_sysconf, tzdev_swd_sysconf, sizeof(tzdev_swd_sysconf), 0444);
+MODULE_PARM_DESC(swd_sysconf, "what TEEGRIS returned to SYSCONF (read only)");
+
+static int tzdev_smc_stats_get(char *buf, const struct kernel_param *kp)
+{
+	return tz_smcwatch_snprint(buf, PAGE_SIZE);
+}
+
+static const struct kernel_param_ops tzdev_smc_stats_ops = {
+	.get = tzdev_smc_stats_get,
+};
+module_param_cb(smc_stats, &tzdev_smc_stats_ops, NULL, 0444);
+MODULE_PARM_DESC(smc_stats, "per SMC ID: calls/non-zero returns/last return (read only)");
+
+void tzdev_set_result(const char *msg)
+{
+	strscpy(tzdev_result, msg, sizeof(tzdev_result));
+	pr_info("tzdev: result: %s\n", tzdev_result);
+}
+
+static void tzdev_format_sysconf(void)
+{
+	struct tzio_swd_sysconf *sw = &tz_sysconf.swd_sysconf;
+	char ver[SYSCONF_SWD_VERSION_LEN];
+	unsigned int i, n;
+
+	for (i = 0; i < sizeof(ver) - 1 && sw->version[i]; i++)
+		ver[i] = isprint(sw->version[i]) ? sw->version[i] : '?';
+	ver[i] = 0;
+
+	n = scnprintf(tzdev_swd_sysconf, sizeof(tzdev_swd_sysconf),
+		      "os_version=%#x cpu_num=%u flags=%#x nr_clusters=%u clusters=",
+		      sw->os_version, sw->cpu_num, sw->flags, sw->nr_clusters);
+	for (i = 0; i < CPU_CLUSTER_MAX; i++)
+		n += scnprintf(tzdev_swd_sysconf + n, sizeof(tzdev_swd_sysconf) - n, "%u/%u/%#x%s",
+			       sw->cluster_info[i].type, sw->cluster_info[i].nr_cpus,
+			       sw->cluster_info[i].mask, i + 1 < CPU_CLUSTER_MAX ? "," : "");
+	scnprintf(tzdev_swd_sysconf + n, sizeof(tzdev_swd_sysconf) - n, " version=\"%s\"", ver);
+	pr_info("tzdev: swd sysconf: %s\n", tzdev_swd_sysconf);
+}
+
+/*
+ * Stock calls these from tzdev_probe() on whatever CPU insmod runs on; here
+ * they run on CPU 0 (work_on_cpu), one of the placements stock can get.
+ * TEEGRIS binds the n-th CONNECT_AUX page to its CPU n and finds a caller's
+ * page by the calling CPU, so Linux CPU n must be MPIDR 0x100 * n, as in the
+ * stock kernel: tzdev_check_cpus() checks that.
+ */
+static long tzdev_handshake_on_cpu0(void *unused)
+{
+	int ret;
+
+	/*
+	 * The IWI numbers SYSCONF passes, as stage 2 and stock pass them (the GIC
+	 * hwirqs of the DT node). Nothing requests them in this stage, so the
+	 * GIC keeps both disabled: an IWI raised now is not delivered.
+	 */
+	tz_sysconf.nwd_sysconf.iwi_event = CONFIG_TZDEV_IWI_EVENT;
+	tz_sysconf.nwd_sysconf.iwi_panic = CONFIG_TZDEV_IWI_PANIC;
+
+	ret = tz_iwio_init();
+	if (ret) {
+		snprintf(tzdev_result, sizeof(tzdev_result),
+			 "STOPPED: CONNECT_AUX failed (%d); nothing after it was called", ret);
+		return ret;
+	}
+	tz_iw_boot_log_read();
+	ret = tzdev_sysconf_init();
+	if (ret) {
+		snprintf(tzdev_result, sizeof(tzdev_result),
+			 "STOPPED: SYSCONF returned %d after CONNECT_AUX x%u and BOOT_LOG_READ",
+			 ret, NR_SW_CPU_IDS);
+		return ret;
+	}
+	tzdev_format_sysconf();
+	snprintf(tzdev_result, sizeof(tzdev_result),
+		 "OK: handshake: CONNECT_AUX x%u, BOOT_LOG_READ, SYSCONF all returned",
+		 NR_SW_CPU_IDS);
+
+	return 0;
+}
+
+static long tzdev_init_on_cpu0(void *unused)
+{
+	return tzdev_run_init_sequence();
+}
+
+int tzdev_run_init_sequence_on_cpu0(void)
+{
+	int ret;
+
+	ret = work_on_cpu(0, tzdev_init_on_cpu0, NULL);
+	if (ret) {
+		if (!strncmp(tzdev_result, "not run", 7))
+			snprintf(tzdev_result, sizeof(tzdev_result),
+				 "STOPPED: init sequence failed (%d); see the TZDEV ERR lines", ret);
+	} else {
+		tzdev_format_sysconf();
+		snprintf(tzdev_result, sizeof(tzdev_result),
+			 "OK: init: channels, IWIs %u/%u, SYSCONF, device nodes",
+			 tz_sysconf.nwd_sysconf.iwi_event, tz_sysconf.nwd_sysconf.iwi_panic);
+	}
+	pr_info("tzdev: result: %s\n", tzdev_result);
+
+	return ret;
+}
+
+static int tzdev_check_cpus(void)
+{
+	unsigned int cpu;
+
+	if (!of_machine_is_compatible("samsung,exynos2200")) {
+		pr_err("tzdev: not an Exynos 2200: this port is for the Galaxy S22\n");
+		return -ENODEV;
+	}
+	if (nr_cpu_ids != 8 || num_online_cpus() != 8) {
+		pr_err("tzdev: %u possible, %u online CPUs: TEEGRIS has 8 aux channels; cold boot with all 8\n",
+		       nr_cpu_ids, num_online_cpus());
+		return -EINVAL;
+	}
+	for_each_possible_cpu(cpu) {
+		struct device_node *np = of_get_cpu_node(cpu, NULL);
+		const __be32 *reg = np ? of_get_property(np, "reg", NULL) : NULL;
+		u64 hwid = reg ? of_read_number(reg, of_n_addr_cells(np)) : ~0ULL;
+
+		of_node_put(np);
+		if (hwid != 0x100 * cpu) {
+			pr_err("tzdev: CPU%u is MPIDR %#llx, not %#x as on the stock kernel\n",
+			       cpu, (unsigned long long)hwid, 0x100 * cpu);
+			return -EINVAL;
+		}
+	}
+
+	return 0;
+}
+
 static int __init tzdev_init(void)
 {
 	int rc;
 
+	if (stage > 2) {
+		pr_err("tzdev: stage %u: only 0 (dry), 1 (handshake) and 2 (init)\n", stage);
+		return -EINVAL;
+	}
+	rc = tzdev_check_cpus();
+	if (rc)
+		return rc;
+
+	if (stage == 0) {
+		struct device_node *node = tzdev_iwi_node();
+
+		pr_info("tzdev: DRY RUN (stage 0): no SMC is made\n");
+		pr_info("tzdev: plan for stage 1: CONNECT_AUX %#x x%u, BOOT_LOG_READ %#x (pfn, %u), SYSCONF %#x (nwd {%u, %u, 0x%x})\n",
+			TZDEV_SMC_CONNECT_AUX, NR_SW_CPU_IDS, TZDEV_SMC_BOOT_LOG_READ,
+			CONFIG_TZ_BOOT_LOG_PG_CNT, TZDEV_SMC_SYSCONF,
+			CONFIG_TZDEV_IWI_EVENT, CONFIG_TZDEV_IWI_PANIC, 0);
+		pr_info("tzdev: plan for stage 2: + CONNECT %#x (service, log x%u, socket events), IWIs from the DT, SYSCONF, then SCHEDULE %#x on secure-world demand\n",
+			TZDEV_SMC_CONNECT, NR_SW_CPU_IDS, TZDEV_SMC_SCHEDULE);
+		pr_info("tzdev: DT teegris node: %s\n", node ? "present" : "absent (stage 2 would refuse)");
+		of_node_put(node);
+		pr_info("tzdev: DRY: nothing called, module not kept\n");
+		return -ECANCELED;
+	}
+
+	/* From here on the module stays loaded, whatever happens. */
+	tz_smcwatch_guard_start();
+
+	if (stage == 1) {
+		pr_info("tzdev: stage 1 (handshake): CONNECT_AUX x%u, BOOT_LOG_READ, SYSCONF on CPU0\n",
+			NR_SW_CPU_IDS);
+		rc = work_on_cpu(0, tzdev_handshake_on_cpu0, NULL);
+		pr_info("tzdev: result: %s\n", tzdev_result);
+		return 0;
+	}
+
+	{
+		struct device_node *node = tzdev_iwi_node();
+
+		if (!node || of_irq_count(node) < 2) {
+			pr_err("tzdev: stage 2 needs a \"samsung,teegris\" DT node with the two IWI interrupts\n");
+			of_node_put(node);
+			tz_smcwatch_guard_stop();
+			return -ENODEV;
+		}
+		of_node_put(node);
+	}
+
+	pr_info("tzdev: stage 2 (init): Samsung's init sequence on CPU0\n");
 	rc = tzdev_call_init_array();
 	if (rc) {
 		log_error(tzdev, "tzdev_platform_init() failed to init submodules error=%d\n", rc);
-		goto err;
+		snprintf(tzdev_result, sizeof(tzdev_result),
+			 "STOPPED: submodule init failed (%d) before any SMC", rc);
+		/* Port: stock left the per-CPU workers running in freed module text */
+		tz_kthread_pool_fini();
+		tz_smcwatch_guard_stop();
+		return rc;
 	}
 
 	rc = tzdev_platform_register();
 	if (rc)
 		log_error(tzdev, "tzdev_platform_init() failed with error=%d\n", rc);
 
-err:
-	return rc;
+	/* As stock: even if the init sequence failed, the module stays. */
+	return 0;
 }
 
 module_init(tzdev_init);

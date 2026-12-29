@@ -15,7 +15,7 @@
 #define __TZ_COMMON_H__
 
 #ifndef __USED_BY_TZSL__
-#include <crypto/sha.h>
+#include <crypto/sha2.h>
 #include <linux/ioctl.h>
 #include <linux/types.h>
 #include <linux/limits.h>

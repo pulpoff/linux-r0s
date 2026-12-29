@@ -11,12 +11,14 @@
  * GNU General Public License for more details.
  */
 
+#include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/types.h>
 
 #include "tzdev_internal.h"
 #include "core/log.h"
 #include "core/iwio.h"
+#include "core/iwservice.h"
 
 struct iw_service_channel {
 	uint32_t cpu_mask;
@@ -55,9 +57,9 @@ int tz_iwservice_init(void)
 	struct iw_service_channel *ch;
 
 	ch = tz_iwio_alloc_iw_channel(TZ_IWIO_CONNECT_SERVICE, 1, NULL, NULL, NULL);
-	if (!ch) {
+	if (IS_ERR(ch)) {	/* Port: Samsung tested !ch, but errors are ERR_PTRs */
 		log_error(tzdev_iwservice, "Failed to initialize iw service channel\n");
-		return -ENOMEM;
+		return PTR_ERR(ch);
 	}
 
 	iw_channel = ch;

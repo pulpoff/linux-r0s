@@ -11,146 +11,19 @@
  * GNU General Public License for more details.
  */
 
-#if !defined(_TRACE_TZDEV_H) || defined(TRACE_HEADER_MULTI_READ)
+#ifndef _TRACE_TZDEV_H
 #define _TRACE_TZDEV_H
 
-#include <linux/tracepoint.h>
-#include "tzdev_internal.h"
+/*
+ * TZDEV_TRACING is not built in this port (it needs TZDEV_DEBUG); these are
+ * the empty forms Samsung's header produced with it off.
+ */
+struct tzdev_smc_data;
 
-#ifndef CONFIG_TZDEV_TRACING
-
-#undef TRACE_EVENT
-#define TRACE_EVENT(name, proto, ...) \
-	static inline void trace_ ## name(proto) {}
-
-#undef DECLARE_EVENT_CLASS
-#define DECLARE_EVENT_CLASS(...)
-
-#undef DEFINE_EVENT
-#define DEFINE_EVENT(evt_class, name, proto, ...) \
-static inline void trace_ ## name(proto) {}
-
-#endif
-
-#undef TRACE_SYSTEM
-#define TRACE_SYSTEM tzdev
-
-TRACE_EVENT(tzdev_ioctl,
-		TP_PROTO(unsigned int num),
-
-		TP_ARGS(num),
-
-		TP_STRUCT__entry(
-			__field(unsigned int, ioctl_num)
-		),
-
-		TP_fast_assign(
-			__entry->ioctl_num = num;
-		),
-
-		TP_printk("command  = %u", __entry->ioctl_num)
-);
-
-TRACE_EVENT(tzdev_pre_smc,
-		TP_PROTO(struct tzdev_smc_data *data),
-
-		TP_ARGS(data),
-
-		TP_STRUCT__entry(
-			__array(uint32_t, args, NR_SMC_ARGS)
-		),
-
-		TP_fast_assign(
-			memcpy(&__entry->args, &data->args, sizeof(uint32_t) * NR_SMC_ARGS);
-		),
-
-		TP_printk("args=[0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x]",
-			__entry->args[0],
-			__entry->args[1],
-			__entry->args[2],
-			__entry->args[3],
-			__entry->args[4],
-			__entry->args[5],
-			__entry->args[6]
-		)
-);
-
-TRACE_EVENT(tzdev_post_smc,
-		TP_PROTO(struct tzdev_smc_data *data),
-
-		TP_ARGS(data),
-
-		TP_STRUCT__entry(
-			__array(uint32_t, args, NR_SMC_ARGS)
-		),
-
-		TP_fast_assign(
-			memcpy(&__entry->args, &data->args, sizeof(uint32_t) * NR_SMC_ARGS);
-		),
-
-		TP_printk("args=[0x%x 0x%x 0x%x 0x%x]",
-			__entry->args[0],
-			__entry->args[1],
-			__entry->args[2],
-			__entry->args[3]
-		)
-);
-
-TRACE_EVENT(tzdev_worker,
-		TP_PROTO(const char *name, int event),
-
-		TP_ARGS(name, event),
-
-		TP_STRUCT__entry(
-			__field(int, event)
-			__array(char, name, 80)
-		),
-
-		TP_fast_assign(
-			__entry->event = event;
-			memcpy(__entry->name, name, 80);
-		),
-
-		TP_printk("%s, event = %d", __entry->name, __entry->event)
-);
-
-DECLARE_EVENT_CLASS(tzdev_cred_cache_template,
-		TP_PROTO(int iterations),
-
-		TP_ARGS(iterations),
-
-		TP_STRUCT__entry(
-			__field(int, iter)
-		),
-
-		TP_fast_assign(
-			__entry->iter = iterations;
-		),
-
-		TP_printk("after %d iterations", __entry->iter)
-);
-
-DEFINE_EVENT(tzdev_cred_cache_template,
-		tzdev_cred_cache_hit,
-		TP_PROTO(int iterations),
-		TP_ARGS(iterations)
-);
-
-DEFINE_EVENT(tzdev_cred_cache_template,
-		tzdev_cred_cache_miss,
-		TP_PROTO(int iterations),
-		TP_ARGS(iterations)
-);
+static inline void trace_tzdev_ioctl(unsigned int num) {}
+static inline void trace_tzdev_pre_smc(struct tzdev_smc_data *data) {}
+static inline void trace_tzdev_post_smc(struct tzdev_smc_data *data) {}
+static inline void trace_tzdev_worker(const char *str, int ret) {}
+static inline void trace_tzdev_uiwsock(const char *str, int ret) {}
 
 #endif /* _TRACE_TZDEV_H */
-
-#ifdef CONFIG_TZDEV_TRACING
-#undef TRACE_INCLUDE_PATH
-#define TRACE_INCLUDE_PATH ../debug
-#undef TRACE_INCLUDE_FILE
-#define TRACE_INCLUDE_FILE trace
-
- /* This part must be outside protection */
-#include <trace/define_trace.h>
-
-#endif /* CONFIG_TZDEV_TRACING */

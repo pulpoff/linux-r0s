@@ -12,13 +12,12 @@
  */
 
 #include <linux/cred.h>
-#include <linux/crypto.h>
 #include <linux/errno.h>
 #include <linux/file.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/types.h>
-#include <crypto/sha.h>
+#include <crypto/sha2.h>
 
 #include "tzdev_internal.h"
 #include "core/cred.h"
@@ -34,36 +33,12 @@ static const uint8_t kernel_client_hash[CRED_HASH_SIZE] = {
 	0xfa, 0x94, 0x79, 0x6b, 0xc9, 0x37, 0x39, 0x7e
 };
 
+/* Port: the kernel's SHA-256 library instead of a crypto API shash. */
 static int tz_crypto_path_sha256(uint8_t hash[SHA256_DIGEST_SIZE], char *path, size_t len)
 {
-	struct crypto_shash *tfm;
-	int ret = 0;
+	sha256((const u8 *)path, len, hash);
 
-	tfm = crypto_alloc_shash("sha256", 0, 0);
-	if (IS_ERR(tfm)) {
-		ret = PTR_ERR(tfm);
-		return ret;
-	}
-
-	{
-		SHASH_DESC_ON_STACK(desc, tfm);
-		sysdep_shash_desc_init(desc, tfm);
-
-		ret = crypto_shash_init(desc);
-		if (ret < 0)
-			goto out_free_tfm;
-
-		ret = crypto_shash_update(desc, path, len);
-		if (!ret)
-			crypto_shash_final(desc, hash);
-
-		shash_desc_zero(desc);
-	}
-
-out_free_tfm:
-	crypto_free_shash(tfm);
-
-	return ret;
+	return 0;
 }
 
 static int tz_format_cred_user(struct tz_cred *cred)

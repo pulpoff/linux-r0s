@@ -121,5 +121,7 @@ struct tzio_sysconf *tzdev_sysconf(void);
 int tzdev_run_init_sequence(void);
 void tzdev_run_fini_sequence(void);
 void tzdev_set_nwd_sysconf_flag(unsigned int flag);
+int tzdev_run_init_sequence_on_cpu0(void);
+void tzdev_set_result(const char *msg);
 
 #endif /* __TZDEV_INTERNAL_H__ */

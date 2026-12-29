@@ -128,7 +128,6 @@ static DEFINE_MUTEX(tzdev_sock_map_lock);
 
 static struct iwd_sock_events_buf *sock_events;
 
-static DEFINE_MUTEX(nwd_events_list_lock);
 
 static DECLARE_WAIT_QUEUE_HEAD(tz_iwsock_wq);
 
@@ -193,7 +192,7 @@ static void tz_iwsock_unpublish_sd(struct sock_desc *sd)
 	tz_iwsock_put_sd(sd);
 }
 
-unsigned long circ_buf_total_size(unsigned long size)
+static unsigned long circ_buf_total_size(unsigned long size)
 {
 	return round_up(size + CIRC_BUF_META_SIZE, sizeof(u32));
 }
@@ -756,7 +755,7 @@ int tz_iwsock_listen(struct sock_desc *sd, const char *name)
 		goto unlock;
 	}
 
-	strcpy(sd->listen_name, name);
+	strscpy(sd->listen_name, name, sizeof(sd->listen_name));
 
 	sd->snd_buf_size = DEFAULT_TRANSMIT_BUFFER_SIZE;
 	sd->rcv_buf_size = DEFAULT_TRANSMIT_BUFFER_SIZE;
@@ -903,6 +902,7 @@ void tz_iwsock_release(struct sock_desc *sd)
 
 		/* Listen socket has connected IWd buffer, so proceed to check
 		 * it's state. */
+		fallthrough;
 	case TZ_SK_CONNECT_IN_PROGRESS:
 	case TZ_SK_CONNECTED:
 		/* Mark NWd state as closed */
@@ -1159,7 +1159,7 @@ ssize_t tz_iwsock_write(struct sock_desc *sd, void *buf, size_t count, int flags
 }
 EXPORT_SYMBOL(tz_iwsock_write);
 
-void tz_iwsock_wake_up_all(void)
+static void tz_iwsock_wake_up_all(void)
 {
 	struct sock_desc *sd;
 	int id;
@@ -1240,7 +1240,6 @@ static struct notifier_block tz_iwsock_post_smc_notifier = {
 
 int tz_iwsock_init(void)
 {
-	struct sched_param param = { .sched_priority = MAX_RT_PRIO - 1 };
 	int ret;
 
 	sock_events = tz_iwio_alloc_iw_channel(TZ_IWIO_CONNECT_SOCKET_EVENTS,
@@ -1260,7 +1259,8 @@ int tz_iwsock_init(void)
 		goto kthread_start_failed;
 	}
 
-	sched_setscheduler(notification_kthread, SCHED_FIFO, &param);
+	/* Port: sched_setscheduler() is not exported; SCHED_FIFO at the default RT priority */
+	sched_set_fifo(notification_kthread);
 
 	ret = tzdev_atomic_notifier_register(TZDEV_POST_SMC_NOTIFIER, &tz_iwsock_post_smc_notifier);
 	if (ret) {

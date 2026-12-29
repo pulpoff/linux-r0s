@@ -51,6 +51,21 @@ static atomic_t tz_nr_cmds = ATOMIC_INIT(0);
 
 static cpumask_t tz_kthread_pool_cpu_mask;
 
+/*
+ * Port: the secure world's CPU masks are 32-bit words in the iwservice page.
+ * Samsung copied them with cpumask_copy(to_cpumask(&unsigned_long)), which
+ * reads NR_CPUS bits (512 here) from an 8-byte stack variable.
+ */
+static void tz_kthread_pool_mask_to_cpumask(unsigned long mask, struct cpumask *dst)
+{
+	unsigned int cpu;
+
+	cpumask_clear(dst);
+	for (cpu = 0; cpu < min_t(unsigned int, nr_cpu_ids, 32); cpu++)
+		if (mask & BIT(cpu))
+			cpumask_set_cpu(cpu, dst);
+}
+
 static int tz_kthread_pool_cmd_get(void)
 {
 	return atomic_dec_if_positive(&tz_nr_cmds) >= 0;
@@ -70,7 +85,7 @@ static int tz_kthread_pool_should_wake(unsigned long cpu)
 
 	sk_cpu_mask = tz_iwservice_get_cpu_mask();
 
-	cpumask_copy(&requested_cpu_mask, to_cpumask(&sk_cpu_mask));
+	tz_kthread_pool_mask_to_cpumask(sk_cpu_mask, &requested_cpu_mask);
 	cpumask_and(&cpu_mask, &requested_cpu_mask, &tz_kthread_pool_cpu_mask);
 	cpumask_andnot(&outstanding_cpu_mask, &requested_cpu_mask, &cpu_mask);
 
@@ -125,7 +140,8 @@ static int tz_kthread_pool_wait_for_event(unsigned long cpu)
 	DEFINE_WAIT_FUNC(wait, tz_kthread_pool_wake_function);
 
 	for (;;) {
-		prepare_to_wait(&tz_cmd_waitqueue, &wait, TASK_UNINTERRUPTIBLE);
+		/* Port: TASK_IDLE, not TASK_UNINTERRUPTIBLE: an idle worker is not a hung task */
+		prepare_to_wait(&tz_cmd_waitqueue, &wait, TASK_IDLE);
 		ret = tz_kthread_pool_should_wake(cpu);
 		if (ret != KTHREAD_SHOULD_SLEEP)
 			break;
@@ -240,12 +256,12 @@ static void tz_kthread_pool_park_all(void)
 	unsigned int cpu;
 	struct task_struct *tz_worker;
 
-	get_online_cpus();
+	cpus_read_lock();
 	for_each_online_cpu(cpu) {
 		tz_worker = *per_cpu_ptr(tz_kthread_pool_smp_hotplug.store, cpu);
 		kthread_park(tz_worker);
 	}
-	put_online_cpus();
+	cpus_read_unlock();
 }
 
 tzdev_early_initcall(tz_kthread_pool_init);
@@ -285,8 +301,8 @@ void tz_kthread_pool_enter_swd(void)
 	smp_rmb();
 	sk_user_cpu_mask = tz_iwservice_get_user_cpu_mask();
 
-	cpumask_copy(&requested_cpu_mask, to_cpumask(&sk_cpu_mask));
-	cpumask_copy(&requested_user_cpu_mask, to_cpumask(&sk_user_cpu_mask));
+	tz_kthread_pool_mask_to_cpumask(sk_cpu_mask, &requested_cpu_mask);
+	tz_kthread_pool_mask_to_cpumask(sk_user_cpu_mask, &requested_user_cpu_mask);
 
 	cpu = get_cpu();
 	if (!sk_user_cpu_mask || cpu_isset(cpu, requested_user_cpu_mask) ||

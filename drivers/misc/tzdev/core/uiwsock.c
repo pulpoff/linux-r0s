@@ -23,6 +23,7 @@
 #include "core/log.h"
 #include "core/notifier.h"
 #include "core/subsystem.h"
+#include "core/uiwsock.h"
 
 #define IS_EINTR(x)				\
 	(((x) == -EINTR)			\
@@ -376,9 +377,9 @@ static int tz_uiwsock_release(struct inode *inode, struct file *filp)
 	return 0;
 }
 
-static unsigned int tz_uiwsock_poll(struct file *filp, poll_table *wait)
+static __poll_t tz_uiwsock_poll(struct file *filp, poll_table *wait)
 {
-	unsigned int mask = 0;
+	__poll_t mask = 0;
 	struct sock_desc *sd = filp->private_data;
 
 	poll_wait(filp, &sd->wq, wait);
@@ -391,21 +392,21 @@ static unsigned int tz_uiwsock_poll(struct file *filp, poll_table *wait)
 		break;
 	case BUF_SK_CONNECTED:
 		if (!circ_buf_is_empty(&sd->read_buf))
-			mask |= POLLIN | POLLRDNORM;
+			mask |= EPOLLIN | EPOLLRDNORM;
 
 		switch(sd->iwd_buf->swd_state) {
 		case BUF_SK_NEW:
 			break;
 		case BUF_SK_CLOSED:
-			mask |= POLLHUP;
+			mask |= EPOLLHUP;
 			break;
 		case BUF_SK_CONNECTED:
 			if (!circ_buf_is_full(&sd->write_buf))
-				mask |= POLLOUT | POLLWRNORM;
+				mask |= EPOLLOUT | EPOLLWRNORM;
 
 			if (sd->state != TZ_SK_LISTENING) {
 				if (!circ_buf_is_full(&sd->oob_buf))
-					mask |= POLLOUT | POLLWRBAND;
+					mask |= EPOLLOUT | EPOLLWRBAND;
 			}
 
 			break;
