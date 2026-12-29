@@ -54,6 +54,7 @@
  * while CHUBVTS is on. Both interrupts stay disabled until then.
  */
 #include <linux/arm-smccc.h>
+#include <linux/backlight.h>
 #include <linux/bitfield.h>
 #include <linux/completion.h>
 #include <linux/ctype.h>
@@ -357,6 +358,26 @@ static bool prox;
 module_param(prox, bool, 0444);
 MODULE_PARM_DESC(prox, "the hub's proximity sensor as IIO chub-prox, with stock's proximity messages at the hub's boot");
 
+/*
+ * The panel's light on the front light sensor (under the display): stock tells the hub each
+ * backlight change, send_panel_information on PANEL_EVENT_BL_CHANGED (nh ssp_dev.c:485-507,
+ * 560-567), and the last one at the hub's boot (ssp_dev.c:328). The event is panel_bl.c's
+ * (drivers/gpu/drm/samsung/panel_decon/panel_bl.c:1011-1031): props.brightness, the platform
+ * level, 0..255 for the r0s (BRT_SCALE 1: no CONFIG_PANEL_BACKLIGHT_PAC_3_0, panel_bl.h:31-36);
+ * aor_ratio, 0 (props.aor_ratio is never set); acl_status, 1 with ACL power save on. Stock's
+ * panel sets that from adaptive_control, 1 at its probe (panel_drv.c:2269, panel_bl.c:513-520).
+ * Here the level is that of the backlight named by panel_bl, which must be on the same scale
+ * (max_brightness 255: exynos2200-dcs-bl's s6e3fac takes the r0 table's platform levels). It is
+ * read before each light read and sent when it or panel_acl changed: iio-sensor-proxy reads the
+ * light every 0.8 s while it is claimed. Unset: zeros at the hub's boot only, as before.
+ */
+static char *panel_bl;
+module_param(panel_bl, charp, 0444);
+MODULE_PARM_DESC(panel_bl, "the backlight whose level goes to the hub as stock's panel information (0x91), e.g. s6e3fac");
+static bool panel_acl;
+module_param(panel_acl, bool, 0644);
+MODULE_PARM_DESC(panel_acl, "acl_status in the panel information: stock's panel has 1 (ACL power save on)");
+
 /* ----------------------------------------------------------------- SRAM structures */
 
 struct chub_bootargs {			/* nh ipc_chub.h:69-92 */
@@ -508,6 +529,9 @@ struct chub {
 	s32 prox_call_min;
 	u32 prox_cal_done;
 	u32 prox_reports;		/* type 7 samples since the hub's boot, rx_lock */
+	int panel_level;		/* in the last panel information sent, -1: none; lock */
+	bool panel_acl_sent;		/* its acl_status */
+	u32 panel_sends;		/* panel information messages since the hub's boot */
 
 	struct mutex lock;		/* boot, stop, state */
 	struct mutex io_lock;		/* one SSP transfer at a time */
@@ -1724,6 +1748,50 @@ static void chub_note_scanning(struct chub *ch)
 		chub_note(ch, "the hub's sensors (%d):%s", ++part, buf);
 }
 
+/* panel_bl's level, or -ENODEV: none named, none registered, or not on stock's 0..255 scale */
+static int chub_panel_level(void)
+{
+	struct backlight_device *bd;
+	int level = -ENODEV;
+
+	if (!panel_bl || !*panel_bl)
+		return -ENODEV;
+	bd = backlight_device_get_by_name(panel_bl);
+	if (!bd)
+		return -ENODEV;
+	if (bd->props.max_brightness == 255)
+		level = clamp(READ_ONCE(bd->props.brightness), 0, 255);
+	put_device(&bd->dev);
+	return level;
+}
+
+/* stock's send_panel_information (nh ssp_dev.c:485-507): int brightness, aor_ratio, acl_status */
+static int chub_panel_send(struct chub *ch, int level, bool acl)
+{
+	u8 b[12] = { 0 };
+	int ret;
+
+	put_unaligned_le32(level, b);
+	put_unaligned_le32(acl, b + 8);
+	ret = ssp_write(ch, SSP_PANEL_INFORMATION, b, sizeof(b));
+	if (!ret) {
+		ch->panel_level = level;
+		ch->panel_acl_sent = acl;
+		ch->panel_sends++;
+	}
+	return ret;
+}
+
+/* before a light read, the hub running, ch->lock held: the level if it or panel_acl changed */
+static void chub_panel_sync(struct chub *ch)
+{
+	int level = chub_panel_level();
+	bool acl = READ_ONCE(panel_acl);
+
+	if (level >= 0 && (level != ch->panel_level || acl != ch->panel_acl_sent))
+		chub_panel_send(ch, level, acl);
+}
+
 static int chub_ssp_init(struct chub *ch)
 {
 	u8 b[8] = { 0 };
@@ -1732,7 +1800,7 @@ static int chub_ssp_init(struct chub *ch)
 	u8 info[2] = { ch->ap_type, 0 };
 	u8 panel[12] = { 0 }, lcd_type = 0, acc[6], gyro[12];
 	static const u8 prox_zero[8];
-	int ret, i;
+	int ret, i, level;
 
 	/* initialize_mcu (nh ssp_dev.c:261-357), the steps that need no EFS data */
 	for (i = 0; i < 3; i++) {
@@ -1804,8 +1872,23 @@ static int chub_ssp_init(struct chub *ch)
 		ch->accel_range = b[0];
 	chub_note(ch, "accel range: %u", ch->accel_range);
 
-	/* send_panel_information (nh ssp_dev.c:328, 484-507): zeros until a panel event */
-	chub_ssp_send(ch, "panel information", SSP_PANEL_INFORMATION, panel, sizeof(panel));
+	/*
+	 * send_panel_information (nh ssp_dev.c:328, 484-507): stock's last panel event, so with
+	 * panel_bl the backlight's level now; zeros without it, or before the backlight is there
+	 */
+	level = chub_panel_level();
+	if (level >= 0) {
+		bool acl = READ_ONCE(panel_acl);
+
+		chub_note(ch, "panel information: 0x%02x, %s level %d acl %d: %d",
+			  SSP_PANEL_INFORMATION, panel_bl, level, acl,
+			  chub_panel_send(ch, level, acl));
+	} else {
+		if (panel_bl && *panel_bl)
+			chub_note(ch, "panel_bl %s: no backlight on stock's 0..255 scale: zeros",
+				  panel_bl);
+		chub_ssp_send(ch, "panel information", SSP_PANEL_INFORMATION, panel, sizeof(panel));
+	}
 	/* set_prox_call_min_to_ssp (nh ssp_dev.c:338, ssp_i2c.c:750-768): -1 (ssp_dev.c:768) */
 	if (prox) {
 		put_unaligned_le32((u32)-1, b);
@@ -2104,7 +2187,10 @@ static int chub_get_sample(struct chub_sensor *s, u8 *out)
 		ret = -ENODEV;
 	else if (ch->pm_asleep)		/* told AP_SLEEP: nothing is added until AP_WAKE */
 		ret = -EAGAIN;
-	else if (!s->enabled)
+	/* the panel's level before the light's read (stock: on each backlight change) */
+	if (!ret && s->type == SENSOR_LIGHT)
+		chub_panel_sync(ch);
+	if (!ret && !s->enabled)
 		ret = chub_sensor_set(s, true);
 	if (!ret)	/* armed only while running, under the lock: remove cancels it after */
 		mod_delayed_work(system_wq, &s->idle, msecs_to_jiffies(CHUB_IDLE_OFF_MS));
@@ -2677,13 +2763,16 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
 			   "pm sleeps %u wakes %u last_alive_ms %d asleep %d irq_wake %d\n"
 			   "cal %d light_cal %d acc_turned %d mag_turned %d\n"
 			   "learned gyro %u mag %u events %u\n"
-			   "prox %d call_min %d cal_done %u reports %u\n",
+			   "prox %d call_min %d cal_done %u reports %u\n"
+			   "panel %s level %d acl %d sends %u\n",
 			   READ_ONCE(ch->compass_on) ? "on" : "off", READ_ONCE(ch->heading),
 			   READ_ONCE(ch->mag_accuracy), ch->pm_sleeps, ch->pm_wakes, ch->pm_alive_ms,
 			   ch->pm_asleep, irq_wake, cal, light_cal, acc_turned, mag_turned,
 			   READ_ONCE(ch->rt_gyro_n), READ_ONCE(ch->rt_mag_n),
 			   READ_ONCE(ch->cal_events), prox, READ_ONCE(ch->prox_call_min),
-			   READ_ONCE(ch->prox_cal_done), READ_ONCE(ch->prox_reports));
+			   READ_ONCE(ch->prox_cal_done), READ_ONCE(ch->prox_reports),
+			   panel_bl && *panel_bl ? panel_bl : "-", ch->panel_level,
+			   ch->panel_acl_sent, ch->panel_sends);
 	n += sysfs_emit_at(buf, n, "%s", ch->log);
 	mutex_unlock(&ch->lock);
 	return n;
@@ -2849,6 +2938,7 @@ static int chub_probe(struct platform_device *pdev)
 	INIT_WORK(&ch->log_work, chub_log_work);
 	INIT_DELAYED_WORK(&ch->cal_work, chub_cal_work);
 	ch->prox_call_min = -1;		/* stock's "none" (nh ssp_dev.c:768) */
+	ch->panel_level = -1;
 	ch->rxbuf = devm_kmalloc(dev, 4096, GFP_KERNEL);
 	if (!ch->rxbuf)
 		return -ENOMEM;
