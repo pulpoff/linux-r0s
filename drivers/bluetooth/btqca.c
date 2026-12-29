@@ -431,6 +431,8 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 				else
 					tlv_nvm->data[2] = nvm_baud_rate;
 
+				config->ibs_off = !(tlv_nvm->data[0] & 0x80);
+
 				break;
 
 			case EDL_TAG_ID_DEEP_SLEEP:
@@ -748,7 +750,8 @@ static void qca_get_nvm_name_by_board(char *fwname, size_t max_size,
 
 int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		   enum qca_btsoc_type soc_type, struct qca_btsoc_version ver,
-		   const char *firmware_name, const char *rampatch_name)
+		   const char *firmware_name, const char *rampatch_name,
+		   bool *ibs_off)
 {
 	struct qca_fw_config config = {};
 	const char *variant = "";
@@ -995,6 +998,9 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	err = qca_check_bdaddr(hdev, &config);
 	if (err)
 		return err;
+
+	/* The NVM left in-band sleep off: the host must not use it either */
+	*ibs_off = config.ibs_off;
 
 	bt_dev_info(hdev, "QCA setup on UART is completed");
 

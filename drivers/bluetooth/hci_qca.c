@@ -80,6 +80,7 @@ enum qca_flags {
 	QCA_BT_OFF,
 	QCA_ROM_FW,
 	QCA_DEBUGFS_CREATED,
+	QCA_IBS_OFF,
 };
 
 enum qca_capabilities {
@@ -1031,6 +1032,15 @@ static void qca_dmp_hdr(struct hci_dev *hdev, struct sk_buff *skb)
 	skb_put_data(skb, buf, strlen(buf));
 }
 
+/* In-band sleep back on after a download or a dump, unless the controller
+ * runs without it (its NVM leaves it off)
+ */
+static void qca_ibs_enable(struct qca_data *qca)
+{
+	if (!test_bit(QCA_IBS_OFF, &qca->flags))
+		clear_bit(QCA_IBS_DISABLED, &qca->flags);
+}
+
 static void qca_controller_memdump(struct work_struct *work)
 {
 	struct qca_data *qca = container_of(work, struct qca_data,
@@ -1090,7 +1100,7 @@ static void qca_controller_memdump(struct work_struct *work)
 				qca->qca_memdump = NULL;
 				qca->memdump_state = QCA_MEMDUMP_COLLECTED;
 				clear_and_wake_up_bit(QCA_MEMDUMP_COLLECTION, &qca->flags);
-				clear_bit(QCA_IBS_DISABLED, &qca->flags);
+				qca_ibs_enable(qca);
 				kfree_skb(skb);
 				mutex_unlock(&qca->hci_memdump_lock);
 				return;
@@ -1111,7 +1121,7 @@ static void qca_controller_memdump(struct work_struct *work)
 				qca->memdump_state = QCA_MEMDUMP_COLLECTED;
 				cancel_delayed_work(&qca->ctrl_memdump_timeout);
 				clear_and_wake_up_bit(QCA_MEMDUMP_COLLECTION, &qca->flags);
-				clear_bit(QCA_IBS_DISABLED, &qca->flags);
+				qca_ibs_enable(qca);
 				mutex_unlock(&qca->hci_memdump_lock);
 				return;
 			}
@@ -1687,7 +1697,7 @@ static void qca_hw_error(struct hci_dev *hdev, u8 code)
 		msleep(100);
 
 		clear_bit(QCA_SSR_TRIGGERED, &qca->flags);
-		clear_bit(QCA_IBS_DISABLED, &qca->flags);
+		qca_ibs_enable(qca);
 
 		qca->tx_ibs_state = HCI_IBS_TX_AWAKE;
 		qca->memdump_state = QCA_MEMDUMP_IDLE;
@@ -1921,6 +1931,7 @@ static int qca_setup(struct hci_uart *hu)
 	struct qca_btsoc_version ver;
 	struct qca_serdev *qcadev = NULL;
 	const char *soc_name;
+	bool ibs_off = false;
 
 	if (hu->serdev)
 		qcadev = serdev_device_get_drvdata(hu->serdev);
@@ -1930,6 +1941,7 @@ static int qca_setup(struct hci_uart *hu)
 		return ret;
 
 	clear_bit(QCA_ROM_FW, &qca->flags);
+	clear_bit(QCA_IBS_OFF, &qca->flags);
 	/* Patch downloading has to be done without IBS mode */
 	set_bit(QCA_IBS_DISABLED, &qca->flags);
 
@@ -2030,9 +2042,13 @@ retry:
 
 	/* Setup patch / NVM configurations */
 	ret = qca_uart_setup(hdev, qca_baudrate, soc_type, ver,
-			firmware_name, rampatch_name);
+			firmware_name, rampatch_name, &ibs_off);
 	if (!ret) {
-		clear_bit(QCA_IBS_DISABLED, &qca->flags);
+		if (ibs_off) {
+			bt_dev_info(hdev, "QCA in-band sleep off (NVM)");
+			set_bit(QCA_IBS_OFF, &qca->flags);
+		}
+		qca_ibs_enable(qca);
 		qca_debugfs_init(hdev);
 		hu->hdev->hw_error = qca_hw_error;
 		hu->hdev->reset = qca_reset;
@@ -2663,10 +2679,11 @@ static int __maybe_unused qca_suspend(struct device *dev)
 
 	set_bit(QCA_SUSPENDING, &qca->flags);
 
-	/* if BT SoC is running with default firmware then it does not
-	 * support in-band sleep
+	/* if BT SoC is running with default firmware, or with in-band
+	 * sleep off in its NVM, then it does not use in-band sleep
 	 */
-	if (test_bit(QCA_ROM_FW, &qca->flags))
+	if (test_bit(QCA_ROM_FW, &qca->flags) ||
+	    test_bit(QCA_IBS_OFF, &qca->flags))
 		return 0;
 
 	/* During SSR after memory dump collection, controller will be
