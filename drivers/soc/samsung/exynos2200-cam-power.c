@@ -38,7 +38,7 @@
 //                          WRITE = read-modify-write under the mask (a plain
 //                          write for mask 0xffffffff)
 //   F:387-401,494-498      nocl1c_cmu_init, nocl1c_on, nocl1c_off
-//   F:611-618,629-634      csis_cmu_init (empty), csis_on, csis_off
+//   F:611-618,629-633      csis_cmu_init (empty), csis_on, csis_off
 //   F:704-723,872-878      allcsis_cmu_init, allcsis_on, allcsis_off
 //   F:2706-2712,2740-2744  PD_NOCL1C (2), PD_CSIS (4), PD_ALLCSIS (6)
 //   dt:21783-21792         pd_nocl1c@15861a80: cal_id 0xb1380002,
@@ -99,7 +99,9 @@
 // domain on (stock goes to the same reset path).
 //
 // The domains are powered on at probe and off at remove, only if all three
-// (and CSTAT, which csis_off also switches off) were off at probe. Each
+// (and CSTAT, CSIS's child, which nothing here switches) were off at probe.
+// CSTAT is only read (its STATUS, PMU+1f84, F:695); stock's csis_off
+// (F:629-633) does not touch it. Each
 // write is logged with the value before, the value written and the
 // read-back, and the stock line it comes from.
 
@@ -114,9 +116,8 @@
 #include <linux/regmap.h>
 #include <linux/sysfs.h>
 
-/* PMU (samsung,pmu-syscon), F:399-400, 615-617, 633-634, 721-722 */
+/* PMU (samsung,pmu-syscon), F:399-400, 615-617, 630-632, 721-722; CSTAT read only, F:695 */
 #define PMU_DCPHY_CONFIGURATION		0x0710	/* MIPI_DCPHY_M0S4S4S4S4S2 */
-#define PMU_CSTAT_CONFIGURATION		0x1f80
 #define PMU_CSTAT_STATUS		0x1f84
 #define PMU_PD_ON			BIT(0)
 
@@ -270,8 +271,6 @@ static const struct cam_step csis_off[] = {
 	W(BLK_PMU, 0x1f00, BIT(0), 0, "CSIS_CONFIGURATION", 630),
 	WAIT(0x1f04, BIT(0), 0, "CSIS_STATUS", 631),
 	W(BLK_PMU, PMU_DCPHY_CONFIGURATION, BIT(0), 0, "MIPI_DCPHY_M0S4S4S4S4S2_CONFIGURATION", 632),
-	W(BLK_PMU, PMU_CSTAT_CONFIGURATION, BIT(0), 0, "CSTAT_CONFIGURATION", 633),
-	WAIT(PMU_CSTAT_STATUS, BIT(0), 0, "CSTAT_STATUS", 634),
 };
 
 static const struct cam_step allcsis_on[] = {
