@@ -26,6 +26,13 @@ properties:
                  of clock supply to SoC
     deprecated: true
 
+  device-wakeup-gpios:
+    maxItems: 1
+    description:
+      The host's out-of-band wake line to the controller (BT_WAKE), on
+      boards whose controller sleeps out of band rather than in band. It
+      is held asserted while the controller is powered.
+
   vddaon-supply:
     description: VDD_AON supply regulator handle
 
