@@ -1931,6 +1931,7 @@ static int qca_setup(struct hci_uart *hu)
 	struct qca_btsoc_version ver;
 	struct qca_serdev *qcadev = NULL;
 	const char *soc_name;
+	bool edl_mode = false;
 	bool ibs_off = false;
 
 	if (hu->serdev)
@@ -2006,20 +2007,26 @@ retry:
 		ret = qca_read_soc_version(hdev, &ver, soc_type);
 		if (ret)
 			goto out;
+
+		edl_mode = qca_check_edl_mode(hdev, soc_type, ver);
 		break;
 
 	default:
 		qca_set_speed(hu, QCA_INIT_SPEED);
 	}
 
-	/* Setup user speed if needed */
+	/* Setup user speed if needed. A ROM in EDL mode ignores the
+	 * set-baudrate command: its setup runs at the initial speed.
+	 */
 	speed = qca_get_speed(hu, QCA_OPER_SPEED);
-	if (speed) {
+	if (speed && !edl_mode) {
 		ret = qca_set_speed(hu, QCA_OPER_SPEED);
 		if (ret)
 			goto out;
 
 		qca_baudrate = qca_get_baudrate_value(speed);
+	} else {
+		qca_baudrate = QCA_BAUDRATE_115200;
 	}
 
 	switch (soc_type) {
@@ -2042,7 +2049,7 @@ retry:
 
 	/* Setup patch / NVM configurations */
 	ret = qca_uart_setup(hdev, qca_baudrate, soc_type, ver,
-			firmware_name, rampatch_name, &ibs_off);
+			firmware_name, rampatch_name, edl_mode, &ibs_off);
 	if (!ret) {
 		if (ibs_off) {
 			bt_dev_info(hdev, "QCA in-band sleep off (NVM)");

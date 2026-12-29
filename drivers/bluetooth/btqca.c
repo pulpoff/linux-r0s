@@ -335,6 +335,12 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 		config->dnld_mode = tlv_patch->download_mode;
 		config->dnld_type = config->dnld_mode;
 
+		/* A ROM in EDL mode acks every segment, whatever the file asks */
+		if (config->edl_mode) {
+			config->dnld_mode = QCA_SKIP_EVT_NONE;
+			config->dnld_type = QCA_SKIP_EVT_NONE;
+		}
+
 		BT_DBG("TLV Type\t\t : 0x%x", type_len & 0x000000ff);
 		BT_DBG("Total Length           : %d bytes",
 		       le32_to_cpu(tlv_patch->total_size));
@@ -421,9 +427,13 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 
 				/* HCI transport layer parameters
 				 * enabling software inband sleep
-				 * onto controller side.
+				 * onto controller side. As the file
+				 * has it for a ROM in EDL mode: the
+				 * Galaxy S22's NVM has it off, as
+				 * that board sleeps out of band.
 				 */
-				tlv_nvm->data[0] |= 0x80;
+				if (!config->edl_mode)
+					tlv_nvm->data[0] |= 0x80;
 
 				/* UART Baud Rate */
 				if (soc_type >= QCA_WCN3991)
@@ -441,8 +451,10 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 
 				/* Sleep enable mask
 				 * enabling deep sleep feature on controller.
+				 * As the file has it for a ROM in EDL mode.
 				 */
-				tlv_nvm->data[0] |= 0x01;
+				if (!config->edl_mode)
+					tlv_nvm->data[0] |= 0x01;
 
 				break;
 			}
@@ -461,7 +473,8 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 
 static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 				const u8 *data, enum qca_tlv_dnld_mode mode,
-				enum qca_btsoc_type soc_type)
+				enum qca_btsoc_type soc_type, bool edl_mode,
+				bool last)
 {
 	struct sk_buff *skb;
 	struct edl_event_hdr *edl;
@@ -490,12 +503,31 @@ static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 		rtype = EDL_PATCH_TLV_REQ_CMD;
 	}
 
+	/* A ROM in EDL mode answers the last segment of a file with a vendor
+	 * event alone (ff 05 00 00 00 13 01), and no command complete: wait
+	 * for that event. qca_download_firmware() then injects the command
+	 * complete.
+	 */
+	if (edl_mode && last)
+		event_type = HCI_EV_VENDOR;
+
 	skb = __hci_cmd_sync_ev(hdev, EDL_PATCH_CMD_OPCODE, seg_size + 2, cmd,
 				event_type, HCI_INIT_TIMEOUT);
 	if (IS_ERR(skb)) {
 		err = PTR_ERR(skb);
 		bt_dev_err(hdev, "QCA Failed to send TLV segment (%d)", err);
 		return err;
+	}
+
+	/* A ROM in EDL mode acks the other segments with one byte more
+	 * (00 1e 03). A non-zero status has failed the command already.
+	 */
+	if (edl_mode && soc_type >= QCA_WCN3991) {
+		if (!last && skb->len > 1 && skb->data[1] != rtype) {
+			bt_dev_err(hdev, "QCA TLV ack rtype 0x%x", skb->data[1]);
+			err = -EIO;
+		}
+		goto out;
 	}
 
 	if (skb->len != rlen) {
@@ -614,7 +646,8 @@ static int qca_download_firmware(struct hci_dev *hdev,
 			config->dnld_mode = QCA_SKIP_EVT_NONE;
 
 		ret = qca_tlv_send_segment(hdev, segsize, segment,
-					   config->dnld_mode, soc_type);
+					   config->dnld_mode, soc_type,
+					   config->edl_mode, !remain);
 		if (ret)
 			goto out;
 
@@ -625,16 +658,95 @@ static int qca_download_firmware(struct hci_dev *hdev,
 	 * for every fw packet sent. They only respond with a vendor specific
 	 * event for the last packet. This optimization in the chip will
 	 * decrease the BT in initialization time. Here we will inject a command
-	 * complete event to avoid a command timeout error message.
+	 * complete event to avoid a command timeout error message. A ROM in
+	 * EDL mode answers the last segment with a vendor event too.
 	 */
 	if (config->dnld_type == QCA_SKIP_EVT_VSE_CC ||
-	    config->dnld_type == QCA_SKIP_EVT_VSE)
+	    config->dnld_type == QCA_SKIP_EVT_VSE || config->edl_mode)
 		ret = qca_inject_cmd_complete_event(hdev);
 
 out:
 	vfree(data);
 
 	return ret;
+}
+
+/* Some WCN6855-family SoCs of the GF variant, such as the QCA6490 of the
+ * Samsung Galaxy S22, come out of reset with their ROM in what Qualcomm's
+ * Android HAL calls EDL mode. That ROM ignores the set-baudrate command,
+ * refuses EDL configuration requests (board id, patch config) with status
+ * 0x10, acks every TLV segment whatever the file's download mode, and runs
+ * the downloaded patch only after the vendor command 0xfc69 has changed the
+ * mode (qca_edl_mode_change()).
+ *
+ * A board id request tells: such a ROM answers it at once with status 0x10,
+ * which hci_sync reports as -ETIMEDOUT, the error of a request that is not
+ * answered at all; the time it took tells the two apart. hci_qca asks before
+ * it changes the speed, and passes the answer to qca_uart_setup().
+ */
+bool qca_check_edl_mode(struct hci_dev *hdev, enum qca_btsoc_type soc_type,
+			struct qca_btsoc_version ver)
+{
+	unsigned long start = jiffies;
+	u8 cmd = EDL_GET_BID_REQ_CMD;
+	struct sk_buff *skb;
+
+	if (soc_type != QCA_WCN6855 ||
+	    (le32_to_cpu(ver.soc_id) & QCA_HSP_GF_SOC_MASK) != QCA_HSP_GF_SOC_ID)
+		return false;
+
+	skb = __hci_cmd_sync_ev(hdev, EDL_PATCH_CMD_OPCODE, EDL_PATCH_CMD_LEN,
+				&cmd, 0, HCI_INIT_TIMEOUT);
+	if (!IS_ERR(skb)) {
+		kfree_skb(skb);
+		return false;
+	}
+
+	if (PTR_ERR(skb) != -ETIMEDOUT ||
+	    !time_before(jiffies, start + HCI_INIT_TIMEOUT))
+		return false;
+
+	bt_dev_info(hdev, "QCA ROM in EDL mode");
+	return true;
+}
+EXPORT_SYMBOL_GPL(qca_check_edl_mode);
+
+/* Qualcomm's HAL sends the patch config request before the rampatch for these
+ * SoCs. A ROM in EDL mode refuses it (status 0x10, see above), so its answer
+ * is not checked.
+ */
+static void qca_edl_patch_config(struct hci_dev *hdev)
+{
+	const u8 cmd[] = { EDL_PATCH_CONFIG_CMD, 0x01, 0, 0, 0 };
+	struct sk_buff *skb;
+
+	skb = __hci_cmd_sync_ev(hdev, EDL_PATCH_CMD_OPCODE, sizeof(cmd), cmd,
+				0, HCI_INIT_TIMEOUT);
+	if (!IS_ERR(skb))
+		kfree_skb(skb);
+	else
+		bt_dev_dbg(hdev, "QCA patch config: %ld", PTR_ERR(skb));
+}
+
+/* Leave EDL mode once the rampatch and the NVM are down: the vendor command
+ * 0xfc69 with 0x00, which gets no command complete, and 500 ms for the patch
+ * to start, as Qualcomm's HAL does. Without it the controller answers nothing
+ * after the NVM.
+ */
+static int qca_edl_mode_change(struct hci_dev *hdev)
+{
+	const u8 param = 0x00;
+	int err;
+
+	err = __hci_cmd_send(hdev, QCA_EDL_MODE_CHANGE, sizeof(param), &param);
+	if (err < 0) {
+		bt_dev_err(hdev, "QCA EDL mode change failed (%d)", err);
+		return err;
+	}
+
+	msleep(500);
+
+	return 0;
 }
 
 static int qca_disable_soc_logging(struct hci_dev *hdev)
@@ -751,7 +863,7 @@ static void qca_get_nvm_name_by_board(char *fwname, size_t max_size,
 int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		   enum qca_btsoc_type soc_type, struct qca_btsoc_version ver,
 		   const char *firmware_name, const char *rampatch_name,
-		   bool *ibs_off)
+		   bool edl_mode, bool *ibs_off)
 {
 	struct qca_fw_config config = {};
 	const char *variant = "";
@@ -780,6 +892,11 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 
 	if (soc_type == QCA_WCN6750)
 		qca_send_patch_config_cmd(hdev);
+
+	if (edl_mode) {
+		config.edl_mode = true;
+		qca_edl_patch_config(hdev);
+	}
 
 	/* Download rampatch file */
 	config.type = TLV_TYPE_PATCH;
@@ -915,7 +1032,9 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 				 "qca/msnv%02x.bin", rom_ver);
 			break;
 		case QCA_WCN6855:
-			qca_read_fw_board_id(hdev, &boardid);
+			/* refused in EDL mode: the NVM without a board id */
+			if (!config.edl_mode)
+				qca_read_fw_board_id(hdev, &boardid);
 			qca_get_nvm_name_by_board(config.fwname, sizeof(config.fwname),
 						  "wcnhpnv", soc_type, ver, rom_ver, boardid);
 			break;
@@ -940,6 +1059,21 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		bt_dev_err(hdev, "QCA Failed to request file: %s (%d)",
 			   config.fwname, err);
 		return err;
+	}
+
+	/* Out of EDL mode, then the first HCI reset, the one that tells the
+	 * patch runs (Qualcomm's HAL also sends two)
+	 */
+	if (config.edl_mode) {
+		err = qca_edl_mode_change(hdev);
+		if (err < 0)
+			return err;
+
+		err = __hci_reset_sync(hdev);
+		if (err < 0) {
+			bt_dev_err(hdev, "QCA HCI_RESET after EDL mode failed (%d)", err);
+			return err;
+		}
 	}
 
 	switch (soc_type) {
