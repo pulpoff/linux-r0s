@@ -404,6 +404,21 @@
 };
 
 / {
+	/*
+	 * TEEGRIS, the secure OS: the two inter-world interrupts it raises to
+	 * the normal world (IWI_EVENT, IWI_PANIC), for Samsung's tzdev
+	 * (drivers/misc/tzdev). As the stock r0s DT: SPI 868 and 869, level
+	 * high (GIC hwirq 900/901, CONFIG_TZDEV_IWI_EVENT/PANIC of the stock
+	 * kernel). Its shared memory is the teegris@ed310000 reservation above.
+	 */
+	teegris {
+		compatible = "samsung,teegris";
+		interrupts = <GIC_SPI 868 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 869 IRQ_TYPE_LEVEL_HIGH 0>;
+	};
+};
+
+/ {
 	firmware {
 		acpm_ipc: power-management {
 			compatible = "samsung,exynos2200-acpm-ipc";
