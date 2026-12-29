@@ -223,6 +223,7 @@ struct qca_serdev {
 	struct hci_uart	 serdev_hu;
 	struct gpio_desc *bt_en;
 	struct gpio_desc *sw_ctrl;
+	struct gpio_desc *bt_wake;
 	struct clk	 *susclk;
 	enum qca_btsoc_type btsoc_type;
 	struct qca_power *bt_power;
@@ -1820,6 +1821,7 @@ static int qca_regulator_init(struct hci_uart *hu)
 
 	/* For wcn6750 need to enable gpio bt_en */
 	if (qcadev->bt_en) {
+		gpiod_set_value_cansleep(qcadev->bt_wake, 0);
 		gpiod_set_value_cansleep(qcadev->bt_en, 0);
 		msleep(50);
 		gpiod_set_value_cansleep(qcadev->bt_en, 1);
@@ -1828,6 +1830,14 @@ static int qca_regulator_init(struct hci_uart *hu)
 			sw_ctrl_state = gpiod_get_value_cansleep(qcadev->sw_ctrl);
 			bt_dev_dbg(hu->hdev, "SW_CTRL is %d", sw_ctrl_state);
 		}
+	}
+
+	/* BT_WAKE: low while BT_EN rises, then asserted for as long as the
+	 * controller is powered, so that it never sleeps out of band
+	 */
+	if (qcadev->bt_wake) {
+		gpiod_set_value_cansleep(qcadev->bt_wake, 1);
+		usleep_range(10000, 20000);
 	}
 
 	qca_set_speed(hu, QCA_INIT_SPEED);
@@ -2303,6 +2313,7 @@ static void qca_power_off(struct hci_uart *hu)
 
 	qcadev = serdev_device_get_drvdata(hu->serdev);
 	power = qcadev->bt_power;
+	gpiod_set_value_cansleep(qcadev->bt_wake, 0);
 
 	switch (soc_type) {
 	case QCA_WCN3988:
@@ -2566,6 +2577,14 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 			dev_err(&serdev->dev, "failed to acquire SW_CTRL gpio\n");
 			return PTR_ERR(qcadev->sw_ctrl);
 		}
+
+		qcadev->bt_wake = devm_gpiod_get_optional(&serdev->dev,
+							  "device-wakeup",
+							  GPIOD_OUT_LOW);
+		if (IS_ERR(qcadev->bt_wake))
+			return dev_err_probe(&serdev->dev,
+					     PTR_ERR(qcadev->bt_wake),
+					     "failed to acquire BT_WAKE gpio\n");
 
 		qcadev->susclk = devm_clk_get_optional(&serdev->dev, NULL);
 		if (IS_ERR(qcadev->susclk)) {
