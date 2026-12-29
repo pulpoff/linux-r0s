@@ -1918,12 +1918,35 @@ static int qca_configure_hfp_offload(struct hci_dev *hdev)
 	return 0;
 }
 
+/* A WCN6855 ROM in EDL mode ignores the set-baudrate command, but the patched
+ * firmware it runs after the setup takes it: move both sides to the operational
+ * speed now. The command complete for 0xfc48 comes back at the new speed within
+ * a millisecond; after it, a version read tells whether the controller is there.
+ */
+static int qca_edl_set_oper_speed(struct hci_uart *hu)
+{
+	unsigned int speed = qca_get_speed(hu, QCA_OPER_SPEED);
+	struct qca_btsoc_version ver;
+	int ret;
+
+	if (!speed || speed == qca_get_speed(hu, QCA_INIT_SPEED))
+		return 0;
+
+	ret = qca_set_speed(hu, QCA_OPER_SPEED);
+	if (ret)
+		return ret;
+
+	msleep(20);
+
+	return qca_read_soc_version(hu->hdev, &ver, qca_soc_type(hu));
+}
+
 static int qca_setup(struct hci_uart *hu)
 {
 	struct hci_dev *hdev = hu->hdev;
 	struct qca_data *qca = hu->priv;
 	unsigned int speed, qca_baudrate = QCA_BAUDRATE_115200;
-	unsigned int retries = 0;
+	unsigned int retries = 0, max_retries = MAX_INIT_RETRIES;
 	enum qca_btsoc_type soc_type = qca_soc_type(hu);
 	const char *firmware_name = qca_get_firmware_name(hu);
 	const char *rampatch_name = qca_get_rampatch_name(hu);
@@ -1931,7 +1954,7 @@ static int qca_setup(struct hci_uart *hu)
 	struct qca_btsoc_version ver;
 	struct qca_serdev *qcadev = NULL;
 	const char *soc_name;
-	bool edl_mode = false;
+	bool edl_mode = false, edl_speed_failed = false;
 	bool ibs_off = false;
 
 	if (hu->serdev)
@@ -2050,6 +2073,18 @@ retry:
 	/* Setup patch / NVM configurations */
 	ret = qca_uart_setup(hdev, qca_baudrate, soc_type, ver,
 			firmware_name, rampatch_name, edl_mode, &ibs_off);
+	if (!ret && edl_mode && !edl_speed_failed) {
+		ret = qca_edl_set_oper_speed(hu);
+		if (ret) {
+			/* Once more from power on, all at the initial speed */
+			bt_dev_warn(hdev, "QCA operational speed failed (%d): setup again at the initial speed",
+				    ret);
+			edl_speed_failed = true;
+			max_retries++;
+			goto out;
+		}
+	}
+
 	if (!ret) {
 		if (ibs_off) {
 			bt_dev_info(hdev, "QCA in-band sleep off (NVM)");
@@ -2080,7 +2115,7 @@ out:
 	if (ret) {
 		qca_power_off(hu);
 
-		if (retries < MAX_INIT_RETRIES) {
+		if (retries < max_retries) {
 			bt_dev_warn(hdev, "Retry BT power ON:%d", retries);
 			if (hu->serdev) {
 				serdev_device_close(hu->serdev);
