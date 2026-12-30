@@ -43,6 +43,9 @@
  *                      (at most 20 ms) and the <address bytes> reads then made.
  *                      Used only by the "otp" attribute.
  *
+ *   vibeos,hold-max-ms optional: the longest the "hold" attribute may keep the
+ *                      sensor powered (default 15000, at most 60000)
+ *
  * Probe only collects these and logs the plan: it switches nothing. Writing 1
  * to the "run" attribute runs power-on, the ID read passes and power-off once;
  * writing 1 to "otp" runs power-on, one ID pass, the OTP writes and reads, and
@@ -50,6 +53,21 @@
  * power-on step fails, power-off runs for what was switched on. Every step is
  * bounded: regulator enables wait their enable time, the I2C transfers time out
  * in the bus driver, the clock gate polls at most 100 us.
+ *
+ * For a streaming test, "hold" = 1 runs power-on and one ID pass and keeps the
+ * sensor powered; "hold" = 0, the end of vibeos,hold-max-ms, unbinding or
+ * rmmod run power-off. While it is held, the "table" attribute takes register
+ * accesses as text, one per line, executed in order, each I2C transfer bounded
+ * by the bus driver (a line that fails stops the table; "result" says where):
+ *   w8 AAAA VV           8-bit write to the 16-bit address AAAA
+ *   w16 AAAA VVVV        16-bit write (big endian, as the sensors take them)
+ *   burst AAAA VVVV ...  one transfer: AAAA, then up to 64 16-bit words
+ *                        (stock's burst writes, auto-increment)
+ *   r8 AAAA / r16 AAAA   a read, its value appended to "result"
+ *   delay US             at most 100000
+ *   # ...                a comment
+ * Writes reach nothing but the sensor's own registers on its own bus: no rail,
+ * pin, clock or SoC register is touched by "table".
  */
 
 #include <linux/clk.h>
@@ -67,6 +85,7 @@
 #include <linux/sprintf.h>
 #include <linux/stdarg.h>
 #include <linux/string.h>
+#include <linux/workqueue.h>
 
 #define CAMID_MAX_SUPPLIES	12
 #define CAMID_MAX_STEPS		24
@@ -77,6 +96,9 @@
 #define CAMID_MAX_PINS		4
 #define CAMID_MAX_PINCONFS	6
 #define CAMID_MAX_PINCFG	4
+#define CAMID_HOLD_MS		15000
+#define CAMID_HOLD_MAX_MS	60000
+#define CAMID_BURST_MAX		64
 
 /* drivers/pinctrl/samsung/pinctrl-samsung.h: enum pincfg_type, PINCFG_PACK() */
 #define SAMSUNG_PINCFG_TYPE_FUNC	0
@@ -135,6 +157,10 @@ struct camid {
 	u32 otp_wait_us;
 	int rlen;
 	char result[1024];
+	bool held;
+	u32 hold_max_ms;
+	struct delayed_work hold_off;
+	unsigned int tbl_lines, tbl_writes;
 };
 
 static __printf(2, 3) void camid_res(struct camid *c, const char *fmt, ...)
@@ -607,6 +633,210 @@ off:
 	return ret;
 }
 
+/* power-on and one ID pass, then the sensor stays powered: "hold" */
+static int camid_hold_on(struct camid *c)
+{
+	struct device *dev = c->dev;
+	int i, ret;
+
+	c->rlen = 0;
+	c->result[0] = 0;
+	c->tbl_lines = c->tbl_writes = 0;
+	camid_res(c, "%s @0x%02x (hold):", c->label, c->addr);
+	dev_info(dev, "%s: power-on (hold, at most %u ms)\n", c->label, c->hold_max_ms);
+	for (i = 0; i < c->non; i++) {
+		ret = camid_step_on(c, &c->on[i]);
+		if (ret) {
+			dev_err(dev, "%s: step %d '%s' failed (%d): power-off\n",
+				c->label, i, c->on[i].text, ret);
+			camid_res(c, " power-on step '%s' failed (%d)", c->on[i].text, ret);
+			goto off;
+		}
+		camid_delay(c->on[i].delay_us);
+	}
+	ret = camid_id_pass(c, 1);
+	if (ret)
+		goto off;
+	c->held = true;
+	schedule_delayed_work(&c->hold_off, msecs_to_jiffies(c->hold_max_ms));
+	camid_res(c, " | held");
+	return 0;
+off:
+	dev_info(dev, "%s: power-off\n", c->label);
+	camid_power_off(c);
+	return ret;
+}
+
+static void camid_hold_release(struct camid *c, const char *why)
+{
+	if (!c->held)
+		return;
+	c->held = false;
+	dev_info(c->dev, "%s: power-off (%s; table: %u lines, %u writes)\n", c->label, why,
+		 c->tbl_lines, c->tbl_writes);
+	camid_res(c, " | power-off (%s)", why);
+	camid_power_off(c);
+}
+
+static void camid_hold_expired(struct work_struct *w)
+{
+	struct camid *c = container_of(to_delayed_work(w), struct camid, hold_off);
+
+	mutex_lock(&c->lock);
+	if (c->held)
+		dev_warn(c->dev, "%s: hold expired after %u ms\n", c->label, c->hold_max_ms);
+	camid_hold_release(c, "hold expired");
+	mutex_unlock(&c->lock);
+}
+
+static int camid_write(struct camid *c, u8 *b, u16 len)
+{
+	struct i2c_msg msg = { .addr = c->addr, .flags = 0, .len = len, .buf = b };
+	int ret = i2c_transfer(c->adap, &msg, 1);
+
+	return ret == 1 ? 0 : ret < 0 ? ret : -EIO;
+}
+
+/* one "table" line; returns 0, or a negative errno that stops the table */
+static int camid_table_line(struct camid *c, char *line)
+{
+	u8 b[2 + 2 * CAMID_BURST_MAX];
+	char *tok, *op;
+	u32 reg, val;
+	int n, ret;
+
+	line = strim(line);
+	if (!*line || *line == '#')
+		return 0;
+	c->tbl_lines++;
+	op = strsep(&line, " \t");
+	tok = strsep(&line, " \t");
+	if (!tok)
+		return -EINVAL;
+	if (!strcmp(op, "delay")) {
+		if (kstrtou32(tok, 0, &val) || val > 100000)
+			return -EINVAL;
+		if (val >= 20000)
+			msleep(val / 1000);
+		else
+			camid_delay(val);
+		return 0;
+	}
+	if (kstrtou32(tok, 16, &reg) || reg > 0xffff)
+		return -EINVAL;
+	b[0] = reg >> 8;
+	b[1] = reg & 0xff;
+	if (!strcmp(op, "r8") || !strcmp(op, "r16")) {
+		ret = camid_read(c, reg, op[1] == '8' ? 1 : 2, &val);
+		if (ret)
+			return ret;
+		camid_res(c, " r%04x=%0*x", reg, op[1] == '8' ? 2 : 4, val);
+		dev_info(c->dev, "%s: table read 0x%04x = 0x%x\n", c->label, reg, val);
+		return 0;
+	}
+	if (!strcmp(op, "w8") || !strcmp(op, "w16")) {
+		bool w16 = op[1] == '1';
+
+		tok = strsep(&line, " \t");
+		if (!tok || kstrtou32(tok, 16, &val) || val > (w16 ? 0xffff : 0xff))
+			return -EINVAL;
+		if (w16) {
+			b[2] = val >> 8;
+			b[3] = val & 0xff;
+		} else {
+			b[2] = val;
+		}
+		ret = camid_write(c, b, w16 ? 4 : 3);
+		if (!ret)
+			c->tbl_writes++;
+		return ret;
+	}
+	if (!strcmp(op, "burst")) {
+		for (n = 0; n < CAMID_BURST_MAX && (tok = strsep(&line, " \t")); ) {
+			if (!*tok)
+				continue;
+			if (kstrtou32(tok, 16, &val) || val > 0xffff)
+				return -EINVAL;
+			b[2 + 2 * n] = val >> 8;
+			b[3 + 2 * n] = val & 0xff;
+			n++;
+		}
+		if (!n || (line && *strim(line)))
+			return -EINVAL;	/* none, or more than CAMID_BURST_MAX words */
+		ret = camid_write(c, b, 2 + 2 * n);
+		if (!ret)
+			c->tbl_writes++;
+		return ret;
+	}
+	return -EINVAL;
+}
+
+static ssize_t table_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	struct camid *c = dev_get_drvdata(dev);
+	char *copy, *p, *line;
+	unsigned int first = 0;
+	int ret = 0;
+
+	copy = kmemdup_nul(buf, count, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+	mutex_lock(&c->lock);
+	if (!c->held) {
+		ret = -EPERM;	/* only while "hold" keeps the sensor powered */
+		goto out;
+	}
+	first = c->tbl_lines;
+	for (p = copy; (line = strsep(&p, "\n")); ) {
+		ret = camid_table_line(c, line);
+		if (ret) {
+			dev_err(dev, "%s: table line %u '%s' failed (%d): table stopped\n",
+				c->label, c->tbl_lines, line, ret);
+			camid_res(c, " | table line %u failed (%d)", c->tbl_lines, ret);
+			break;
+		}
+	}
+	dev_info(dev, "%s: table: lines %u-%u, %u writes so far%s\n", c->label, first + 1,
+		 c->tbl_lines, c->tbl_writes, ret ? ", STOPPED" : "");
+out:
+	mutex_unlock(&c->lock);
+	kfree(copy);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(table);
+
+static ssize_t hold_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct camid *c = dev_get_drvdata(dev);
+	bool on;
+	int ret;
+
+	ret = kstrtobool(buf, &on);
+	if (ret)
+		return ret;
+	if (!on) {
+		cancel_delayed_work_sync(&c->hold_off);
+		mutex_lock(&c->lock);
+		camid_hold_release(c, "hold 0");
+		mutex_unlock(&c->lock);
+		return count;
+	}
+	mutex_lock(&c->lock);
+	ret = c->held ? -EBUSY : camid_hold_on(c);
+	mutex_unlock(&c->lock);
+	return ret ? ret : count;
+}
+
+static ssize_t hold_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct camid *c = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(c->held));
+}
+static DEVICE_ATTR_RW(hold);
+
 static ssize_t run_store(struct device *dev, struct device_attribute *attr,
 			 const char *buf, size_t count)
 {
@@ -620,6 +850,10 @@ static ssize_t run_store(struct device *dev, struct device_attribute *attr,
 	if (!go)
 		return count;
 	mutex_lock(&c->lock);
+	if (c->held) {
+		mutex_unlock(&c->lock);
+		return -EBUSY;
+	}
 	ret = camid_run(c, false);
 	mutex_unlock(&c->lock);
 	return ret ? ret : count;
@@ -641,6 +875,10 @@ static ssize_t otp_store(struct device *dev, struct device_attribute *attr,
 	if (!c->notpw)
 		return -EINVAL;
 	mutex_lock(&c->lock);
+	if (c->held) {
+		mutex_unlock(&c->lock);
+		return -EBUSY;
+	}
 	ret = camid_run(c, true);
 	mutex_unlock(&c->lock);
 	return ret ? ret : count;
@@ -663,6 +901,8 @@ static struct attribute *camid_attrs[] = {
 	&dev_attr_run.attr,
 	&dev_attr_otp.attr,
 	&dev_attr_result.attr,
+	&dev_attr_hold.attr,
+	&dev_attr_table.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(camid);
@@ -685,6 +925,11 @@ static int camid_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	c->dev = dev;
 	mutex_init(&c->lock);
+	INIT_DELAYED_WORK(&c->hold_off, camid_hold_expired);
+	c->hold_max_ms = CAMID_HOLD_MS;
+	of_property_read_u32(np, "vibeos,hold-max-ms", &c->hold_max_ms);
+	if (!c->hold_max_ms || c->hold_max_ms > CAMID_HOLD_MAX_MS)
+		return dev_err_probe(dev, -EINVAL, "vibeos,hold-max-ms\n");
 	if (of_property_read_string(np, "vibeos,name", &c->label))
 		c->label = dev_name(dev);
 	c->rlen = strscpy(c->result, "not run", sizeof(c->result));
@@ -809,7 +1054,9 @@ static void camid_remove(struct platform_device *pdev)
 {
 	struct camid *c = platform_get_drvdata(pdev);
 
+	cancel_delayed_work_sync(&c->hold_off);
 	mutex_lock(&c->lock);
+	c->held = false;
 	camid_power_off(c);
 	mutex_unlock(&c->lock);
 }
