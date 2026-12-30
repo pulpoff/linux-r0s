@@ -576,6 +576,15 @@ config R0S_CAMID
 	  of Samsung's kernel, reads its chip ID and powers it down again,
 	  all as its DT node describes. A bring-up tool, not a camera driver.
 
+config R0S_CAMPINS
+	tristate "Galaxy S22 camera pin states for kernels without them in the DT"
+	depends on OF && GPIOLIB && PINCTRL
+	help
+	  Sets the Galaxy S22 (r0s) camera clock and bus pins to the states
+	  given in its DT node when it binds, and to other given states when
+	  it unbinds, for a kernel whose boot DT has no pinctrl states for
+	  them. A bring-up tool for the camera test kits.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"

@@ -72,3 +72,4 @@ obj-y				+= amd-sbi/
 obj-$(CONFIG_MISC_RP1)		+= rp1/
 obj-$(CONFIG_INTEL_SSEI)	+= issei/
 obj-$(CONFIG_R0S_CAMID)		+= r0s-camid.o
+obj-$(CONFIG_R0S_CAMPINS)	+= r0s-campins.o
