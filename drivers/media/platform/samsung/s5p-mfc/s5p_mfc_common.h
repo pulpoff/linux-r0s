@@ -789,11 +789,16 @@ struct s5p_mfc_ctx {
 	int is_422;
 	int stride[VB2_MAX_PLANE_COUNT];
 
-	/* the SoC glue's frame rate, from the source buffers' timestamps */
+	/*
+	 * the SoC glue's frame rate, from the source buffers' timestamps or,
+	 * when they are frame numbers (GStreamer's), from when they come
+	 */
 	u64 soc_ts_min;
 	u64 soc_ts_max;
+	u64 soc_wall0;
 	unsigned int soc_ts_n;
 	unsigned int soc_fps;
+	bool soc_ts_whole;
 };
 
 /*

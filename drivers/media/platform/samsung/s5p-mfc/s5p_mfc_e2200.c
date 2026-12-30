@@ -70,12 +70,14 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/ioport.h>
+#include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/sizes.h>
+#include <linux/timekeeping.h>
 #include <linux/workqueue.h>
 #include <linux/soc/samsung/exynos2200-mfc-power.h>
 #include <media/videobuf2-dma-contig.h>
@@ -668,7 +670,14 @@ static int e2200_fw_region(struct e2200 *e)
  * and MIF floors and the BTS scenario of the steps are not asked: MIF is
  * the GPU driver's to set through ACPM, and two writers of one ACPM domain
  * would undo each other. A frame rate comes from the source buffers'
- * timestamps; until there is one, stock's DEC/ENC_DEFAULT_FPS (240).
+ * timestamps, as stock's does; until there is one, stock's
+ * DEC/ENC_DEFAULT_FPS (240). GStreamer's v4l2 elements put frame numbers
+ * there instead (whole seconds, gstv4l2bufferpool.c), so with whole-second
+ * or no timestamps the rate is how fast the buffers come, twice over: a
+ * player paced by its sink keeps about its rate, and a client as fast as
+ * the codec lets it, held to the clock's speed, still passes the next
+ * step's threshold and climbs. An encoder's rate set with S_PARM (the
+ * caps' framerate in GStreamer) comes first.
  */
 #define MFC0_ACPM_DVFS_CHAN		0	/* exynos2200-g3d.c G3D_ACPM_DVFS_CHAN */
 #define MFC0_ACPM_DVFS_ID		18	/* dfs_id 0xb040012, dt:20912 */
@@ -728,6 +737,11 @@ static u64 e2200_ctx_load(struct s5p_mfc_ctx *ctx, unsigned int *fps)
 	if (ctx->type == MFCINST_DECODER && mb > MFC_HD_RES_MB && mb < MFC_FHD_RES_MB)
 		mb = MFC_FHD_RES_MB;
 	*fps = ctx->soc_fps ?: MFC_DEFAULT_FPS;
+	if (ctx->type == MFCINST_ENCODER && ctx->enc_params.rc_framerate_num &&
+	    ctx->enc_params.rc_framerate_denom)
+		*fps = clamp_t(u32, DIV_ROUND_UP(ctx->enc_params.rc_framerate_num,
+						 ctx->enc_params.rc_framerate_denom),
+			       1, MFC_DEFAULT_FPS);
 
 	switch (ctx->codec_mode) {
 	case S5P_MFC_CODEC_H264_DEC:
@@ -753,7 +767,8 @@ static u64 e2200_ctx_load(struct s5p_mfc_ctx *ctx, unsigned int *fps)
 }
 
 /* the step and its MFC0 level (mfc_core_qos.c:880-976), under mfc_mutex */
-static u32 e2200_qos_khz(struct s5p_mfc_dev *dev, u64 *load, int *step, bool *dec)
+static u32 e2200_qos_khz(struct s5p_mfc_dev *dev, u64 *load, u64 *fps_all,
+			 int *step, bool *dec)
 {
 	const struct e2200_qos *t;
 	u64 hw_mb = 0, total_mb = 0, fps_sum = 0, sw;
@@ -777,6 +792,7 @@ static u32 e2200_qos_khz(struct s5p_mfc_dev *dev, u64 *load, int *step, bool *de
 		fps_sum += fps;
 	}
 	*load = 0;
+	*fps_all = fps_sum;
 	*step = -1;
 	if (!any)
 		return mfc0_levels_khz[0];
@@ -806,18 +822,18 @@ static u32 e2200_qos_khz(struct s5p_mfc_dev *dev, u64 *load, int *step, bool *de
 static void e2200_qos_update(struct s5p_mfc_dev *dev)
 {
 	struct e2200 *e = dev->soc_priv;
-	u64 load;
+	u64 load, fps;
 	int step;
 	bool dec;
 	u32 khz;
 
 	if (!e || !e->acpm)
 		return;
-	khz = e2200_qos_khz(dev, &load, &step, &dec);
+	khz = e2200_qos_khz(dev, &load, &fps, &step, &dec);
 	if (khz == READ_ONCE(e->khz_want))
 		return;
-	dev_info(e->d, "MFC0 clock: %u kHz asked (load %llu MB/s, %s step %d)\n",
-		 khz, load, step < 0 ? "no instance:" : dec ? "decoder" : "encoder", step);
+	dev_info(e->d, "MFC0 clock: %u kHz asked (load %llu MB/s at %llu fps, %s step %d)\n",
+		 khz, load, fps, step < 0 ? "no instance:" : dec ? "decoder" : "encoder", step);
 	WRITE_ONCE(e->khz_want, khz);
 	mod_delayed_work(system_freezable_wq, &e->dvfs_work, 0);
 }
@@ -861,27 +877,44 @@ later:
 	queue_delayed_work(system_freezable_wq, &e->dvfs_work, msecs_to_jiffies(1));
 }
 
-/* the frame rate from MFC_FPS_WINDOW source timestamps (decode order is fine: their span) */
+/*
+ * the frame rate of MFC_FPS_WINDOW source buffers: their timestamps' span
+ * (decode order is fine), or, when all are whole seconds (frame numbers)
+ * or none, twice the rate they were queued at
+ */
 static void e2200_src_queued(struct s5p_mfc_ctx *ctx, struct vb2_buffer *vb)
 {
-	u64 ts = vb->timestamp;
+	u64 ts = vb->timestamp, now = ktime_get_ns(), span, fps = 0;
+	u32 rem;
 
-	if (ts) {
-		if (!ctx->soc_ts_n) {
-			ctx->soc_ts_min = ts;
-			ctx->soc_ts_max = ts;
-		}
-		ctx->soc_ts_min = min(ctx->soc_ts_min, ts);
-		ctx->soc_ts_max = max(ctx->soc_ts_max, ts);
-		if (++ctx->soc_ts_n >= MFC_FPS_WINDOW) {
-			u64 span = ctx->soc_ts_max - ctx->soc_ts_min;
-
+	if (!ctx->soc_ts_n) {
+		ctx->soc_ts_min = ts;
+		ctx->soc_ts_max = ts;
+		ctx->soc_wall0 = now;
+		ctx->soc_ts_whole = true;
+	}
+	ctx->soc_ts_min = min(ctx->soc_ts_min, ts);
+	ctx->soc_ts_max = max(ctx->soc_ts_max, ts);
+	div_u64_rem(ts, NSEC_PER_SEC, &rem);
+	if (rem)
+		ctx->soc_ts_whole = false;
+	if (++ctx->soc_ts_n >= MFC_FPS_WINDOW) {
+		if (ctx->soc_ts_whole) {
+			span = now - ctx->soc_wall0;
 			if (span)
-				ctx->soc_fps = clamp_t(u64,
-					div64_u64((MFC_FPS_WINDOW - 1) * NSEC_PER_SEC + span / 2, span),
-					1, MFC_DEFAULT_FPS);
-			ctx->soc_ts_n = 0;
+				fps = div64_u64(2ULL * (MFC_FPS_WINDOW - 1) * NSEC_PER_SEC + span / 2,
+						span);
+			else
+				fps = MFC_DEFAULT_FPS;
+		} else {
+			span = ctx->soc_ts_max - ctx->soc_ts_min;
+			if (span)
+				fps = div64_u64((MFC_FPS_WINDOW - 1) * NSEC_PER_SEC + span / 2,
+						span);
 		}
+		if (fps)
+			ctx->soc_fps = clamp_t(u64, fps, 1, MFC_DEFAULT_FPS);
+		ctx->soc_ts_n = 0;
 	}
 	e2200_qos_update(ctx->dev);
 }
