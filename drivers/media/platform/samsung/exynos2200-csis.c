@@ -3,9 +3,11 @@
 // Exynos 2200 (s5e9925) MIPI CSI-2 receiver and raw capture: V4L2 video
 // node with a media controller graph (sensor -> video node), in the shape
 // of the Galaxy S9's exynos9810-csis, for libcamera's simple pipeline.
-// One instance drives one CSIS v8.0 link, its port of the shared DCPHY and
-// one CSIS WDMA channel; frames go to vb2 dma-contig buffers (MMAP or
-// DMABUF import/export, 32-bit addresses, contiguous: CMA, no SysMMU).
+// One instance drives one CSIS v8.0 link and one CSIS WDMA channel, and
+// its port of the shared DCPHY through the generic PHY API (the provider
+// is phy-exynos2200-dcphy, where the PHY code of this file went unchanged);
+// frames go to vb2 dma-contig buffers (MMAP or DMABUF import/export,
+// 32-bit addresses, contiguous: CMA, no SysMMU).
 //
 // The register layer, the hard check and every hardware sequence are
 // exynos2200-csis-raw's (the bring-up kits' driver), unchanged and cited
@@ -15,45 +17,54 @@
 //   v8h   .../csi/is-hw-csi-v8_0.h (register map, field positions)
 //   csi4  .../is-device-csi_v4.c   (the stream-on/off order)
 //   dma   .../is-device-camif-dma.c
-//   phy   .../csi/is-hw-phy.c      (the PHY setfile)
+//   phy   .../csi/is-hw-phy.c      (the PHY setfile, the rate rules)
 //   mphy  .../hardware/phy-exynos-mipi.c (PHY power gating, defaults)
 //   chain .../ischain/is-v10_1_0/is-hw-chain.c
-//   settle .../include/is-hw-settle-4nm-lpe.h (via chain:1111-1151)
 //   iclk  .../ischain/is-v10_1_0/setup-is-sensor.c
 //   ra    drivers/soc/samsung/cal-if/ra.c
 //   sfr   drivers/soc/samsung/cal-if/s5e9925/cmucal/cmucal-sfr.c
 //   soc   arch/arm64/boot/dts/exynos/s5e9925.dts
-//   r0s   .../camera/vendor/mcd/rsv/s5e9925-r0s_camera.dtsi
 // What this file adds is stock's streaming model for buffers it does not
 // own (csi4:1880-2050 is_isr_csi_dma, 720-831 csi_s_buf_addr): one address
 // slot (ADDR1, the only slot FCNTSEQ enables), written for the next frame
 // at each WDMA frame start, the DMA enable cleared for a frame with no
-// buffer; frame end completes the buffer. The PHY timing comes from the
-// sensor's link frequency with stock's tables (phy:22-72, settle).
+// buffer; frame end completes the buffer. The PHY rate comes from the
+// sensor's link frequency; the PHY provider turns it into stock's timing
+// (phy:22-72 and the settle tables).
+//
+// The PHY: phy_power_on, phy_configure and phy_power_off take the places of
+// the PHY power-on, csi_hw_s_phy_set and the PHY power-off in the stream
+// start and stop (csi4:2881, 3254), between the same link and WDMA writes.
+// The CSIS_VERSION read that begins csi_hw_s_phy_set (phy:166) is the
+// link's and stays here, right before phy_configure. The link's side of
+// the PHY stays here too: LANE_NUMBER, ENABLE_DAT and PHY_SEL. Whether the
+// port is C-PHY is the setfile cell of the "csis" PHY (phys = <&dcphy port
+// setfile>: setfile 0 D-PHY, 1 and 2 C-PHY, as phy-exynos2200-dcphy
+// documents them), read here from the phys property; the port cell must be
+// the link's (CSISn takes port csin).
 //
 // HARD CHECK (exynos2200-csis-raw's): no camera block is read or written
 // unless, read right before that very access, NOCL1C, CSIS and ALLCSIS
 // read on in their PMU STATUS, CMU_TOP's bus gates to them are not held
 // off, and the block's own clocks in CMU_CSIS / CMU_ALLCSIS are not held
-// off; DCPHY accesses also need its isolation released and this port's
-// power gating off. The power domains belong to exynos2200-cam-power
-// (vibeos,cam-power), referenced while bound. In the interrupt handlers a
-// refusal disables that interrupt (nothing could clear it).
+// off (the DCPHY's own check went with it to the PHY provider). The power
+// domains belong to exynos2200-cam-power (vibeos,cam-power), referenced
+// while bound. In the interrupt handlers a refusal disables that interrupt
+// (nothing could clear it).
 //
 // Not stock (each marked where it happens): the address slots other than
 // ADDR1 hold a scratch frame, so a moving frame pointer can only write
-// there; PG feedback that does not arrive within stock's 10 ms fails;
-// link interrupts are masked after a burst until the next frame start;
-// the WDMA common block, the first-open writes and the pattern generator
-// are shared by every instance, refcounted here. The C-PHY lane enable is
-// v8c:90-108's table, marked "TO DO" there but the same in every Samsung
-// CSIS release (notes/research-cphy-pdaf.txt).
+// there; link interrupts are masked after a burst until the next frame
+// start; the WDMA common block, the first-open writes and the pattern
+// generator are shared by every instance, refcounted here. The C-PHY lane
+// enable is v8c:90-108's table, marked "TO DO" there but the same in every
+// Samsung CSIS release (notes/research-cphy-pdaf.txt).
 //
 // DT (one node per receiver; reg = its link, as exynos2200-csis-raw):
 //   compatible = "vibeos,exynos2200-csis"; reg = <0x17030000 0x1000>;
 //   interrupts = <link SPI>, <WDMA channel SPI>; interrupt-names = "csis", "dma";
 //   samsung,pmu-syscon, vibeos,cam-power, vibeos,link, vibeos,wdma,
-//   vibeos,phy-setfile ("dphy", "cphy-gn3", "cphy-2la"), vibeos,interleave,
+//   phys = <&dcphy PORT SETFILE>; phy-names = "csis"; vibeos,interleave,
 //   optional vibeos,lrte, vibeos,descramble (the stock DT sensor mode's);
 //   port@0 { endpoint { remote-endpoint = <&sensor_ep>; data-lanes = <1 2 3 4>; }; };
 
@@ -70,6 +81,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
@@ -103,15 +115,8 @@ MODULE_PARM_DESC(verbose, "log every register write of the stream setup (default
 #define PMU_ALLCSIS_STATUS	0x2004
 #define PMU_DCPHY_CONFIG	0x0710
 #define PMU_PD_ON		BIT(0)
-/* DCPHY port power gating: "power-gating" of the port nodes (soc:15592-15626,
- * mphy:1047-1056); bits mphy:35-40, 1 = gated/isolated */
+/* DCPHY port power gating (soc:15592-15626), only logged here: phy-exynos2200-dcphy's */
 #define PMU_PG(port)		(0x0a88 + 4 * (port))
-#define PG_SCPRE		BIT(0)
-#define PG_SCALL		BIT(1)
-#define PG_SCPRE_FB		BIT(2)
-#define PG_SCALL_FB		BIT(3)
-#define PG_ISO_EN		BIT(4)
-#define PG_ALL			GENMASK(4, 0)
 
 /* CLK_CON_GAT: CG_VAL 21, MANUAL 20 (sfr:8303-8304, 6632-6633) */
 #define GATE_MANUAL		BIT(20)
@@ -221,179 +226,9 @@ MODULE_PARM_DESC(verbose, "log every register write of the stream setup (default
 
 enum csr_blk {
 	B_LINK0, B_LINK6 = B_LINK0 + NLINKS - 1,
-	B_DCPHY, B_SYSREG, B_WCMN, B_WDMA, B_FRO, B_CMU_CSIS, B_CMU_ALLCSIS,
+	B_SYSREG, B_WCMN, B_WDMA, B_FRO, B_CMU_CSIS, B_CMU_ALLCSIS,
 	B_SMMU0, B_SMMU1, B_TOP, B_NR
 };
-
-enum { IDX_FIX, IDX_STL, IDX_STL_CLK, IDX_SKW_CAL, IDX_SKW_DLY, IDX_BIA, IDX_NR };
-
-/* one stock setfile entry: <addr start width val index max_lane> (is-hw-phy.h:64-71) */
-struct csr_sf {
-	u16 addr;
-	u8 start, width;
-	u32 val;
-	u8 index, max_lane;
-	u16 line;
-};
-
-/* soc:15839-15878 dphy-setfile@00 (front, tele; live phandle 0x180) */
-static const struct csr_sf dphy_comm[] = {
-	{ 0x1000, 0, 32, 0x10, IDX_BIA, 0, 15843 },	/* M_BIAS_CON0 */
-	{ 0x1004, 0, 32, 0x110, IDX_BIA, 0, 15844 },	/* M_BIAS_CON1 */
-	{ 0x1008, 0, 32, 0x3223, IDX_BIA, 0, 15845 },	/* M_BIAS_CON2 */
-	{ 0x1010, 0, 32, 0x200, IDX_BIA, 0, 15846 },	/* M_BIAS_CON4 */
-	{ 0x1114, 0, 32, 0x500, IDX_BIA, 0, 15847 },	/* M_PLL_CON5 */
-	{ 0x1118, 0, 32, 0x8e, IDX_BIA, 0, 15848 },	/* M_PLL_CON6 */
-	{ 0x111c, 0, 32, 0x3d40, IDX_BIA, 0, 15849 },	/* M_PLL_CON7 */
-	{ 0x1120, 0, 32, 0x1e00, IDX_BIA, 0, 15850 },	/* M_PLL_CON8 */
-	{ 0x1124, 0, 32, 0x1300, IDX_BIA, 0, 15851 },	/* M_PLL_CON9 */
-	{ 0x04, 0, 32, 0x3d40, IDX_FIX, 0, 15852 },	/* SC_GNR_CON1 */
-	{ 0x08, 0, 32, 0x04, IDX_FIX, 0, 15853 },	/* SC_ANA_CON0 */
-	{ 0x0c, 0, 32, 0xa0f0, IDX_FIX, 0, 15854 },	/* SC_ANA_CON1 */
-	{ 0x10, 0, 32, 0x02, IDX_FIX, 0, 15855 },	/* SC_ANA_CON2 */
-	{ 0x14, 0, 32, 0x8600, IDX_FIX, 0, 15856 },	/* SC_ANA_CON3 */
-	{ 0x18, 0, 32, 0x4000, IDX_FIX, 0, 15857 },	/* SC_ANA_CON4 */
-	{ 0x30, 0, 32, 0x309, IDX_FIX, 0, 15858 },	/* SC_TIME_CON0 */
-	{ 0x40, 0, 32, 0x01, IDX_FIX, 0, 15859 },	/* SC_DATA_CON0 */
-	{ 0x00, 0, 32, 0x01, IDX_FIX, 0, 15860 },	/* SC_GNR_CON0: clock lane on, last */
-};
-
-static const struct csr_sf dphy_lane[] = {
-	{ 0x04, 0, 32, 0x3d40, IDX_FIX, 4, 15864 },	/* SD_GNR_CON1 */
-	{ 0x08, 0, 32, 0x04, IDX_FIX, 4, 15865 },	/* SD_ANA_CON0 */
-	{ 0x0c, 0, 32, 0xa0f0, IDX_FIX, 4, 15866 },	/* SD_ANA_CON1 */
-	{ 0x10, 0, 32, 0x02, IDX_FIX, 4, 15867 },	/* SD_ANA_CON2 */
-	{ 0x10, 8, 2, 0x00, IDX_SKW_DLY, 4, 15868 },	/* SD_ANA_CON2 [9:8] skew_delay_sel */
-	{ 0x14, 0, 32, 0x8600, IDX_FIX, 4, 15869 },	/* SD_ANA_CON3 */
-	{ 0x18, 0, 32, 0x2000, IDX_FIX, 4, 15870 },	/* SD_ANA_CON4, all lanes */
-	{ 0x18, 0, 32, 0x4000, IDX_FIX, 3, 15871 },	/* SD_ANA_CON4, lanes 0-2 */
-	{ 0x30, 0, 8, 0x00, IDX_STL, 4, 15872 },	/* SD_TIME_CON0 [7:0] settle */
-	{ 0x30, 8, 1, 0x00, IDX_STL_CLK, 4, 15873 },	/* SD_TIME_CON0 [8] settle_clk_sel */
-	{ 0x34, 0, 32, 0x03, IDX_FIX, 4, 15874 },	/* SD_TIME_CON1 */
-	{ 0x40, 0, 1, 0x00, IDX_SKW_CAL, 4, 15875 },	/* SD_DESKEW_CON0 [0] skew_cal_en */
-	{ 0x50, 0, 32, 0x81a, IDX_FIX, 4, 15876 },	/* SD_DESKEW_CON4 */
-	{ 0x00, 0, 32, 0x01, IDX_FIX, 4, 15877 },	/* SD_GNR_CON0: lane on, last */
-};
-
-/* r0s:1565-1600 cphy-gn3-setfile (main) and r0s:1602-1637 cphy-2la-setfile (UW):
- * one bias table (gn3's lines; 2la's equal values are at r0s:1605-1613), the trio
- * tables differ only in ANA_CON0..2 */
-static const struct csr_sf cphy_comm[] = {
-	{ 0x1000, 0, 32, 0x10, IDX_BIA, 0, 1568 },
-	{ 0x1004, 0, 32, 0x110, IDX_BIA, 0, 1569 },
-	{ 0x1008, 0, 32, 0x3223, IDX_BIA, 0, 1570 },
-	{ 0x1010, 0, 32, 0x240, IDX_BIA, 0, 1571 },
-	{ 0x1114, 0, 32, 0x500, IDX_BIA, 0, 1572 },
-	{ 0x1118, 0, 32, 0x10, IDX_BIA, 0, 1573 },
-	{ 0x111c, 0, 32, 0x3d40, IDX_BIA, 0, 1574 },
-	{ 0x1120, 0, 32, 0x1e00, IDX_BIA, 0, 1575 },
-	{ 0x1124, 0, 32, 0x1300, IDX_BIA, 0, 1576 },
-};
-
-#define CPHY_LANE(a0, a1, a2, l)					\
-	{ 0x04, 0, 32, 0x3d40, IDX_FIX, 3, (l) + 0 },			\
-	{ 0x08, 0, 32, (a0), IDX_FIX, 3, (l) + 1 },			\
-	{ 0x0c, 0, 32, (a1), IDX_FIX, 3, (l) + 2 },			\
-	{ 0x10, 0, 32, (a2), IDX_FIX, 3, (l) + 3 },			\
-	{ 0x14, 0, 32, 0x8600, IDX_FIX, 3, (l) + 4 },			\
-	{ 0x18, 0, 32, 0x4040, IDX_FIX, 3, (l) + 5 },			\
-	{ 0x1c, 0, 32, 0x2200, IDX_FIX, 3, (l) + 6 },			\
-	{ 0x20, 0, 32, 0x0e08, IDX_FIX, 3, (l) + 7 },			\
-	{ 0x24, 0, 32, 0x40, IDX_FIX, 3, (l) + 8 },			\
-	{ 0x30, 0, 8, 0x00, IDX_STL, 3, (l) + 9 },			\
-	{ 0x30, 8, 1, 0x00, IDX_STL_CLK, 3, (l) + 10 },			\
-	{ 0x34, 0, 32, 0x34, IDX_FIX, 3, (l) + 11 },			\
-	{ 0x5c, 0, 32, 0x1000, IDX_FIX, 3, (l) + 12 },			\
-	{ 0x64, 0, 32, 0x1501, IDX_FIX, 3, (l) + 13 },			\
-	{ 0x68, 0, 32, 0x23, IDX_FIX, 3, (l) + 14 },			\
-	{ 0x9c, 0, 32, 0x80, IDX_FIX, 3, (l) + 15 },			\
-	{ 0x00, 0, 32, 0x01, IDX_FIX, 3, (l) + 18 }
-
-static const struct csr_sf cphy_gn3_lane[] = { CPHY_LANE(0xf3, 0xb749, 0x00, 1580) };
-static const struct csr_sf cphy_2la_lane[] = { CPHY_LANE(0x77, 0x9f41, 0x05, 1617) };
-
-static const struct csr_setfile {
-	const char *name, *src;
-	bool cphy;
-	const struct csr_sf *comm, *lane;
-	unsigned int ncomm, nlane;
-} csr_setfiles[] = {
-	{ "dphy", "soc", false, dphy_comm, dphy_lane, ARRAY_SIZE(dphy_comm), ARRAY_SIZE(dphy_lane) },
-	{ "cphy-gn3", "r0s", true, cphy_comm, cphy_gn3_lane, ARRAY_SIZE(cphy_comm),
-	  ARRAY_SIZE(cphy_gn3_lane) },
-	{ "cphy-2la", "r0s", true, cphy_comm, cphy_2la_lane, ARRAY_SIZE(cphy_comm),
-	  ARRAY_SIZE(cphy_2la_lane) },
-};
-
-/* mphy:387-470 __set_def_cfg_0800_0000_combo: the registers zeroed at power-on */
-static const u16 def_sc[] = { 0x000, 0x004, 0x008, 0x00c, 0x010, 0x014, 0x018, 0x01c,
-			      0x030, 0x040, 0x070, 0x074 };
-static const u16 def_csd[] = { 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24,
-			       0x30, 0x34, 0x38, 0x40, 0x44, 0x48, 0x4c, 0x50, 0x5c, 0x60,
-			       0x64, 0x68, 0x6c, 0x70, 0x74, 0x78, 0x7c, 0x80, 0x84, 0x88,
-			       0x8c, 0x90, 0x94, 0x98, 0x9c, 0xa0 };
-static const u16 def_sd[] = { 0x400, 0x404, 0x408, 0x40c, 0x410, 0x414, 0x418, 0x430,
-			      0x434, 0x438, 0x440, 0x444, 0x448, 0x44c, 0x450, 0x470,
-			      0x474, 0x47c, 0x484, 0x488, 0x490, 0x494, 0x498, 0x4a0 };
-
-
-/* stock's PHY timing from the lane rate (phy:22-72, is-hw-chain.c:1111-1151) */
-struct csis_settle {
-	u16 hi, lo;	/* Mbps (Msps for C-PHY), descending ranges */
-	u8 settle;
-};
-
-/* is_csi_settle_table: 643 pairs (80..6500 Mbps) -> 100 ranges; equal to stock's lookup at 0..9000 Mbps: yes */
-static const struct csis_settle settle_table_ranges[] = {
-	{ 6500, 6450, 37 }, { 6440, 6280, 36 }, { 6270, 6120, 35 }, { 6110, 5950, 34 },
-	{ 5940, 5780, 33 }, { 5770, 5610, 32 }, { 5600, 5450, 31 }, { 5440, 5280, 30 },
-	{ 5270, 5110, 29 }, { 5100, 4940, 28 }, { 4930, 4780, 27 }, { 4770, 4610, 26 },
-	{ 4600, 4440, 25 }, { 4430, 4280, 24 }, { 4270, 4110, 23 }, { 4100, 3940, 22 },
-	{ 3930, 3770, 21 }, { 3760, 3610, 20 }, { 3600, 3440, 19 }, { 3430, 3270, 18 },
-	{ 3260, 3100, 17 }, { 3090, 2940, 16 }, { 2930, 2770, 15 }, { 2760, 2600, 14 },
-	{ 2590, 2430, 13 }, { 2420, 2270, 12 }, { 2260, 2100, 11 }, { 2090, 1930, 10 },
-	{ 1920, 1760, 9 }, { 1750, 1600, 8 }, { 1590, 1500, 7 }, { 1490, 1490, 73 },
-	{ 1480, 1470, 72 }, { 1460, 1450, 71 }, { 1440, 1430, 70 }, { 1420, 1410, 69 },
-	{ 1400, 1390, 68 }, { 1380, 1370, 67 }, { 1360, 1340, 66 }, { 1330, 1320, 65 },
-	{ 1310, 1300, 64 }, { 1290, 1280, 63 }, { 1270, 1260, 62 }, { 1250, 1240, 61 },
-	{ 1230, 1220, 60 }, { 1210, 1200, 59 }, { 1190, 1180, 58 }, { 1170, 1160, 57 },
-	{ 1150, 1140, 56 }, { 1130, 1110, 55 }, { 1100, 1090, 54 }, { 1080, 1070, 53 },
-	{ 1060, 1050, 52 }, { 1040, 1030, 51 }, { 1020, 1010, 50 }, { 1000, 990, 49 },
-	{ 980, 970, 48 }, { 960, 950, 47 }, { 940, 930, 46 }, { 920, 910, 45 }, { 900, 880, 44 },
-	{ 870, 860, 43 }, { 850, 840, 42 }, { 830, 820, 41 }, { 810, 800, 40 }, { 790, 780, 39 },
-	{ 770, 760, 38 }, { 750, 740, 37 }, { 730, 720, 36 }, { 710, 700, 35 }, { 690, 670, 34 },
-	{ 660, 650, 33 }, { 640, 630, 32 }, { 620, 610, 31 }, { 600, 590, 30 }, { 580, 570, 29 },
-	{ 560, 550, 28 }, { 540, 530, 27 }, { 520, 510, 26 }, { 500, 490, 25 }, { 480, 470, 24 },
-	{ 460, 440, 23 }, { 430, 420, 22 }, { 410, 400, 21 }, { 390, 380, 20 }, { 370, 360, 19 },
-	{ 350, 340, 18 }, { 330, 320, 17 }, { 310, 300, 16 }, { 290, 280, 15 }, { 270, 260, 14 },
-	{ 250, 240, 13 }, { 230, 210, 12 }, { 200, 190, 11 }, { 180, 170, 10 }, { 160, 150, 9 },
-	{ 140, 130, 8 }, { 120, 110, 7 }, { 100, 90, 6 }, { 80, 80, 5 },
-};
-/* is_csi_settle_table_cphy: 593 pairs (80..6000 Mbps) -> 2 ranges; equal to stock's lookup at 0..9000 Mbps: yes */
-static const struct csis_settle settle_table_cphy_ranges[] = {
-	{ 6000, 1000, 7 }, { 990, 80, 8 },
-};
-
-/* is_hw_find_settle: ALIGN(rate, 10), above the table the first entry's
- * settle, below it the last one's (kits/tools/settle2c.py checks these
- * ranges against stock's binary search at every rate 0-9000) */
-static u32 csis_find_settle(u32 mbps, bool cphy)
-{
-	const struct csis_settle *t = cphy ? settle_table_cphy_ranges : settle_table_ranges;
-	unsigned int i, n = cphy ? ARRAY_SIZE(settle_table_cphy_ranges) :
-				   ARRAY_SIZE(settle_table_ranges);
-	u32 a = ALIGN(mbps, 10);
-
-	if (a > t[0].hi)
-		return t[0].settle;
-	for (i = 0; i < n; i++)
-		if (a >= t[i].lo && a <= t[i].hi)
-			return t[i].settle;
-	return t[n - 1].settle;
-}
-
-#define PHY_REF_SPEED		1500	/* phy:19 */
-#define CPHY_REF_SPEED		500	/* phy:20 */
 
 struct csis_format {
 	u32 code;
@@ -441,6 +276,7 @@ enum { ARM_NONE, ARM_TPG, ARM_SENSOR };
 struct csr {
 	struct device *dev;
 	struct regmap *pmu;
+	struct phy *phy;		/* this link's DCPHY port (phy-exynos2200-dcphy) */
 	struct device *power;		/* exynos2200-cam-power, referenced while bound */
 	struct module *power_owner;
 	struct device_link *power_link;
@@ -451,18 +287,17 @@ struct csr {
 		void __iomem *va;	/* only through csr_rd/csr_wr* */
 	} m[B_NR];
 
-	/* from the node */
-	u32 link, wdma, port, lanes, interleave;
-	bool lrte, descramble;
-	const struct csr_setfile *sf;
+	/* from the node; port and setfile are the cells of the "csis" PHY */
+	u32 link, wdma, port, setfile, lanes, interleave;
+	bool cphy, lrte, descramble;
 
 	/* per stream (set before the hardware is touched) */
-	u32 width, height, fmt, stride, tpg_fps, mbps;
-	u32 sf_val[IDX_NR];
+	u32 width, height, fmt, stride, tpg_fps;
+	unsigned long phy_rate;		/* Hz: D-PHY bits a lane, C-PHY symbols a trio */
 	struct csr_isp_ch isp[4];
 
 	int armed;
-	bool mod_on, phy_on, req_link_qch, req_dma_qch, common_held;
+	bool mod_on, phy_on, req_link_qch, req_dma_qch, common_held;	/* phy_on: phy_power_off owed */
 	unsigned int refused;
 
 	/* V4L2 */
@@ -540,9 +375,6 @@ static unsigned int csr_clks(struct csr *c, int b, struct csr_clk *o)
 		return n;
 	}
 	switch (b) {
-	case B_DCPHY:
-		o[n++] = (struct csr_clk){ B_CMU_CSIS, 0x2058, false, "RSTNSYNC_CLK_CSIS_DCPHY" };
-		break;
 	case B_SYSREG:
 		o[n++] = (struct csr_clk){ B_CMU_CSIS, 0x2074, false, "SYSREG_CSIS_PCLK" };
 		o[n++] = (struct csr_clk){ B_CMU_CSIS, 0x3060, true, "QCH_SYSREG_CSIS" };	/* sfr:3346 */
@@ -618,14 +450,6 @@ static int csr_may(struct csr *c, int b, u32 off, const char *what)
 				 (v & GATE_MANUAL) && !(v & GATE_CG_VAL))
 			return csr_refuse(c, why, clk[i].name, v);
 	}
-	if (b == B_DCPHY) {
-		v = csr_pmu_rd(c, PMU_DCPHY_CONFIG);
-		if (!(v & BIT(0)))
-			return csr_refuse(c, why, "MIPI_DCPHY_CONFIGURATION (isolation)", v);
-		v = csr_pmu_rd(c, PMU_PG(c->port));
-		if (v & PG_ALL)
-			return csr_refuse(c, why, "this port's PHY power gating", v);
-	}
 	return 0;
 }
 
@@ -683,172 +507,24 @@ static int csr_w1c(struct csr *c, int b, u32 off, u32 *v)
 	return ret;
 }
 
-/* PMU writes: regmap_update_bits as stock's PHY driver (mphy:116-137) */
-static int csr_pmu_upd(struct csr *c, u32 off, u32 mask, u32 val, const char *name,
-		       const char *src)
+/* ------------------------------------------------------------ the DCPHY port */
+
+/* csi_hw_s_phy_set, phy:156-200: its first access, the link's CSIS_VERSION (phy:166),
+ * then the rest in phy-exynos2200-dcphy (phy_configure: the timing from the rate, the
+ * reset, the setfile, the reset release) */
+static int csis_phy_set(struct csr *c)
 {
-	u32 old = csr_pmu_rd(c, off);
-	int ret = regmap_update_bits(c->pmu, off, mask, val);
-
-	dev_info(c->dev, "W PMU+%04x %s: %08x -> [%08x] %08x, read back %08x (%s)%s\n", off, name,
-		 old, mask, val, csr_pmu_rd(c, off), src, ret ? " FAILED" : "");
-	return ret;
-}
-
-/* mphy:98-111 wait_feedback_bit: 1000 x udelay(10) */
-static int csr_pg_wait(struct csr *c, u32 off, u32 bit, bool exp, const char *src)
-{
-	unsigned int i;
-	u32 v = 0;
-
-	for (i = 0; i < 1000; i++) {
-		udelay(10);
-		v = csr_pmu_rd(c, off);
-		if (!!(v & bit) == exp) {
-			dev_info(c->dev, "P PMU+%04x bit %d == %d after %u x 10 us (%s)\n", off,
-				 __ffs(bit), exp, i + 1, src);
-			return 0;
-		}
-	}
-	/* not stock: stock goes on regardless */
-	dev_err(c->dev, "P PMU+%04x bit %d never read %d in 10 ms (%08x) (%s)\n", off,
-		__ffs(bit), exp, v, src);
-	return -ETIMEDOUT;
-}
-
-/* ------------------------------------------------------------ DCPHY */
-
-/* phy_power_on: mphy:252-261 (no LDOs on these nodes), mphy:121-137, 363-470 */
-static int csr_phy_on(struct csr *c)
-{
-	u32 pg = PMU_PG(c->port), base = 0x1300 + 0x800 * c->port, v;
-	unsigned int i, p, l;
-	int ret;
-
-	/* bias/PLL is shared by the ports: stock zeroes it only for the first one powered
-	 * (mphy:531-536). Nothing else drives a CSIS port on this kernel: the others are
-	 * only logged. */
-	for (p = 0; p < 4; p++)
-		dev_info(c->dev, "R PMU+%04x port csi%u power gating %08x\n", PMU_PG(p), p,
-			 csr_pmu_rd(c, PMU_PG(p)));
-	c->phy_on = true;		/* from here on, csr_phy_off() undoes it */
-	/* stock's probe gates every port at boot (mphy:1088-1089 -> mphy:116-133), which
-	 * this kernel never did: if this port is not found gated, gate it as stock first */
-	v = csr_pmu_rd(c, pg);
-	if ((v & PG_ALL) != PG_ALL) {
-		dev_info(c->dev, "port csi%u not gated as stock's probe leaves it (%08x): gating first\n",
-			 c->port, v);
-		ret = csr_pmu_upd(c, pg, PG_ISO_EN, PG_ISO_EN, "PG ISO_EN", "mphy:116-119") ?:
-		      csr_pmu_upd(c, pg, PG_SCALL, PG_SCALL, "PG SCALL", "mphy:121-123") ?:
-		      csr_pg_wait(c, pg, PG_SCALL_FB, true, "mphy:124-126") ?:
-		      csr_pmu_upd(c, pg, PG_SCPRE, PG_SCPRE, "PG SCPRE", "mphy:128-130") ?:
-		      csr_pg_wait(c, pg, PG_SCPRE_FB, true, "mphy:131-133");
-		if (ret)
-			return ret;
-	}
-	usleep_range(100, 101);		/* mphy:252 */
-	usleep_range(100, 101);		/* mphy:261 */
-	ret = csr_pmu_upd(c, pg, PG_SCALL, 0, "PG SCALL", "mphy:121-123") ?:
-	      csr_pg_wait(c, pg, PG_SCALL_FB, false, "mphy:124-126") ?:
-	      csr_pmu_upd(c, pg, PG_SCPRE, 0, "PG SCPRE", "mphy:128-130") ?:
-	      csr_pg_wait(c, pg, PG_SCPRE_FB, false, "mphy:131-133") ?:
-	      csr_pmu_upd(c, pg, PG_ISO_EN, 0, "PG ISO_EN", "mphy:135-137");
-	if (ret)
-		return ret;
-
-	/* __set_def_cfg_0800_0000_bias_pll, mphy:363-385 */
-	for (i = 0; i < 6 && !ret; i++)
-		ret = csr_wr(c, B_DCPHY, 0x1000 + 4 * i, 0, "M_BIAS_CON", "mphy:369-374");
-	for (i = 0; i < 10 && !ret; i++)
-		ret = csr_wr(c, B_DCPHY, 0x1100 + 4 * i, 0, "M_PLL_CON", "mphy:375-384");
-	/* __set_def_cfg_0800_0000_combo, mphy:387-470 */
-	for (i = 0; i < ARRAY_SIZE(def_sc) && !ret; i++)
-		ret = csr_wr(c, B_DCPHY, base + def_sc[i], 0, "SC default", "mphy:393-404");
-	for (l = 0; l < 3; l++)
-		for (i = 0; i < ARRAY_SIZE(def_csd) && !ret; i++)
-			ret = csr_wr(c, B_DCPHY, base + 0x100 * (l + 1) + def_csd[i], 0,
-				     "CSD default", "mphy:406-444");
-	for (i = 0; i < ARRAY_SIZE(def_sd) && !ret; i++)
-		ret = csr_wr(c, B_DCPHY, base + def_sd[i], 0, "SD default", "mphy:447-470");
-	return ret;
-}
-
-/* phy_power_off: mphy:938-948, 116-133, 273 */
-static int csr_phy_off(struct csr *c)
-{
-	u32 pg = PMU_PG(c->port);
-	int ret;
-
-	if (!c->phy_on)
-		return 0;
-	ret = csr_pmu_upd(c, pg, PG_ISO_EN, PG_ISO_EN, "PG ISO_EN", "mphy:116-119") ?:
-	      csr_pmu_upd(c, pg, PG_SCALL, PG_SCALL, "PG SCALL", "mphy:121-123") ?:
-	      csr_pg_wait(c, pg, PG_SCALL_FB, true, "mphy:124-126") ?:
-	      csr_pmu_upd(c, pg, PG_SCPRE, PG_SCPRE, "PG SCPRE", "mphy:128-130") ?:
-	      csr_pg_wait(c, pg, PG_SCPRE_FB, true, "mphy:131-133");
-	usleep_range(1000, 1001);	/* mphy:273 */
-	if (!ret)
-		c->phy_on = false;
-	return ret;
-}
-
-/* csi_hw_s_phy_set, phy:156-200 -> set_phy_cfg_dcphy phy:130-155 */
-static int csr_phy_set(struct csr *c)
-{
-	const struct csr_setfile *sf = c->sf;
-	u32 base = 0x1300 + 0x800 * c->port, lanes = c->lanes, v, val;
-	unsigned int i, l;
-	char src[24];
+	union phy_configure_opts opts = {
+		.mipi_dphy = { .hs_clk_rate = c->phy_rate, .lanes = c->lanes },
+	};
+	u32 v;
 	int ret;
 
 	ret = csr_rd(c, B_LINK0 + c->link, L_VERSION, &v);	/* phy:166, v8c:33-36 */
 	if (ret)
 		return ret;
 	dev_info(c->dev, "R %s+0000 CSIS_VERSION %08x (phy:166)\n", c->m[B_LINK0 + c->link].name, v);
-	/* reset assert, phy:182 -> mphy:951-957, 196-201 */
-	ret = csr_rmw(c, B_SYSREG, S_PHY_CON, BIT(c->port), 0, "MIPI_RESETN_DCPHY (assert)",
-		      "mphy:196-201") ?:
-	      csr_rd(c, B_SYSREG, S_PHY_CON, &v);		/* mphy:203 */
-	if (ret)
-		return ret;
-	/* reset_analog_logic, phy:74-90 */
-	if (!sf->cphy)
-		ret = csr_wr(c, B_DCPHY, base, 0, "SC_GNR_CON0", "phy:80");
-	for (l = 0; l < lanes && !ret; l++)
-		ret = csr_wr(c, B_DCPHY, base + 0x100 * (l + 1), 0, "SD_GNR_CON0", "phy:82-86");
-	if (ret)
-		return ret;
-	usleep_range(200, 201);		/* phy:89 */
-	/* set_common_setfile, phy:92-107: index 5 entries on the bias block */
-	for (i = 0; i < sf->ncomm && !ret; i++) {
-		const struct csr_sf *e = &sf->comm[i];
-
-		snprintf(src, sizeof(src), "phy:101 %s:%u", sf->src, e->line);
-		ret = csr_rmw(c, B_DCPHY, (e->index == IDX_BIA ? 0 : base) + e->addr,
-			      GENMASK(e->start + e->width - 1, e->start), e->val << e->start,
-			      "comm", src);
-	}
-	/* set_lane_setfile, phy:109-128, per lane phy:150-152 */
-	for (l = 0; l < lanes && !ret; l++) {
-		for (i = 0; i < sf->nlane && !ret; i++) {
-			const struct csr_sf *e = &sf->lane[i];
-
-			if (l + 1 > e->max_lane)
-				continue;
-			val = e->index == IDX_FIX ? e->val : c->sf_val[e->index];
-			snprintf(src, sizeof(src), "phy:122 %s:%u", sf->src, e->line);
-			ret = csr_rmw(c, B_DCPHY, base + 0x100 * (l + 1) + e->addr,
-				      GENMASK(e->start + e->width - 1, e->start), val << e->start,
-				      "lane", src);
-		}
-	}
-	if (ret)
-		return ret;
-	usleep_range(200, 201);		/* phy:154 */
-	/* reset release, phy:192 -> mphy:959-976, 190-195; no lock poll in stock */
-	return csr_rmw(c, B_SYSREG, S_PHY_CON, BIT(c->port), BIT(c->port),
-		       "MIPI_RESETN_DCPHY (release)", "mphy:190-195") ?:
-	       csr_rd(c, B_SYSREG, S_PHY_CON, &v);
+	return phy_configure(c->phy, &opts);
 }
 
 /* ------------------------------------------------------------ link and WDMA */
@@ -986,9 +662,10 @@ static int csis_hw_start(struct csr *c, int mode, dma_addr_t first)
 	if (ret)
 		goto undo;
 	if (mode == ARM_SENSOR) {
-		ret = csr_phy_on(c);
+		ret = phy_power_on(c->phy);			/* the DCPHY port's power-on */
 		if (ret)
 			goto undo;
+		c->phy_on = true;
 	}
 	/* csi_dma_attach, csi4:80-140 -> v8c:564-577, 1036-1067 */
 	for (v = 0; v < 4 && !ret; v++)
@@ -1022,12 +699,12 @@ static int csis_hw_start(struct csr *c, int mode, dma_addr_t first)
 	if (ret)
 		goto undo;
 	if (mode == ARM_SENSOR) {
-		ret = csr_phy_set(c);				/* csi4:2881 */
+		ret = csis_phy_set(c);				/* csi4:2881 */
 		if (ret)
 			goto undo;
 	}
 	/* lanes and controls, csi4:2894-2898 -> v8c:84-181 */
-	if (c->sf->cphy)	/* v8c:90-108, stock's "TO DO" C-PHY table */
+	if (c->cphy)		/* v8c:90-108, stock's "TO DO" C-PHY table */
 		dat = c->lanes == 3 ? 0xf : 0x3;
 	else			/* v8c:110-131 */
 		dat = GENMASK(c->lanes - 1, 0);
@@ -1084,7 +761,7 @@ static int csis_hw_start(struct csr *c, int mode, dma_addr_t first)
 	if (mode == ARM_SENSOR) {
 		/* csi_hw_enable, v8c:1069-1099 (stock skips it for the test pattern, csi4:3033) */
 		ret = csr_wr(c, lk, L_UPD_SDW, 0xffffffff, "UPDATE_SHADOW", "v8c:1072-1073") ?:
-		      csr_rmw(c, lk, L_CMN_CTRL, CMN_PHY_SEL, c->sf->cphy ? CMN_PHY_SEL : 0,
+		      csr_rmw(c, lk, L_CMN_CTRL, CMN_PHY_SEL, c->cphy ? CMN_PHY_SEL : 0,
 			      "PHY_SEL", "v8c:1076-1082") ?:
 		      csr_rmw(c, lk, L_PHY_CMN_CTRL, PHY_ENABLE_CLK, PHY_ENABLE_CLK, "ENABLE_CLK",
 			      "v8c:1085-1086") ?:
@@ -1152,7 +829,10 @@ static int csis_hw_stop(struct csr *c, const char *why)
 	err |= csr_wr(c, lk, L_INT_MSK0, 0, "INT_MSK0", "v8c:430-437");
 	err |= csr_wr(c, lk, L_INT_MSK1, 0, "INT_MSK1", "v8c:430-437");
 	err |= csr_wr(c, lk, L_DBG_INTR_MSK, 0xff00, "DBG_INTR_MSK", "v8c:437");
-	err |= csr_phy_off(c);					/* csi4:3254 */
+	if (c->phy_on) {					/* csi4:3254 */
+		err |= phy_power_off(c->phy);
+		c->phy_on = false;
+	}
 	err |= csr_qch_req(c, B_CMU_ALLCSIS, 0x3044, &c->req_dma_qch, false, "QCH_CSIS_PDP_DMA");
 	err |= csr_qch_req(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &c->req_link_qch, false,
 			   "QCH_MIPI_PHY_LINK_WRAP");		/* iclk:136-145 */
@@ -1553,30 +1233,26 @@ static void csis_free_scratch(struct csr *c)
 	c->scratch = NULL;
 }
 
-/* the stream's link timing from the sensor: phy:22-71 and the settle table */
+/* the stream's PHY rate from the sensor, for phy_configure's hs_clk_rate (in Hz); the PHY
+ * provider turns it into stock's timing (phy:22-71 and the settle table) */
 static int csis_stream_timing(struct csr *c)
 {
 	struct media_pad *spad = &c->sensor->entity.pads[c->sensor_pad];
 	s64 freq;
 
-	if (c->sf->cphy) {
+	if (c->cphy) {
 		/*
 		 * C-PHY: the rate is symbols a second per trio, the LINK_FREQ control of the
-		 * S22's C-PHY sensor drivers (or the pixel rate at 16 bits in 7 symbols). Stock's
-		 * rules for it: settle from the C-PHY table, settle_clk_sel from 500 Msps,
-		 * no skew delay (phy:22-46); the lane enable is v8c:90-108's table (the same in
-		 * every Samsung CSIS release, notes/research-cphy-pdaf.txt).
+		 * S22's C-PHY sensor drivers (or the pixel rate at 16 bits in 7 symbols). The
+		 * lane enable is v8c:90-108's table (the same in every Samsung CSIS release,
+		 * notes/research-cphy-pdaf.txt).
 		 */
 		freq = v4l2_get_link_freq(spad, c->cfmt->bpp * 7, 16 * c->lanes);
 		if (freq < 0) {
 			dev_err(c->dev, "no link frequency from the sensor (%lld)\n", freq);
 			return freq;
 		}
-		c->mbps = div_u64(freq, 1000000);
-		c->sf_val[IDX_STL] = csis_find_settle(c->mbps, true);
-		c->sf_val[IDX_STL_CLK] = c->mbps >= CPHY_REF_SPEED ? 0 : 1;
-		c->sf_val[IDX_SKW_DLY] = 0;	/* phy:45-46: not used */
-		c->sf_val[IDX_SKW_CAL] = 1;	/* phy:61-71 */
+		c->phy_rate = freq;
 		return 0;
 	}
 	freq = v4l2_get_link_freq(spad, c->cfmt->bpp, 2 * c->lanes);
@@ -1584,21 +1260,7 @@ static int csis_stream_timing(struct csr *c)
 		dev_err(c->dev, "no link frequency from the sensor (%lld)\n", freq);
 		return freq;
 	}
-	c->mbps = div_u64(freq * 2, 1000000);	/* D-PHY: two bits a clock */
-	c->sf_val[IDX_STL] = csis_find_settle(c->mbps, false);
-	c->sf_val[IDX_STL_CLK] = c->mbps >= PHY_REF_SPEED ? 0 : 1;	/* phy:22-37 */
-	/* phy:40-59 */
-	if (c->mbps >= 4000 && c->mbps <= 6500)
-		c->sf_val[IDX_SKW_DLY] = 0;
-	else if (c->mbps >= 3000 && c->mbps < 4000)
-		c->sf_val[IDX_SKW_DLY] = 1;
-	else if (c->mbps >= 2000 && c->mbps < 3000)
-		c->sf_val[IDX_SKW_DLY] = 2;
-	else if (c->mbps < 2000)
-		c->sf_val[IDX_SKW_DLY] = 3;
-	else
-		c->sf_val[IDX_SKW_DLY] = 0;
-	c->sf_val[IDX_SKW_CAL] = 1;	/* phy:61-71: CSIS 5.4 and later */
+	c->phy_rate = freq * 2;		/* D-PHY: two bits a clock */
 	return 0;
 }
 
@@ -1673,9 +1335,9 @@ static int csis_start_streaming(struct vb2_queue *vq, unsigned int count)
 		goto err_scratch;
 	}
 
-	dev_info(c->dev, "stream: %ux%u %p4cc, %s%u Mbps, settle %u, settle_clk_sel %u, skew delay %u\n",
+	dev_info(c->dev, "stream: %ux%u %p4cc, %s%lu %s\n",
 		 c->width, c->height, &c->pix.pixelformat, tpg ? "test pattern, " : "",
-		 c->mbps, c->sf_val[IDX_STL], c->sf_val[IDX_STL_CLK], c->sf_val[IDX_SKW_DLY]);
+		 c->phy_rate, c->cphy ? "symbols/s a trio" : "bits/s a lane");
 	ret = csis_hw_start(c, tpg ? ARM_TPG : ARM_SENSOR, first->addr);
 	if (ret)
 		goto err_scratch;
@@ -1952,7 +1614,7 @@ static const struct v4l2_async_notifier_operations csis_notify_ops = {
 static int csis_parse_endpoint(struct csr *c)
 {
 	struct v4l2_fwnode_endpoint vep = {
-		.bus_type = c->sf->cphy ? V4L2_MBUS_CSI2_CPHY : V4L2_MBUS_CSI2_DPHY,
+		.bus_type = c->cphy ? V4L2_MBUS_CSI2_CPHY : V4L2_MBUS_CSI2_DPHY,
 	};
 	struct v4l2_async_connection *asc;
 	struct fwnode_handle *ep;
@@ -1967,7 +1629,7 @@ static int csis_parse_endpoint(struct csr *c)
 		return dev_err_probe(c->dev, ret, "bad endpoint\n");
 	}
 	c->lanes = vep.bus.mipi_csi2.num_data_lanes;
-	if (!c->lanes || c->lanes > (c->sf->cphy ? 3 : 4)) {
+	if (!c->lanes || c->lanes > (c->cphy ? 3 : 4)) {
 		fwnode_handle_put(ep);
 		return dev_err_probe(c->dev, -EINVAL, "%u data lanes\n", c->lanes);
 	}
@@ -1981,20 +1643,25 @@ static int csis_parse_endpoint(struct csr *c)
 static int csis_of(struct csr *c)
 {
 	struct device_node *np = c->dev->of_node;
-	const char *sfname;
-	unsigned int i;
+	struct of_phandle_args pa;
+	int idx;
 
 	if (of_property_read_u32(np, "vibeos,link", &c->link) || c->link > 3 ||
 	    of_property_read_u32(np, "vibeos,wdma", &c->wdma) || c->wdma > 3 ||
-	    of_property_read_string(np, "vibeos,phy-setfile", &sfname) ||
 	    of_property_read_u32(np, "vibeos,interleave", &c->interleave) || c->interleave > 3)
 		return -EINVAL;
-	for (i = 0; i < ARRAY_SIZE(csr_setfiles); i++)
-		if (!strcmp(sfname, csr_setfiles[i].name))
-			c->sf = &csr_setfiles[i];
-	if (!c->sf)
+	/* the "csis" PHY's cells, <port setfile> of phy-exynos2200-dcphy: the port must be
+	 * the link's, CSISn <- port csin (live DT phys, dt:7452/14380/3394/27059); setfile 0
+	 * is "dphy", 1 "cphy-gn3" and 2 "cphy-2la", so C-PHY for 1 and 2 */
+	idx = of_property_match_string(np, "phy-names", "csis");
+	if (idx < 0 || of_parse_phandle_with_args(np, "phys", "#phy-cells", idx, &pa))
 		return -EINVAL;
-	c->port = c->link;	/* CSISn <- port csin (live DT phys, dt:7452/14380/3394/27059) */
+	of_node_put(pa.np);
+	if (pa.args_count != 2 || pa.args[0] != c->link || pa.args[1] > 2)
+		return -EINVAL;
+	c->port = pa.args[0];
+	c->setfile = pa.args[1];
+	c->cphy = c->setfile != 0;
 	c->lrte = of_property_read_bool(np, "vibeos,lrte");
 	c->descramble = of_property_read_bool(np, "vibeos,descramble");
 	c->tpg_fps = 30;
@@ -2103,7 +1770,7 @@ static int csis_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&c->queued);
 	ret = csis_of(c);
 	if (ret)
-		return dev_err_probe(dev, ret, "bad vibeos,* properties\n");
+		return dev_err_probe(dev, ret, "bad vibeos,* or phys properties\n");
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (!res || res->start != 0x17030000 + 0x10000 * c->link || resource_size(res) != 0x1000)
 		return dev_err_probe(dev, -EINVAL, "reg must be CSIS%u's link, %#x size 0x1000\n",
@@ -2111,11 +1778,13 @@ static int csis_probe(struct platform_device *pdev)
 	c->pmu = syscon_regmap_lookup_by_phandle(dev->of_node, "samsung,pmu-syscon");
 	if (IS_ERR(c->pmu))
 		return dev_err_probe(dev, PTR_ERR(c->pmu), "no PMU\n");
+	c->phy = devm_phy_get(dev, "csis");
+	if (IS_ERR(c->phy))
+		return dev_err_probe(dev, PTR_ERR(c->phy), "no DCPHY port (phy-exynos2200-dcphy)\n");
 
 	/* stock's addresses (soc:15474-15830, chain:1474-1477, sfr:19/53/7) */
 	for (i = 0; i < NLINKS; i++)
 		c->m[B_LINK0 + i] = (typeof(c->m[0])){ csr_link_names[i], 0x17030000 + 0x10000 * i, 0x1000 };
-	c->m[B_DCPHY] = (typeof(c->m[0])){ "DCPHY", 0x170f0000, 0x10000 };
 	c->m[B_SYSREG] = (typeof(c->m[0])){ "SYSREG_CSIS", 0x17020000, 0x1000 };
 	c->m[B_WCMN] = (typeof(c->m[0])){ "WDMA_CMN", 0x17140000, 0x300 };
 	c->m[B_WDMA] = (typeof(c->m[0])){ "WDMA", 0x17141000 + 0x1000 * c->wdma, 0x1000 };
@@ -2191,8 +1860,9 @@ static int csis_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_nf;
 	platform_set_drvdata(pdev, c);
-	dev_info(dev, "CSIS%u (port csi%u, %s, %u lanes, interleave %u%s%s) -> WDMA%u, %s\n",
-		 c->link, c->port, c->sf->name, c->lanes, c->interleave, c->lrte ? ", LRTE" : "",
+	dev_info(dev, "CSIS%u (port csi%u, setfile %u: %s, %u lanes, interleave %u%s%s) -> WDMA%u, %s\n",
+		 c->link, c->port, c->setfile, c->cphy ? "C-PHY" : "D-PHY", c->lanes, c->interleave,
+		 c->lrte ? ", LRTE" : "",
 		 c->descramble ? ", descramble" : "", c->wdma, video_device_node_name(&c->vdev));
 	return 0;
 
