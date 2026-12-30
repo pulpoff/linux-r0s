@@ -15,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/sched.h>
+#include <linux/sizes.h>
 #include <linux/videodev2.h>
 #include <media/v4l2-event.h>
 #include <linux/workqueue.h>
@@ -1433,6 +1434,27 @@ static int vidioc_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	return 0;
 }
 
+/*
+ * v16: the coded buffer's size, bounded. GStreamer's v4l2 encoders ask for
+ * half the largest frame the CAPTURE queue takes, max width x max height / 2,
+ * and with no ENUM_FRAMESIZES here they read that as 32768x32768: 512 MiB a
+ * buffer, which the S22's 192 MiB of CMA cannot give. As venus does, a coded
+ * frame gets at most half a raw 4:2:0 frame of the size given (4K's when no
+ * size is given), and at least 512 KiB; a client asking less keeps its size.
+ */
+static u32 s5p_mfc_enc_coded_size(struct s5p_mfc_dev *dev,
+				  const struct v4l2_pix_format_mplane *pix, u32 want)
+{
+	u32 w = pix->width ? clamp_t(u32, pix->width, 32, 8192) : 3840;
+	u32 h = pix->height ? clamp_t(u32, pix->height, 32, 8192) : 2160;
+	u32 bound = ALIGN(ALIGN(w, 16) * ALIGN(h, 16) * 3 / 4, SZ_4K);
+
+	if (!IS_MFCV16(dev))
+		return want;
+	bound = max_t(u32, bound, SZ_512K);
+	return want && want < bound ? want : bound;
+}
+
 static int vidioc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct s5p_mfc_dev *dev = video_drvdata(file);
@@ -1450,6 +1472,9 @@ static int vidioc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 			return -EINVAL;
 		}
 
+		pix_fmt_mp->plane_fmt[0].sizeimage =
+			s5p_mfc_enc_coded_size(dev, pix_fmt_mp,
+					       pix_fmt_mp->plane_fmt[0].sizeimage);
 		pix_fmt_mp->plane_fmt[0].bytesperline =
 			pix_fmt_mp->plane_fmt[0].sizeimage;
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
