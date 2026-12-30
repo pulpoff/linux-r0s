@@ -45,9 +45,9 @@
 // there; PG feedback that does not arrive within stock's 10 ms fails;
 // link interrupts are masked after a burst until the next frame start;
 // the WDMA common block, the first-open writes and the pattern generator
-// are shared by every instance, refcounted here. C-PHY streams are
-// refused until stock's C-PHY lane enable (v8c:90-108, a "TO DO" there)
-// is confirmed from a Samsung source.
+// are shared by every instance, refcounted here. The C-PHY lane enable is
+// v8c:90-108's table, marked "TO DO" there but the same in every Samsung
+// CSIS release (notes/research-cphy-pdaf.txt).
 //
 // DT (one node per receiver; reg = its link, as exynos2200-csis-raw):
 //   compatible = "vibeos,exynos2200-csis"; reg = <0x17030000 0x1000>;
@@ -1553,16 +1553,31 @@ static void csis_free_scratch(struct csr *c)
 	c->scratch = NULL;
 }
 
-/* the stream's link timing from the sensor: phy:22-72 and the settle table */
+/* the stream's link timing from the sensor: phy:22-71 and the settle table */
 static int csis_stream_timing(struct csr *c)
 {
 	struct media_pad *spad = &c->sensor->entity.pads[c->sensor_pad];
 	s64 freq;
 
 	if (c->sf->cphy) {
-		/* the lane enable for C-PHY is a "TO DO" in stock's v8c:90-108 */
-		dev_err(c->dev, "C-PHY streaming waits for stock's C-PHY lane enable\n");
-		return -EOPNOTSUPP;
+		/*
+		 * C-PHY: the rate is symbols a second per trio, the LINK_FREQ control of the
+		 * S22's C-PHY sensor drivers (or the pixel rate at 16 bits in 7 symbols). Stock's
+		 * rules for it: settle from the C-PHY table, settle_clk_sel from 500 Msps,
+		 * no skew delay (phy:22-46); the lane enable is v8c:90-108's table (the same in
+		 * every Samsung CSIS release, notes/research-cphy-pdaf.txt).
+		 */
+		freq = v4l2_get_link_freq(spad, c->cfmt->bpp * 7, 16 * c->lanes);
+		if (freq < 0) {
+			dev_err(c->dev, "no link frequency from the sensor (%lld)\n", freq);
+			return freq;
+		}
+		c->mbps = div_u64(freq, 1000000);
+		c->sf_val[IDX_STL] = csis_find_settle(c->mbps, true);
+		c->sf_val[IDX_STL_CLK] = c->mbps >= CPHY_REF_SPEED ? 0 : 1;
+		c->sf_val[IDX_SKW_DLY] = 0;	/* phy:45-46: not used */
+		c->sf_val[IDX_SKW_CAL] = 1;	/* phy:61-71 */
+		return 0;
 	}
 	freq = v4l2_get_link_freq(spad, c->cfmt->bpp, 2 * c->lanes);
 	if (freq < 0) {
