@@ -329,6 +329,7 @@ struct csr {
 	u32 cnt_fs, cnt_fe, cnt_drop, cnt_lost_fe, cnt_link, burst, err_dma, err_write;
 	u32 seen_src0, seen_src1, last_dma_err;
 	bool link_dead, dma_dead;	/* an interrupt the hard check refused: turned off */
+	bool use_tpg;			/* this stream's "tpg", latched at its start */
 };
 
 /* shared by every instance: stock's WDMA module users (csi4:2219-2252 csi_s_power,
@@ -1298,10 +1299,11 @@ static int csis_start_streaming(struct vb2_queue *vq, unsigned int count)
 	unsigned long flags;
 	int ret;
 
+	c->use_tpg = tpg;
 	ret = video_device_pipeline_alloc_start(&c->vdev);
 	if (ret)
 		goto err_return;
-	if (!tpg) {
+	if (!c->use_tpg) {
 		ret = csis_stream_timing(c);
 		if (ret)
 			goto err_pipe;
@@ -1336,9 +1338,9 @@ static int csis_start_streaming(struct vb2_queue *vq, unsigned int count)
 	}
 
 	dev_info(c->dev, "stream: %ux%u %p4cc, %s%lu %s\n",
-		 c->width, c->height, &c->pix.pixelformat, tpg ? "test pattern, " : "",
+		 c->width, c->height, &c->pix.pixelformat, c->use_tpg ? "test pattern, " : "",
 		 c->phy_rate, c->cphy ? "symbols/s a trio" : "bits/s a lane");
-	ret = csis_hw_start(c, tpg ? ARM_TPG : ARM_SENSOR, first->addr);
+	ret = csis_hw_start(c, c->use_tpg ? ARM_TPG : ARM_SENSOR, first->addr);
 	if (ret)
 		goto err_scratch;
 
@@ -1349,10 +1351,10 @@ static int csis_start_streaming(struct vb2_queue *vq, unsigned int count)
 	enable_irq(c->irq_link);
 
 	/* stock: the CSIS stream on before the sensor's (is-device-sensor_v2.c) */
-	ret = tpg ? csis_tpg(c, true) :
+	ret = c->use_tpg ? csis_tpg(c, true) :
 		    v4l2_subdev_enable_streams(c->sensor, c->sensor_pad, BIT(0));
 	if (ret) {
-		dev_err(c->dev, "%s on failed: %d\n", tpg ? "test pattern" : "sensor stream", ret);
+		dev_err(c->dev, "%s on failed: %d\n", c->use_tpg ? "test pattern" : "sensor stream", ret);
 		goto err_hw;
 	}
 	return 0;
@@ -1381,7 +1383,7 @@ static void csis_stop_streaming(struct vb2_queue *vq)
 	c->streaming = false;
 	spin_unlock_irqrestore(&c->slock, flags);
 	/* stock: the sensor stream off first, then csi_stream_off (csi4:3075-3221) */
-	if (tpg)
+	if (c->use_tpg)
 		csis_tpg(c, false);
 	else
 		v4l2_subdev_disable_streams(c->sensor, c->sensor_pad, BIT(0));
