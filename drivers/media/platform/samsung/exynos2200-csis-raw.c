@@ -116,7 +116,13 @@
 #define L_FRM_CNT_CH0		0x500
 #define L_LRTE_CONFIG		0x600
 #define  LRTE_EPD_EN		BIT(31)
+#define L_ERR_LOST_FS		0x614			/* v8h:338-345 */
+#define L_ERR_LOST_FE		0x61c
+#define L_ERR_VRESOL		0x624
+#define L_ERR_HRESOL		0x62c
 #define L_DBG_INTR_MSK		0x664
+#define L_DBG_INTR_SRC		0x668
+#define L_PHY_STATUS		0x700			/* v8h:358, fields v8h:632-636 */
 #define L_DBG_OPTION		0x690
 #define  DBG_PIXEL_ALIGN_EN	BIT(23)
 #define L_PHY_CMN_CTRL		0x704
@@ -345,8 +351,9 @@ struct csr {
 	struct delayed_work auto_off;
 	int armed;
 	bool mod_on, phy_on, req_link_qch, req_dma_qch;
+	u32 qch_link_found, qch_dma_found;	/* as found at probe, restored after each stream */
 	unsigned int refused, captures;
-	char result[512];
+	char result[1024];
 };
 
 static const char * const csr_link_names[NLINKS] = {
@@ -723,7 +730,13 @@ static int csr_link_reset(struct csr *c)
 }
 
 /* stock's iclk_on / iclk_off for our channel: iclk:96-145 -> ra:542-559
- * (CLOCK_REQ is only written when the Q-channel ENABLE reads 0) */
+ * (CLOCK_REQ is only written when the Q-channel ENABLE reads 0).
+ * Not stock: a CLOCK_REQ already 1 is left alone, so the release gives back the value found at
+ * probe. On #15 the CMU comes up with ENABLE 0, CLOCK_REQ 1 (frame15's survey, 12-30), the
+ * state in which K1 powered ALLCSIS off cleanly; stock's own CMU set-up, which would make
+ * stock's iclk_off right, is not on this kernel. frame15 (12-30) cleared it and lost the clock
+ * of every later access, IP_PROCESSING = 0 included, and then ALLCSIS would not power off.
+ */
 static int csr_qch_req(struct csr *c, int cmu, u32 off, bool *done, bool on, const char *name)
 {
 	u32 v;
@@ -735,6 +748,11 @@ static int csr_qch_req(struct csr *c, int cmu, u32 off, bool *done, bool on, con
 		*done = false;
 		if (v & QCH_ENABLE) {
 			dev_info(c->dev, "R %s+%04x %s %08x: ENABLE 1, no request (ra:548)\n",
+				 c->m[cmu].name, off, name, v);
+			return 0;
+		}
+		if (v & QCH_CLOCK_REQ) {
+			dev_info(c->dev, "R %s+%04x %s %08x: CLOCK_REQ already 1 (as found): kept, not released\n",
 				 c->m[cmu].name, off, name, v);
 			return 0;
 		}
@@ -802,29 +820,40 @@ static int csr_arm(struct csr *c, int mode)
 
 	if (c->armed)
 		return -EBUSY;
+	c->armed = mode;	/* from here on, csr_disarm() undoes what was done */
+	c->result[0] = 0;
+	/*
+	 * The sensor's internal clocks first, iclk:96-123 (is-device-sensor_v2.c:443-490): stock
+	 * turns them on at the sensor's runtime resume (is-device-sensor_v2.c:4033), before any
+	 * CSIS or WDMA access of the open and the stream. frame15 (12-30) read the WDMA before
+	 * them and was refused once a stream before had released them.
+	 */
+	ret = csr_qch_req(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &c->req_link_qch, true,
+			  "QCH_MIPI_PHY_LINK_WRAP") ?:
+	      csr_qch_req(c, B_CMU_ALLCSIS, 0x3044, &c->req_dma_qch, true, "QCH_CSIS_PDP_DMA");
+	if (ret)
+		goto undo;
 	/* open question 9 of the notes: a PDP fed from our link could back-pressure it */
 	for (i = 0; i < 4; i++) {
 		ret = csr_rd(c, B_SYSREG, S_PDP_EN(i), &r);
 		if (ret)
-			return ret;
-		if (r & BIT(c->link))
-			return csr_refuse(c, "arm", "a PDP OTF output enable has our link's bit", r);
+			goto undo;
+		if (r & BIT(c->link)) {
+			ret = csr_refuse(c, "arm", "a PDP OTF output enable has our link's bit", r);
+			goto undo;
+		}
 	}
 	ret = csr_rd(c, B_WDMA, V(0) + V_CTRL, &r);		/* csi4:3480-3485 */
 	if (ret)
-		return ret;
-	if (r & V_DMA_ENABLE)
-		return csr_refuse(c, "arm", "WDMA VC0 DMA_ENABLE already set", r);
-
-	c->armed = mode;	/* from here on, csr_disarm() undoes what was done */
+		goto undo;
+	if (r & V_DMA_ENABLE) {
+		ret = csr_refuse(c, "arm", "WDMA VC0 DMA_ENABLE already set", r);
+		goto undo;
+	}
 	memset(c->buf, 0xa5, c->buf_bytes);
-	c->result[0] = 0;
 
-	/* the sensor's internal clocks, iclk:96-123 (is-device-sensor_v2.c:443-490) */
-	ret = csr_qch_req(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &c->req_link_qch, true,
-			  "QCH_MIPI_PHY_LINK_WRAP") ?:
-	      csr_qch_req(c, B_CMU_ALLCSIS, 0x3044, &c->req_dma_qch, true, "QCH_CSIS_PDP_DMA") ?:
-	      csr_mod_on(c) ?:
+	/* csi_s_power(1)'s IP processing = 1 (csi4:2240-2244), then the link reset */
+	ret = csr_mod_on(c) ?:
 	      csr_link_reset(c);				/* csi4:2192-2217 */
 	if (ret)
 		goto undo;
@@ -998,6 +1027,13 @@ static int csr_disarm(struct csr *c, const char *why)
 	err |= csr_wr(c, lk, L_INT_MSK1, 0, "INT_MSK1", "v8c:430-437");
 	err |= csr_wr(c, lk, L_DBG_INTR_MSK, 0xff00, "DBG_INTR_MSK", "v8c:437");
 	err |= csr_phy_off(c);					/* csi4:3254 */
+	/*
+	 * csi_s_power(0)'s "For safe power-off: IP processing = 0" (csi4:2245-2249) BEFORE the
+	 * internal clocks go: stock's runtime suspend calls the CSIS s_power(0), then the sensor's
+	 * GPIO off, then iclk_off (is-device-sensor_v2.c:3960-3982). frame15 (12-30) released the
+	 * clocks first; IP_PROCESSING = 0 was then refused and ALLCSIS stayed on (-110).
+	 */
+	err |= csr_mod_off(c);
 	err |= csr_qch_req(c, B_CMU_ALLCSIS, 0x3044, &c->req_dma_qch, false, "QCH_CSIS_PDP_DMA");
 	err |= csr_qch_req(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &c->req_link_qch, false,
 			   "QCH_MIPI_PHY_LINK_WRAP");		/* iclk:136-145 */
@@ -1042,6 +1078,9 @@ static int csr_capture(struct csr *c, unsigned int timeout_ms)
 	int lk = B_LINK0 + c->link, ret;
 	u32 w = 0, wacc = 0, s0 = 0, s0acc = 0, s1 = 0, s1acc = 0, fs = 0, fe = 0, r;
 	u32 clk_mhz = 533, vvalid, vblank, act = 0, fcs = 0, frm = 0, vcnt = 0, hdcnt = 0;
+	u32 ps = 0, ps_first = 0, ps_and = ~0u, ps_or = 0, lfs = 0, lfe = 0, vres = 0, hres = 0;
+	u32 dbg = 0, cmn = 0, pcmn = 0, ovf = 0;
+	unsigned int polls = 0;
 	unsigned long t0, t_fs = 0, t_fe = 0, end;
 	bool started = false, done = false;
 	size_t written, guard;
@@ -1070,9 +1109,19 @@ static int csr_capture(struct csr *c, unsigned int timeout_ms)
 		if (ret)
 			return ret;
 	}
+	/* read only: the lanes before the wait (PHY_STATUS: STOPSTATEDAT [7:4], STOPSTATECLK [0]) */
+	if (!csr_rd(c, lk, L_PHY_STATUS, &ps_first))
+		dev_info(c->dev, "R %s+0700 PHY_STATUS before the wait: %08x\n",
+			 csr_link_names[c->link], ps_first);
 	t0 = jiffies;
 	end = t0 + msecs_to_jiffies(timeout_ms);
 	do {
+		/* read only: every poll, so a lane that ever leaves its stop state shows */
+		if (!csr_rd(c, lk, L_PHY_STATUS, &ps)) {
+			ps_and &= ps;
+			ps_or |= ps;
+			polls++;
+		}
 		ret = csr_w1c(c, B_WDMA, C_INT_SRC, &w) ?: csr_w1c(c, lk, L_INT_SRC0, &s0) ?:
 		      csr_w1c(c, lk, L_INT_SRC1, &s1) ?: csr_w1c(c, lk, L_FS_INT_SRC, &r);
 		if (ret)
@@ -1109,16 +1158,26 @@ static int csr_capture(struct csr *c, unsigned int timeout_ms)
 	csr_rd(c, lk, L_FRM_CNT_CH0, &frm);
 	csr_rd(c, B_WCMN, M_VCNT(c->wdma, 0), &vcnt);
 	csr_rd(c, B_WCMN, M_HDCNT(c->wdma, 0), &hdcnt);
+	/* read only: stock's link error and debug registers (v8h:338-358), the overflow source */
+	csr_rd(c, lk, L_ERR_LOST_FS, &lfs);
+	csr_rd(c, lk, L_ERR_LOST_FE, &lfe);
+	csr_rd(c, lk, L_ERR_VRESOL, &vres);
+	csr_rd(c, lk, L_ERR_HRESOL, &hres);
+	csr_rd(c, lk, L_DBG_INTR_SRC, &dbg);
+	csr_rd(c, lk, L_CMN_CTRL, &cmn);
+	csr_rd(c, lk, L_PHY_CMN_CTRL, &pcmn);
+	csr_rd(c, B_WCMN, M_OVERFLOW_SRC, &ovf);
 	csr_scan(c, &written, &guard);
 	c->captures++;
 	scnprintf(c->result, sizeof(c->result),
-		      "%s %s: frame %s (start %s%u ms, end %s%u ms); WDMA INT_SRC %08x (errors %08x); link SRC0 %08x SRC1 %08x FS %08x FE %08x; written %zu of %zu bytes, guard %zu; ACT_CTRL %08x FCNTSEQ_STAT %08x FRM_CNT %08x VCNT %08x HDCNT %08x%s\n",
+		      "%s %s: frame %s (start %s%u ms, end %s%u ms); WDMA INT_SRC %08x (errors %08x); link SRC0 %08x SRC1 %08x FS %08x FE %08x; written %zu of %zu bytes, guard %zu; ACT_CTRL %08x FCNTSEQ_STAT %08x FRM_CNT %08x VCNT %08x HDCNT %08x; PHY_STATUS before %08x, over %u polls AND %08x OR %08x; ERR_LOST_FS %08x ERR_LOST_FE %08x ERR_VRESOL %08x ERR_HRESOL %08x DBG_INTR_SRC %08x; CMN_CTRL %08x PHY_CMN_CTRL %08x; WDMA OVERFLOW_SRC %08x%s\n",
 		      c->armed == ARM_TPG ? "tpg" : "sensor", done ? "PASS" : "FAIL",
 		      done ? "complete" : started ? "started, no end" : "none",
 		      started ? "" : "-", started ? jiffies_to_msecs(t_fs - t0) : 0,
 		      done ? "" : "-", done ? jiffies_to_msecs(t_fe - t0) : 0,
 		      wacc, wacc & DMA_ERRORS, s0acc, s1acc, fs, fe, written, c->frame_bytes,
-		      guard, act, fcs, frm, vcnt, hdcnt, ret ? " (REFUSED)" : "");
+		      guard, act, fcs, frm, vcnt, hdcnt, ps_first, polls, polls ? ps_and : 0, ps_or,
+		      lfs, lfe, vres, hres, dbg, cmn, pcmn, ovf, ret ? " (REFUSED)" : "");
 	dev_info(c->dev, "result: %s", c->result);
 	if (guard)
 		dev_err(c->dev, "the WDMA wrote %zu bytes past the frame (into the guard)\n", guard);
@@ -1207,6 +1266,18 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
 }
 static DEVICE_ATTR_RO(state);
 
+static ssize_t preoff_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct csr *c = dev_get_drvdata(dev);
+	unsigned int bad;
+
+	mutex_lock(&c->lock);
+	bad = csr_preoff(c, "asked");
+	mutex_unlock(&c->lock);
+	return sysfs_emit(buf, "%s (%u)\n", bad ? "not ready" : "ready", bad);
+}
+static DEVICE_ATTR_RO(preoff);
+
 static ssize_t frame_read(struct file *f, struct kobject *kobj, const struct bin_attribute *a,
 			  char *buf, loff_t off, size_t count)
 {
@@ -1225,7 +1296,7 @@ static const struct bin_attribute bin_attr_frame = __BIN_ATTR(frame, 0400, frame
 
 static struct attribute *csr_attrs[] = {
 	&dev_attr_arm.attr, &dev_attr_capture.attr, &dev_attr_disarm.attr,
-	&dev_attr_result.attr, &dev_attr_state.attr, NULL
+	&dev_attr_result.attr, &dev_attr_state.attr, &dev_attr_preoff.attr, NULL
 };
 static const struct bin_attribute *const csr_bin_attrs[] = { &bin_attr_frame, NULL };
 static const struct attribute_group csr_group = {
@@ -1483,7 +1554,9 @@ static int csr_probe(struct platform_device *pdev)
 		ret = dev_err_probe(dev, -ENODEV, "NOCL1C/CSIS/ALLCSIS not all on: nothing touched\n");
 		goto put;
 	}
-	ret = csr_survey(c);
+	ret = csr_survey(c) ?:
+	      csr_rd(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &c->qch_link_found) ?:
+	      csr_rd(c, B_CMU_ALLCSIS, 0x3044, &c->qch_dma_found);
 	if (ret) {
 		dev_err(dev, "survey refused (%d): nothing written\n", ret);
 		goto put;
@@ -1525,23 +1598,86 @@ put:
 	return ret;
 }
 
+/*
+ * Read only: is the CSIS side idle for ALLCSIS's power-off? Stock powers the domains off only
+ * after csi_s_power(0) (IP processing = 0, csi4:2245-2249) and every stream off (CSI_EN 0,
+ * QCHANNEL_EN 1, DMA off, v8c:1104-1117, csi4:3138-3157). Each item is logged; the count of
+ * items not as wanted is returned (0: ready). A refused read counts as not ready.
+ */
+static unsigned int csr_preoff(struct csr *c, const char *when)
+{
+	unsigned int i, bad = 0;
+	u32 v;
+
+#define PREOFF(cond, fmt, ...) do {						\
+		bool ok_ = (cond);						\
+		bad += !ok_;							\
+		dev_info(c->dev, "pre-off (%s): " fmt "%s\n", when, ##__VA_ARGS__,	\
+			 ok_ ? "" : "  <- NOT READY");				\
+	} while (0)
+
+	for (i = 0; i < NLINKS; i++) {
+		if (csr_rd(c, B_LINK0 + i, L_CMN_CTRL, &v)) {
+			PREOFF(false, "%s CMN_CTRL refused", csr_link_names[i]);
+			continue;
+		}
+		PREOFF(!(v & CMN_CSI_EN) && (v & CMN_QCHANNEL_EN),
+		       "%s CMN_CTRL %08x (CSI_EN 0, QCHANNEL_EN 1 wanted)", csr_link_names[i], v);
+	}
+	if (csr_rd(c, B_WCMN, M_DMA_CTRL, &v))
+		PREOFF(false, "WDMA common DMA_CTRL refused");
+	else
+		PREOFF(!(v & (M_IP_PROCESSING | M_SW_RESET)),
+		       "WDMA common DMA_CTRL %08x (IP_PROCESSING 0, SW_RESET 0 wanted)", v);
+	for (i = 0; i < 4; i++) {
+		if (csr_rd(c, B_WDMA, V(i) + V_CTRL, &v))
+			PREOFF(false, "WDMA%u VC%u CTRL refused", c->wdma, i);
+		else
+			PREOFF(!(v & V_DMA_ENABLE), "WDMA%u VC%u CTRL %08x (DMA_ENABLE 0 wanted)",
+			       c->wdma, i, v);
+	}
+	if (!csr_rd(c, B_WDMA, C_CMN_CTRL, &v))
+		PREOFF(!(v & DMA_ABORT_REQ), "WDMA%u CMN_CTRL %08x (DMA_ABORT_REQ 0 wanted)",
+		       c->wdma, v);
+	if (!csr_rd(c, B_WDMA, C_INT_ENABLE, &v))
+		PREOFF(!v, "WDMA%u INT_ENABLE %08x (0 wanted)", c->wdma, v);
+	if (!csr_rd(c, B_WCMN, M_TP_ON, &v))
+		PREOFF(!(v & TP_TESTPATTERN), "TEST_PATTERN_ON %08x (TESTPATTERN 0 wanted)", v);
+	if (!csr_rd(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &v))
+		PREOFF(v == c->qch_link_found,
+		       "CMU_CSIS+%04x QCH_MIPI_PHY_LINK_WRAP %08x (%08x as found wanted)",
+		       0x3038 + 4 * c->link, v, c->qch_link_found);
+	if (!csr_rd(c, B_CMU_ALLCSIS, 0x3044, &v))
+		PREOFF(v == c->qch_dma_found,
+		       "CMU_ALLCSIS+3044 QCH_CSIS_PDP_DMA %08x (%08x as found wanted)",
+		       v, c->qch_dma_found);
+	if (!csr_rd(c, B_SYSREG, S_WDMA_MUX(c->wdma), &v))
+		dev_info(c->dev, "pre-off (%s): WDMA%u mux %08x\n", when, c->wdma, v);
+	PREOFF(!c->armed && !c->mod_on && !c->phy_on && !c->req_link_qch && !c->req_dma_qch,
+	       "driver state: armed %d, module %d, phy %d, clock requests %d %d (all 0 wanted)",
+	       c->armed, c->mod_on, c->phy_on, c->req_link_qch, c->req_dma_qch);
+	for (i = 0; i < 8; i++) {
+		u32 off = PMU_ALLCSIS_STATUS - 4 + 4 * i;
+
+		dev_info(c->dev, "pre-off (%s): PMU+%04x %08x (ALLCSIS block, read only)\n", when,
+			 off, csr_pmu_rd(c, off));
+	}
+#undef PREOFF
+	dev_info(c->dev, "pre-off (%s): %s\n", when,
+		 bad ? "NOT READY FOR POWER-OFF (see the items above)" : "READY FOR POWER-OFF");
+	return bad;
+}
+
 static void csr_remove(struct platform_device *pdev)
 {
 	struct csr *c = platform_get_drvdata(pdev);
-	unsigned int i;
-	u32 v;
 
 	cancel_delayed_work_sync(&c->auto_off);
 	mutex_lock(&c->lock);
 	csr_disarm(c, "unbind");
 	csr_mod_off(c);
-	/* before ALLCSIS goes off: every link CSI_EN 0, QCHANNEL_EN 1 */
-	for (i = 0; i < NLINKS; i++) {
-		if (csr_rd(c, B_LINK0 + i, L_CMN_CTRL, &v))
-			continue;
-		dev_info(c->dev, "%s CMN_CTRL %08x%s\n", csr_link_names[i], v,
-			 (v & CMN_CSI_EN) || !(v & CMN_QCHANNEL_EN) ? " NOT READY FOR POWER-OFF" : "");
-	}
+	/* before ALLCSIS goes off */
+	csr_preoff(c, "unbind");
 	mutex_unlock(&c->lock);
 	dma_free_coherent(c->dev, c->buf_bytes, c->buf, c->dma);
 	csr_put_power(c);

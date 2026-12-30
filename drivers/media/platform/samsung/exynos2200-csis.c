@@ -352,7 +352,8 @@ struct csr {
 	bool side_pending;		/* their slots and DMA enables, at the first frame start */
 
 	int armed;
-	bool mod_on, phy_on, req_link_qch, req_dma_qch, common_held;	/* phy_on: phy_power_off owed */
+	bool mod_on, phy_on, req_link_qch, common_held;	/* phy_on: phy_power_off owed */
+	u32 qch_link_found;	/* this link's QCH_MIPI_PHY_LINK_WRAP as found at probe */
 	unsigned int refused;
 
 	/* V4L2 */
@@ -394,6 +395,8 @@ static DEFINE_MUTEX(csis_glock);
 static struct {
 	unsigned int bound, users;
 	bool first_open_done;
+	bool req_dma_qch;	/* the common block's clock request, made for the first user */
+	u32 qch_dma_found;	/* QCH_CSIS_PDP_DMA as found at the first bind */
 } csis_g;
 
 static const char * const csr_link_names[NLINKS] = {
@@ -611,7 +614,13 @@ static int csr_link_reset(struct csr *c)
 }
 
 /* stock's iclk_on / iclk_off for our channel: iclk:96-145 -> ra:542-559
- * (CLOCK_REQ is only written when the Q-channel ENABLE reads 0) */
+ * (CLOCK_REQ is only written when the Q-channel ENABLE reads 0).
+ * Not stock: a CLOCK_REQ already 1 is left alone, so the release gives back the value found.
+ * On #15 the CMU comes up with ENABLE 0, CLOCK_REQ 1 (frame15's survey, 12-30), the state in
+ * which K1 powered ALLCSIS off cleanly; stock's own CMU set-up, which would make stock's
+ * iclk_off right, is not on this kernel. frame15's exynos2200-csis-raw cleared it, lost the
+ * clock of every later access, IP_PROCESSING = 0 included, and ALLCSIS then stayed on.
+ */
 static int csr_qch_req(struct csr *c, int cmu, u32 off, bool *done, bool on, const char *name)
 {
 	u32 v;
@@ -623,6 +632,11 @@ static int csr_qch_req(struct csr *c, int cmu, u32 off, bool *done, bool on, con
 		*done = false;
 		if (v & QCH_ENABLE) {
 			dev_info(c->dev, "R %s+%04x %s %08x: ENABLE 1, no request (ra:548)\n",
+				 c->m[cmu].name, off, name, v);
+			return 0;
+		}
+		if (v & QCH_CLOCK_REQ) {
+			dev_info(c->dev, "R %s+%04x %s %08x: CLOCK_REQ already 1 (as found): kept, not released\n",
 				 c->m[cmu].name, off, name, v);
 			return 0;
 		}
@@ -694,28 +708,37 @@ static int csis_hw_start(struct csr *c, int mode, dma_addr_t first)
 
 	if (c->armed)
 		return -EBUSY;
+	c->armed = mode;	/* from here on, csis_hw_stop() undoes what was done */
+	/*
+	 * The sensor's internal clocks first, iclk:96-123 (is-device-sensor_v2.c:443-490): stock
+	 * turns them on at the sensor's runtime resume (is-device-sensor_v2.c:4033), before any
+	 * CSIS or WDMA access. frame15's exynos2200-csis-raw (12-30) read the WDMA before them and
+	 * was refused once a stream before had released them. The common block's clock and its
+	 * IP processing = 1 come with the first user (csis_common_get).
+	 */
+	ret = csr_qch_req(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &c->req_link_qch, true,
+			  "QCH_MIPI_PHY_LINK_WRAP") ?:
+	      csis_common_get(c);
+	if (ret)
+		goto undo;
 	/* open question 9 of the notes: a PDP fed from our link could back-pressure it */
 	for (i = 0; i < 4; i++) {
 		ret = csr_rd(c, B_SYSREG, S_PDP_EN(i), &r);
 		if (ret)
-			return ret;
-		if (r & BIT(c->link))
-			return csr_refuse(c, "arm", "a PDP OTF output enable has our link's bit", r);
+			goto undo;
+		if (r & BIT(c->link)) {
+			ret = csr_refuse(c, "arm", "a PDP OTF output enable has our link's bit", r);
+			goto undo;
+		}
 	}
 	ret = csr_rd(c, B_WDMA, V(0) + V_CTRL, &r);		/* csi4:3480-3485 */
 	if (ret)
-		return ret;
-	if (r & V_DMA_ENABLE)
-		return csr_refuse(c, "arm", "WDMA VC0 DMA_ENABLE already set", r);
-
-	c->armed = mode;	/* from here on, csis_hw_stop() undoes what was done */
-
-	/* the sensor's internal clocks, iclk:96-123 (is-device-sensor_v2.c:443-490) */
-	ret = csr_qch_req(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &c->req_link_qch, true,
-			  "QCH_MIPI_PHY_LINK_WRAP") ?:
-	      csr_qch_req(c, B_CMU_ALLCSIS, 0x3044, &c->req_dma_qch, true, "QCH_CSIS_PDP_DMA") ?:
-	      csis_common_get(c) ?:
-	      csr_link_reset(c);				/* csi4:2192-2217 */
+		goto undo;
+	if (r & V_DMA_ENABLE) {
+		ret = csr_refuse(c, "arm", "WDMA VC0 DMA_ENABLE already set", r);
+		goto undo;
+	}
+	ret = csr_link_reset(c);				/* csi4:2192-2217 */
 	if (ret)
 		goto undo;
 	if (mode == ARM_SENSOR) {
@@ -916,11 +939,16 @@ static int csis_hw_stop(struct csr *c, const char *why)
 		err |= phy_power_off(c->phy);
 		c->phy_on = false;
 	}
-	err |= csr_qch_req(c, B_CMU_ALLCSIS, 0x3044, &c->req_dma_qch, false, "QCH_CSIS_PDP_DMA");
+	/*
+	 * csi_s_power(0)'s "For safe power-off: IP processing = 0" for the last user
+	 * (csi4:2245-2249), with the common block's clock still on, BEFORE this link's clock goes:
+	 * stock's runtime suspend calls the CSIS s_power(0), then the sensor's GPIO off, then
+	 * iclk_off (is-device-sensor_v2.c:3960-3982).
+	 */
+	if (c->common_held)
+		err |= csis_common_put(c);
 	err |= csr_qch_req(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &c->req_link_qch, false,
 			   "QCH_MIPI_PHY_LINK_WRAP");		/* iclk:136-145 */
-	if (c->common_held)				/* csi4:2245-2249 */
-		err |= csis_common_put(c);
 	c->armed = ARM_NONE;
 	dev_info(c->dev, "stopped%s\n", err ? " WITH ERRORS (see above)" : "");
 	return err ? -EIO : 0;
@@ -1067,8 +1095,14 @@ static int csis_common_get(struct csr *c)
 
 	mutex_lock(&csis_glock);
 	if (!csis_g.users) {
+		/* the common block's clock (iclk:96-123), then IP processing = 1 (csi4:2240-2244) */
+		ret = csr_qch_req(c, B_CMU_ALLCSIS, 0x3044, &csis_g.req_dma_qch, true,
+				  "QCH_CSIS_PDP_DMA");
 		c->mod_on = false;
-		ret = csr_mod_on(c);
+		ret = ret ?: csr_mod_on(c);
+		if (ret && csis_g.req_dma_qch)
+			csr_qch_req(c, B_CMU_ALLCSIS, 0x3044, &csis_g.req_dma_qch, false,
+				    "QCH_CSIS_PDP_DMA");
 	}
 	if (!ret) {
 		csis_g.users++;
@@ -1087,6 +1121,9 @@ static int csis_common_put(struct csr *c)
 	if (!WARN_ON(!csis_g.users) && !--csis_g.users) {
 		c->mod_on = true;	/* whoever turned it on: off with the last user */
 		ret = csr_mod_off(c);
+		/* then the common block's clock request, if one was made (iclk:136-145) */
+		ret |= csr_qch_req(c, B_CMU_ALLCSIS, 0x3044, &csis_g.req_dma_qch, false,
+				   "QCH_CSIS_PDP_DMA");
 	}
 	mutex_unlock(&csis_glock);
 	return ret;
@@ -1954,6 +1991,7 @@ static int csis_first_open(struct csr *c)
 
 	mutex_lock(&csis_glock);
 	if (!csis_g.first_open_done) {
+		ret = csr_rd(c, B_CMU_ALLCSIS, 0x3044, &csis_g.qch_dma_found);
 		/* once after the power-on: stock's first resource open (is-resourcemgr.c:1950-1966) */
 		for (i = 0; i < NLINKS && !ret; i++)
 			ret = csr_rmw(c, B_LINK0 + i, L_CMN_CTRL, CMN_QCHANNEL_EN, CMN_QCHANNEL_EN,
@@ -1976,16 +2014,37 @@ static void csis_last_close(struct csr *c)
 
 	mutex_lock(&csis_glock);
 	if (!WARN_ON(!csis_g.bound) && !--csis_g.bound) {
-		/* before ALLCSIS can go off: every link CSI_EN 0, QCHANNEL_EN 1 */
+		/*
+		 * Read only, before ALLCSIS can go off (stock powers the domains off after
+		 * csi_s_power(0) and every stream off: csi4:2245-2249, v8c:1104-1117): every link
+		 * CSI_EN 0 and QCHANNEL_EN 1, the WDMA common block IP_PROCESSING 0, the clocks
+		 * as found. A line with NOT READY FOR POWER-OFF stops the kit before the power-off.
+		 */
 		for (i = 0; i < NLINKS; i++) {
-			if (csr_rd(c, B_LINK0 + i, L_CMN_CTRL, &v))
+			if (csr_rd(c, B_LINK0 + i, L_CMN_CTRL, &v)) {
+				dev_info(c->dev, "%s CMN_CTRL refused: NOT READY FOR POWER-OFF\n",
+					 csr_link_names[i]);
 				continue;
+			}
 			dev_info(c->dev, "%s CMN_CTRL %08x%s\n", csr_link_names[i], v,
 				 (v & CMN_CSI_EN) || !(v & CMN_QCHANNEL_EN) ?
 				 " NOT READY FOR POWER-OFF" : "");
 		}
+		if (csr_rd(c, B_WCMN, M_DMA_CTRL, &v))
+			dev_info(c->dev, "WDMA common DMA_CTRL refused: NOT READY FOR POWER-OFF\n");
+		else
+			dev_info(c->dev, "WDMA common DMA_CTRL %08x%s\n", v,
+				 v & (M_IP_PROCESSING | M_SW_RESET) ? " NOT READY FOR POWER-OFF" : "");
+		if (!csr_rd(c, B_CMU_ALLCSIS, 0x3044, &v))
+			dev_info(c->dev, "CMU_ALLCSIS+3044 QCH_CSIS_PDP_DMA %08x (as found %08x)%s\n",
+				 v, csis_g.qch_dma_found,
+				 v != csis_g.qch_dma_found ? " NOT READY FOR POWER-OFF" : "");
 		csis_g.first_open_done = false;	/* the domains may be power-cycled now */
 	}
+	if (!csr_rd(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &v))
+		dev_info(c->dev, "CMU_CSIS+%04x QCH_MIPI_PHY_LINK_WRAP %08x (as found %08x)%s\n",
+			 0x3038 + 4 * c->link, v, c->qch_link_found,
+			 v != c->qch_link_found ? " NOT READY FOR POWER-OFF" : "");
 	mutex_unlock(&csis_glock);
 }
 
@@ -2062,7 +2121,8 @@ static int csis_probe(struct platform_device *pdev)
 		ret = dev_err_probe(dev, -ENODEV, "NOCL1C/CSIS/ALLCSIS not all on: nothing touched\n");
 		goto put;
 	}
-	ret = csr_survey(c);
+	ret = csr_survey(c) ?:
+	      csr_rd(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &c->qch_link_found);
 	if (ret) {
 		dev_err(dev, "survey refused (%d): nothing written\n", ret);
 		goto put;
