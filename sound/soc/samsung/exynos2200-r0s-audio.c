@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 //
-// Galaxy S22 (r0s) sound card: two CS35L41 amps on ABOX UAIF1.
+// Galaxy S22 (r0s) sound card: two CS35L41 amps on ABOX UAIF1, and the
+// digital microphones through the VTS serial LIF on UAIF6.
 //
 // The phone has no codec: the earpiece amp (I2C 0x41, stock's "Left",
 // "cs35l40-rcv") and the loudspeaker amp (0x40, "Right", "cs35l40-bot") share
@@ -11,6 +12,11 @@
 // The amps play without Cirrus' speaker protection firmware (it is not
 // loaded): the amps' own analog gain stays at its reset value and the
 // "SPK"/"RCV" volumes are the amps' digital volumes.
+//
+// The microphones are PCM device 1: ABOX's own "abox-slif" DAI (the serial
+// LIF and its DMIC decimators) is the codec, providing BCLK and the frame
+// sync to UAIF6, as stock's DT link uaif6 has it (dsp_a, bitclock-
+// inversion, codec vts_s_lif the clock master).
 
 #include <linux/debugfs.h>
 #include <linux/interrupt.h>
@@ -124,6 +130,11 @@ SND_SOC_DAILINK_DEFS(speaker,
 			   COMP_CODEC(NULL, "cs35l41-pcm")),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+SND_SOC_DAILINK_DEFS(mic,
+	DAILINK_COMP_ARRAY(COMP_CPU("abox-uaif6")),
+	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "abox-slif")),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
 static struct snd_soc_dai_link r0s_dai_links[] = {
 	{
 		.name = "Speaker",
@@ -135,6 +146,15 @@ static struct snd_soc_dai_link r0s_dai_links[] = {
 		.ops = &r0s_amp_ops,
 		SND_SOC_DAILINK_REG(speaker),
 	},
+	{
+		.name = "Mic",
+		.stream_name = "Mic",
+		/* stock: format = "dsp_a", bitclock-inversion; the LIF provides the clocks */
+		.dai_fmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_IB_NF |
+			   SND_SOC_DAIFMT_CBP_CFP,
+		.capture_only = 1,
+		SND_SOC_DAILINK_REG(mic),
+	},
 };
 
 static struct snd_soc_card r0s_card = {
@@ -144,9 +164,8 @@ static struct snd_soc_card r0s_card = {
 	.num_links = ARRAY_SIZE(r0s_dai_links),
 };
 
-static void r0s_put_nodes(void *data)
+static void r0s_put_link_nodes(struct snd_soc_dai_link *link)
 {
-	struct snd_soc_dai_link *link = data;
 	int i;
 
 	of_node_put(link->cpus->of_node);
@@ -158,10 +177,19 @@ static void r0s_put_nodes(void *data)
 	}
 }
 
+static void r0s_put_nodes(void *data)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(r0s_dai_links); i++)
+		r0s_put_link_nodes(&r0s_dai_links[i]);
+}
+
 static int r0s_audio_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct snd_soc_dai_link *spk = &r0s_dai_links[0];
+	struct snd_soc_dai_link *mic = &r0s_dai_links[1];
 	struct device_node *np;
 	int i, ret;
 
@@ -170,10 +198,14 @@ static int r0s_audio_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EINVAL, "missing samsung,audio-cpu\n");
 	spk->cpus->of_node = np;
 	spk->platforms->of_node = np;
+	/* the mic link is all ABOX's: one reference each for its ends */
+	mic->cpus->of_node = of_node_get(np);
+	mic->codecs[0].of_node = of_node_get(np);
+	mic->platforms->of_node = np;
 	for (i = 0; i < spk->num_codecs; i++) {
 		np = of_parse_phandle(dev->of_node, "samsung,speaker-amps", i);
 		if (!np) {
-			r0s_put_nodes(spk);
+			r0s_put_nodes(NULL);
 			return dev_err_probe(dev, -EINVAL,
 					     "missing samsung,speaker-amps %d\n",
 					     i);
@@ -182,7 +214,7 @@ static int r0s_audio_probe(struct platform_device *pdev)
 	}
 
 	r0s_card.dev = dev;
-	ret = devm_add_action_or_reset(dev, r0s_put_nodes, spk);
+	ret = devm_add_action_or_reset(dev, r0s_put_nodes, NULL);
 	if (ret)
 		return ret;
 	ret = devm_snd_soc_register_card(dev, &r0s_card);
@@ -208,5 +240,5 @@ static struct platform_driver r0s_audio_driver = {
 };
 module_platform_driver(r0s_audio_driver);
 
-MODULE_DESCRIPTION("Galaxy S22 sound card (CS35L41 amps on ABOX)");
+MODULE_DESCRIPTION("Galaxy S22 sound card (CS35L41 amps and the DMICs on ABOX)");
 MODULE_LICENSE("GPL");

@@ -82,6 +82,25 @@
 // until reboot: there is no core power-off (stock has none either), and a
 // boot or stop that fails leaves everything as it is, with no further write.
 //
+// Test 11 played both tones that way. Test 12 adds the microphones (bundle
+// 13): the S22 has no codec, its three digital microphone pads sit in the
+// VTS block (pins gpv0-0..5) and stock records them through the "serial
+// LIF" (SLIF v1.1.2, 0x18f50000) and the three DMIC_AUD decimators
+// (0x18f60000, 0x18f70000, 0x18f80000) in AUD, which clock UAIF6 as its
+// provider (stock DT link uaif6: dsp_a, bitclock-inversion, codec
+// vts_s_lif). This driver has them as a third DAI, "abox-slif", the codec
+// of the card's capture link, and replays stock's slif_soc.c sequence:
+// startup (slif_soc.c:1382-1464), hw_params (:1181-1380), mute_stream
+// (slif.c:131-141 -> slif_soc_dma_en(), slif_soc.c:1525-1705) and shutdown
+// (:1466-1512), with the CMU_VTS dividers through the clock framework, the
+// CMU_AUD muxes and dividers as abox_cmu_set() writes, and the microphone
+// bias, the main PMIC's LDO26 (stock DT "vdd_ldo26", MICBIAS1-3-supply of
+// the sound node), through the ACPM firmware as stock's s2mps25 regulator
+// driver switches it. Stock's VTS firmware is not involved: SLIF only
+// takes vts_set_sel_pad(), vts_clk_aud_set_rate() and vts_pad_retention()
+// from it, three register writes and two rates. Capture needs Calliope
+// running, as playback does.
+//
 // Without a boot, nothing is written at probe. The AUD power domain and its
 // TrustZone setup belong to the bootloader here: reading a block whose
 // domain is off freezes the SoC, so the PMU's AUD status is checked before
@@ -98,6 +117,7 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/firmware/samsung/exynos-acpm-protocol.h>
 #include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -151,6 +171,137 @@
 #define CMU_QCH_ABOX_ACLK		0x3080
 #define CMU_GATE_SYSREG			0x2188	/* SYSREG_AUD PCLK */
 #define CMU_GATE_ABOX_ACLK_IRQ		0x2004	/* ABOX's GIC (cmucal-sfr.c:907) */
+
+/*
+ * The microphones (test 12). Every offset, field and value from stock:
+ * "slif.h" = sound/soc/samsung/slif/slif.h for SLIF v1.1.2
+ * (CONFIG_SND_SOC_SAMSUNG_SLIF_VERSION=0x10102, s5e9925_defconfig:4740),
+ * "cmucal" = drivers/soc/samsung/cal-if/s5e9925/cmucal/cmucal-sfr.c.
+ */
+/* SERIAL_LIF, "slif" 0x18f50000 (stock DT vts_s_lif reg "sfr") */
+#define SLIF_CTRL			0x100	/* slif.h:40 */
+#define SLIF_CTRL_MASTER_IF_EN		BIT(0)	/* slif.h:108-109 */
+#define SLIF_CTRL_SPU_EN		BIT(8)	/* slif.h:114-115 */
+#define SLIF_CONFIG_MASTER		0x104	/* slif.h:42 */
+#define SLIF_CONFIG_SLAVE		0x108	/* slif.h:43 */
+#define SLIF_CFG_OP_C			GENMASK(2, 0)	/* channels - 1, slif.h:167-168 (v1.1.2) */
+#define SLIF_CFG_OP_D			GENMASK(4, 3)	/* 1: 16 bit, slif.h:164-165 */
+#define SLIF_CFG_WS_POLAR		BIT(8)	/* slif.h:161-162 */
+#define SLIF_CFG_BCLK_POLAR		BIT(24)	/* slif.h:152-153 */
+#define SLIF_CONFIG_DONE		0x10c	/* slif.h:45 */
+#define SLIF_DONE_ALL			BIT(0)	/* slif.h:234-236 */
+#define SLIF_DONE_MASTER		BIT(4)	/* slif.h:237-239 */
+#define SLIF_SAMPLE_PCNT		0x110	/* slif.h:47 */
+#define SLIF_INPUT_EN			0x114	/* slif.h:48 */
+#define SLIF_INPUT_EN_012		GENMASK(2, 0)	/* EN0-2, slif.h:247-256 */
+#define SLIF_VOL_SET(x)			(0x118 + 4 * (x))	/* slif.h:50-52 */
+#define SLIF_VOL_CHANGE(x)		(0x128 + 4 * (x))	/* slif.h:54-56 */
+#define SLIF_CHANNEL_MAP		0x138	/* slif.h:58, 4 bits per output channel */
+#define SLIF_CHANNEL_MAP_PAIR		GENMASK(7, 0)	/* output channels 0 and 1 */
+#define SLIF_CHANNEL_MAP_FIRST		0x10	/* the reset map's: inputs 0 and 1 */
+#define SLIF_VOL_DEFAULT		0x00800000	/* slif.c:896-899, stock's regmap default */
+#define SLIF_VOL_CHANGE_DEFAULT		0x00000001	/* slif.c:900-903 */
+#define SLIF_DBG_INFO0			0x150
+#define SLIF_DBG_INFO1			0x154
+#define SLIF_NR_DMIC			3	/* SLIF_DMIC_AUD_NUM, slif.h:402 */
+/* DMIC_AUD0-2 (stock DT vts_s_lif reg "dmic_aud0-2"), slif.h:374-405 */
+#define DMIC_AUD_ENABLE			0x0
+#define DMIC_AUD_ENABLE_ON		0xa0030000	/* slif_soc.c:296-299 (v1.1.2) */
+#define DMIC_AUD_CONTROL		0x4
+#define DMIC_AUD_CONTROL_SYS_SEL	GENMASK(14, 12)
+#define DMIC_AUD_CONTROL_DEFAULT	0x8c6300cc	/* SLIF_DEFAULT_CONTROL_DMIC_AUD */
+#define DMIC_AUD_GAIN_MODE		0x8
+#define DMIC_AUD_GAIN_MODE_DEFAULT	0x1717
+#define DMIC_AUD_MAX_SCALE_GAIN		0x10
+#define DMIC_AUD_MAX_SCALE_GAIN_DEFAULT	0x85
+/* 48K_16 in slif_clk_table.c:77-86: AUD 12.288 MHz, DIV2 3.072 MHz, LIF 6.144 MHz / 8 ch, SYS_SEL 0 */
+#define SLIF_RATE			48000
+#define SLIF_DMIC_AUD_RATE		12288000UL
+#define SLIF_DMIC_DIV2_RATE		3072000UL
+#define SLIF_LIF_8CH_RATE		6144000UL
+#define SLIF_SYS_SEL			0
+/* vts_clk_aud_set_rate(5), vts_res.c:394-411 */
+#define VTS_DMIC_IF_RATE		6144000UL
+#define VTS_DMIC_SYNC_RATE		3072000UL
+#define VTS_DMIC_SRC_RATE		73728000UL	/* slif_soc.c:1409 */
+/* SYSREG_VTS, "vts-sysreg" 0x15310000 (stock DT vts reg "sfr"), vts_res.c:353-387 */
+#define VTS_SEL_PDM			0x940
+#define VTS_SEL_PDM_REQ			0x944
+#define VTS_SEL_PAD_AUD			0x1010
+/* SYSREG_AUD + 0x520 = 7, both ways: abox_write_sysreg(0x7, 0x520), slif_soc.c:1603-1604 */
+#define SYSREG_AUD_SLIF_SEL		0x0520
+#define SYSREG_AUD_SLIF_SEL_VAL		0x7
+/* CMU_AUD */
+#define CMU_DMIC0_USER			0x0640	/* UMUX_CLKVTS_AUD_DMIC0, cmucal:375 */
+#define CMU_DMIC1_USER			0x0650	/* UMUX_CLKVTS_AUD_DMIC1, cmucal:377 */
+#define CMU_MUX_SERIAL_LIF		0x1018	/* cmucal:139 */
+#define CMU_MUX_SERIAL_LIF_AUDIF0	1	/* MUX_CLKCMU_AUD_AUDIF0_USER, 73.728 MHz */
+#define CMU_DIV_SERIAL_LIF		0x1838	/* cmucal:596 */
+#define CMU_MUX_UAIF_IOCLK		4	/* IOCLK_AUDIOCDCLK6 for UAIF6, cmucal-node.c:307-316 */
+#define CMU_GATE_SLIF_ACLK		0x215c	/* cmucal:1045 */
+#define CMU_GATE_SLIF_BCLK		0x2160	/* cmucal:1044 */
+#define CMU_GATE_SLIF_CCLK		0x2164	/* cmucal:1040 */
+#define CMU_GATE_SLIF_PCLK		0x2168	/* cmucal:1055 */
+#define CMU_GATE_DMIC_CLK(n)		(0x2074 + 0xc * (n))	/* cmucal:1047-1052 */
+#define CMU_GATE_DMIC_DIV2(n)		(0x2078 + 0xc * (n))
+#define CMU_GATE_DMIC_PCLK(n)		(0x207c + 0xc * (n))	/* cmucal:1056-1058 */
+#define CMU_GATE_SLIF_RSTN		0x20fc	/* RSTNSYNC_CLK_AUD_SERIAL_LIF, cmucal:1042 */
+#define CMU_GATE_SLIF_RSTN_SR		0x213c	/* RSTNSYNC_SR_CLK_AUD_SERIAL_LIF, cmucal:1069 */
+/* CMU_VTS, "vts-cmu" 0x15300000, read only here (mainline's clk-exynos2200 owns it) */
+#define VTS_CMU_DMIC_USER		0x0620	/* bit 4: 1 = CMU_TOP's VTS_DMIC, cmucal:547 */
+#define VTS_CMU_MUX_DMIC_PAD		0x100c	/* bit 0: 1 = DMIC_USER, cmucal:354 */
+#define VTS_CMU_MUX_AUD_DMIC1		0x1000
+#define VTS_CMU_DIV_AUD_DMIC0		0x1800
+#define VTS_CMU_DIV_AUD_DMIC1		0x1804
+#define VTS_CMU_DIV_DMIC_IF		0x1814
+#define VTS_CMU_DIV_DMIC_IF_DIV2	0x1818
+#define VTS_GATE_AUD_DMIC0		0x2000	/* cmucal:2885 */
+#define VTS_GATE_AUD_DMIC1		0x2004	/* cmucal:2884 */
+#define VTS_GATE_GLUE_DMIC_AUD_DIV2	0x2128	/* cmucal:2886 */
+#define VTS_GATE_GLUE_PAD_CLK(n)	(0x212c + 4 * (n))	/* cmucal:2866-2868 */
+#define VTS_GATE_SYSREG			0x213c	/* cmucal:2869 */
+#define VTS_GATE_GPIO			0x2090	/* GPIO_VTS PCLK, cmucal:2851 */
+#define VTS_CMU_SIZE			0x2140	/* the highest register read: 0x213c */
+/* PMU: the VTS power domain (flexpmu_cal_local_s5e9925.h:2350-2351) and its pads */
+#define PMU_VTS_STATUS			0x3084
+#define PMU_VTS_STATUS_ON		BIT(0)
+#define PMU_VTS_PAD			0x30a0	/* PAD_RETENTION_VTS_OPTION, vts_soc_v2.h:158 */
+#define PMU_VTS_PAD_RELEASE		BIT(11)	/* vts_pad_retention(false), vts_soc_v2.c:93-99 */
+/* the VTS pin controller's gpv0 bank ("vts-pins" 0x15320000), exynos850 bank type */
+#define GPV0_CON			0x00	/* 4 bits a pin */
+#define GPV0_PUD			0x08	/* 4 bits a pin */
+#define GPV0_CONPDN			0x10	/* 2 bits a pin */
+#define GPV0_MASK4			GENMASK(23, 0)	/* gpv0-0..5 */
+#define GPV0_MASK2			GENMASK(11, 0)
+/*
+ * The microphone bias: LDO26 of the main PMIC, S2MPS25. Stock DT (the
+ * phone's own, dt-r0s.dts:23520-23528, and every r0s board revision in
+ * Samsung's source, r0s_eur_openx_w01_r19..r27.dts): LDO26 regulator-name
+ * "vdd_ldo26", 1.6-1.9 V, regulator-initial-mode 3, not always-on, and its
+ * only consumers MICBIAS1/2/3-supply of the sound node (samsung,rainbow-
+ * prince, dt-r0s.dts:10395/10397/10403), DAPM supplies of DMIC1-3
+ * (rainbow_prince.c:298-301, routes in the DT). Register: LDO26M_CTRL 0xd2
+ * (s2mps25-regulator.h:334), VSEL [5:0] = 1.5 V + 12.5 mV steps (:549-550,
+ * 560), enable [7:6] (:565-566); on = initial-mode 3 << 6 = 0xc0
+ * (s2mps25_regulator.c:88-112, 1449-1452), s2m_enable() an update of
+ * those two bits (:115-122), s2m_disable_regmap() the same with 0 (:124-
+ * 135). Reached as stock does, through ACPM only: exynos_acpm_update_reg()
+ * on the s2mps25mfd's channel (acpm-ipc-channel 2, dt-r0s.dts) with the
+ * PMIC1 block's address 5 and speedy channel 0 (s2mps25_core.c:35, 45,
+ * 140-152; s2mps25->i2c = pmic1, s2mps25_regulator.c:1437); mainline's
+ * s2mps25-acpm.c uses the same (S2MPS_ACPM_CHAN 2, S2MPS_TYPE_PM1 5, sid 0,
+ * ldo26m at 0xd2).
+ */
+#define S2MPS25_ACPM_CHAN		2
+#define S2MPS25_TYPE_PM1		0x05
+#define S2MPS25_SID			0
+#define S2MPS25_LDO26M_CTRL		0xd2
+#define S2MPS25_LDO_ENABLE		GENMASK(7, 6)
+#define S2MPS25_LDO_ON			0xc0
+#define S2MPS25_LDO_VSEL		GENMASK(5, 0)
+#define S2MPS25_LDO_UV(v)		(1500000 + 12500 * ((v) & S2MPS25_LDO_VSEL))
+#define MICBIAS_MIN_UV			1600000
+#define MICBIAS_MAX_UV			1900000
 
 /*
  * ABOX's own interrupt controller (stock DT abox-gic@18cf0000, "gicd" at
@@ -590,6 +741,7 @@ static_assert(sizeof(struct abox_ipc_msg) == 768);
 
 #define ABOX_UAIF_AMP			1	/* UAIF1: the amp TDM bus */
 #define ABOX_UAIF_MIC			6	/* UAIF6: the VTS serial LIF */
+#define ABOX_DAI_SLIF			7	/* the serial LIF itself, not a UAIF */
 
 #define ABOX_BUFFER_BYTES		(256 * 1024)
 /* BUF_OFFSET (the period size) is bits [15:4] */
@@ -693,6 +845,32 @@ struct abox_dma {
 	size_t iova_size;		/* mapped bytes, 0: not mapped */
 };
 
+/* the SLIF/DMIC capture side; all of it under the PCM's own serialisation */
+enum { SLIF_CLK_DMIC0, SLIF_CLK_DMIC1, SLIF_CLK_DMIC_IF, SLIF_CLK_DMIC_SYNC, SLIF_NR_CLK };
+
+struct abox_slif {
+	void __iomem *sfr;		/* SERIAL_LIF */
+	void __iomem *dmic[SLIF_NR_DMIC];	/* DMIC_AUD0-2 */
+	void __iomem *vts_sysreg;	/* SYSREG_VTS, mapped not requested */
+	void __iomem *vts_cmu;		/* CMU_VTS, read only */
+	void __iomem *vts_pins;		/* the gpv0 bank, mapped not requested */
+	void __iomem *top_vts_gate;	/* CMU_TOP GATE_CLKCMU_VTS_DMIC, read only */
+	struct clk *clk[SLIF_NR_CLK];	/* CMU_VTS dividers */
+	struct pinctrl_state *pins;	/* "dmic": UAIF1's pins and the six DMIC pins */
+	struct acpm_handle *acpm;
+	const char *missing;		/* why there is no capture, NULL: all found */
+	unsigned int fmt;
+	unsigned int ch;
+	u32 chmap;			/* CHANNEL_MAP for the next stream */
+	/* what this stream changed, for its undo */
+	bool opened, clk_on, pins_on, gpv0_saved, en, uaif6_set;
+	bool uaif6_stuck;		/* its mux stayed busy: never written again */
+	bool bias_on;			/* the enable bits were set here */
+	u8 bias_old;			/* LDO26M_CTRL as read before */
+	u32 gpv0_old[3];		/* CON, PUD, CONPDN */
+	u32 uaif6_mux_old, uaif6_div_old;
+};
+
 enum abox_cal_state { CAL_OFF, CAL_BOOTING, CAL_RUNNING, CAL_STOPPED, CAL_FAILED };
 static const char * const abox_cal_name[] = {
 	[CAL_OFF] = "off", [CAL_BOOTING] = "booting", [CAL_RUNNING] = "running",
@@ -730,6 +908,7 @@ struct abox {
 	struct pinctrl_state *pins_idle;
 	struct abox_dma dma[2];		/* by stream: RDMA, WDMA */
 	unsigned int fmt[7];		/* per UAIF */
+	struct abox_slif slif;		/* the microphones */
 	bool hw_ready;
 	enum { FW_OFF, FW_FAILED, FW_GRANTED } fw;	/* the fw_grant step */
 	spinlock_t lock;		/* DMA enable bits */
@@ -1236,9 +1415,12 @@ static int abox_hw_init(struct abox *abox)
 		return ret;
 	}
 
-	ret = pinctrl_select_state(abox->pinctrl, abox->pins_active);
-	if (ret)
-		return ret;
+	/* not under a capture stream, whose state also holds UAIF1's pins */
+	if (!abox->slif.pins_on) {
+		ret = pinctrl_select_state(abox->pinctrl, abox->pins_active);
+		if (ret)
+			return ret;
+	}
 
 	/* stock abox.c:1104-1143 updates bit 0 only */
 	abox_update(abox, ABOX_SYSPOWER_CTRL, ABOX_SYSPOWER_ON, ABOX_SYSPOWER_ON);
@@ -2661,6 +2843,916 @@ static const struct snd_soc_dai_ops abox_uaif_ops = {
 	.hw_free	= abox_uaif_hw_free,
 };
 
+/*
+ * The microphones: SERIAL_LIF and the DMIC_AUD0-2 decimators, the codec end
+ * of the capture link (DAI "abox-slif"), in stock's order. Every write is
+ * logged with the value it replaced and what reads back.
+ */
+
+static const char * const slif_dmic_name[SLIF_NR_DMIC] = {
+	"DMIC_AUD0", "DMIC_AUD1", "DMIC_AUD2",
+};
+
+/* CMU_AUD gates, none of which this driver opens: PCLKs first */
+static const struct { u32 off; const char *name; } slif_aud_gates[] = {
+	{ CMU_GATE_SLIF_PCLK, "SERIAL_LIF PCLK" },
+	{ CMU_GATE_DMIC_PCLK(0), "DMIC_AUD0 PCLK" },
+	{ CMU_GATE_DMIC_PCLK(1), "DMIC_AUD1 PCLK" },
+	{ CMU_GATE_DMIC_PCLK(2), "DMIC_AUD2 PCLK" },
+	{ CMU_GATE_SYSREG, "SYSREG_AUD PCLK" },
+	{ CMU_GATE_SLIF_ACLK, "SERIAL_LIF ACLK" },
+	{ CMU_GATE_SLIF_BCLK, "SERIAL_LIF BCLK" },
+	{ CMU_GATE_SLIF_CCLK, "SERIAL_LIF CCLK" },
+	{ CMU_GATE_SLIF_RSTN, "RSTNSYNC SERIAL_LIF" },
+	{ CMU_GATE_SLIF_RSTN_SR, "RSTNSYNC_SR SERIAL_LIF" },
+	{ CMU_GATE_DMIC_CLK(0), "DMIC_AUD0 CLK" },
+	{ CMU_GATE_DMIC_DIV2(0), "DMIC_AUD0 DIV2" },
+	{ CMU_GATE_DMIC_CLK(1), "DMIC_AUD1 CLK" },
+	{ CMU_GATE_DMIC_DIV2(1), "DMIC_AUD1 DIV2" },
+	{ CMU_GATE_DMIC_CLK(2), "DMIC_AUD2 CLK" },
+	{ CMU_GATE_DMIC_DIV2(2), "DMIC_AUD2 DIV2" },
+};
+
+/* CMU_VTS gates (read only: mainline's clk-exynos2200 has no VTS gates) */
+static const struct { u32 off; const char *name; } slif_vts_gates[] = {
+	{ VTS_GATE_SYSREG, "SYSREG_VTS PCLK" },
+	{ VTS_GATE_GPIO, "GPIO_VTS PCLK" },
+	{ VTS_GATE_AUD_DMIC0, "CLKVTS_AUD_DMIC0" },
+	{ VTS_GATE_AUD_DMIC1, "CLKVTS_AUD_DMIC1" },
+	{ VTS_GATE_GLUE_DMIC_AUD_DIV2, "VTS_GLUE DMIC_AUD_DIV2" },
+	{ VTS_GATE_GLUE_PAD_CLK(0), "VTS_GLUE DMIC_IF_PAD_CLK0" },
+	{ VTS_GATE_GLUE_PAD_CLK(1), "VTS_GLUE DMIC_IF_PAD_CLK1" },
+	{ VTS_GATE_GLUE_PAD_CLK(2), "VTS_GLUE DMIC_IF_PAD_CLK2" },
+};
+
+static bool abox_vts_on(struct abox *abox)
+{
+	u32 st = 0;
+
+	return !regmap_read(abox->pmu, PMU_VTS_STATUS, &st) &&
+	       (st & PMU_VTS_STATUS_ON);
+}
+
+/*
+ * Whether the capture side may be touched: CMU_AUD and ABOX readable, the
+ * VTS domain on, and no gate held off by hand that clocks a register this
+ * driver reads or writes or the path itself. A block whose clock is held
+ * off hangs the bus when read; opening a gate is not this driver's.
+ */
+static int abox_slif_check(struct abox *abox, bool log)
+{
+	struct abox_slif *s = &abox->slif;
+	u32 st = 0;
+	int i, ret;
+
+	ret = abox_accessible(abox, log);
+	if (ret)
+		return ret;
+	regmap_read(abox->pmu, PMU_VTS_STATUS, &st);
+	if (!(st & PMU_VTS_STATUS_ON)) {
+		if (log)
+			dev_err(abox->dev, "VTS power domain is off (PMU VTS_STATUS %08x): no microphones\n",
+				st);
+		return -ENODEV;
+	}
+	for (i = 0; i < ARRAY_SIZE(slif_aud_gates); i++)
+		if (abox_gate_off(abox, slif_aud_gates[i].off)) {
+			if (log)
+				dev_err(abox->dev, "CMU_AUD %s gate held off (+%04x = %08x): no microphones\n",
+					slif_aud_gates[i].name, slif_aud_gates[i].off,
+					readl(abox->cmu + slif_aud_gates[i].off));
+			return -EIO;
+		}
+	for (i = 0; i < ARRAY_SIZE(slif_vts_gates); i++)
+		if (gate_held_off(readl(s->vts_cmu + slif_vts_gates[i].off))) {
+			if (log)
+				dev_err(abox->dev, "CMU_VTS %s gate held off (+%04x = %08x): no microphones\n",
+					slif_vts_gates[i].name, slif_vts_gates[i].off,
+					readl(s->vts_cmu + slif_vts_gates[i].off));
+			return -EIO;
+		}
+	if (gate_held_off(readl(s->top_vts_gate))) {
+		if (log)
+			dev_err(abox->dev, "CMU_TOP GATE_CLKCMU_VTS_DMIC held off (0x1a32219c = %08x): no microphones\n",
+				readl(s->top_vts_gate));
+		return -EIO;
+	}
+	return 0;
+}
+
+/* a logged read-modify-write of a 32-bit register */
+static void slif_w(struct abox *abox, void __iomem *base, u32 off, u32 mask,
+		   u32 val, const char *blk, const char *name)
+{
+	u32 old = readl(base + off), now = (old & ~mask) | (val & mask);
+
+	writel(now, base + off);
+	dev_info(abox->dev, "W %s+%04x %s: %08x -> %08x, read back %08x\n",
+		 blk, off, name, old, now, readl(base + off));
+}
+
+/* a logged CMU_AUD mux or divider change, waited for as abox_cmu_set() does */
+static int slif_cmu(struct abox *abox, u32 reg, u32 mask, u32 val,
+		    const char *name)
+{
+	u32 old = readl(abox->cmu + reg);
+	int ret = abox_cmu_set(abox, reg, mask, val);
+
+	dev_info(abox->dev, "W CMU_AUD+%04x %s: %08x -> field %#x, read back %08x%s\n",
+		 reg, name, old, val, readl(abox->cmu + reg),
+		 ret ? " BUSY DID NOT CLEAR IN 1 ms" : "");
+	return ret;
+}
+
+/* a CMU_VTS divider through the clock framework, exact or refused */
+static int slif_clk_rate(struct abox *abox, int id, unsigned long rate,
+			 const char *name)
+{
+	struct clk *clk = abox->slif.clk[id];
+	unsigned long old = clk_get_rate(clk), now;
+	int ret = clk_set_rate(clk, rate);
+
+	now = clk_get_rate(clk);
+	dev_info(abox->dev, "clk %s: %lu -> %lu Hz (asked %lu): %d\n", name,
+		 old, now, rate, ret);
+	if (!ret && now != rate)
+		ret = -ERANGE;
+	return ret;
+}
+
+/* gpv0-0..5, the six DMIC pads: CON, PUD and CONPDN, as the pinctrl state sets them */
+static const u32 gpv0_off[3] = { GPV0_CON, GPV0_PUD, GPV0_CONPDN };
+static const u32 gpv0_mask[3] = { GPV0_MASK4, GPV0_MASK4, GPV0_MASK2 };
+
+static bool slif_pins_readable(struct abox *abox)
+{
+	return abox_vts_on(abox) &&
+	       !gate_held_off(readl(abox->slif.vts_cmu + VTS_GATE_GPIO));
+}
+
+/*
+ * The pads back as they were before the stream. The pinctrl core only
+ * forgets a state it leaves (pinmux_disable_setting() writes nothing) and
+ * the boot DT has no idle state for these pins, so without this the clock
+ * pins would stay DMIC outputs with the bias off. Stock's idle state
+ * (dmic-bus-clk0-idle etc., dt-r0s.dts:12766-12800) is function 0, no
+ * pull; what is restored here is what the pins read before.
+ */
+static void slif_gpv0_restore(struct abox *abox)
+{
+	struct abox_slif *s = &abox->slif;
+	u32 cur[3], now[3];
+	int i;
+
+	if (!slif_pins_readable(abox)) {
+		dev_err(abox->dev, "gpv0 not readable now (VTS off or GPIO_VTS gated): DMIC pads left as the stream set them\n");
+		return;
+	}
+	for (i = 0; i < 3; i++) {
+		cur[i] = readl(s->vts_pins + gpv0_off[i]);
+		now[i] = (cur[i] & ~gpv0_mask[i]) | (s->gpv0_old[i] & gpv0_mask[i]);
+		if (now[i] != cur[i])
+			writel(now[i], s->vts_pins + gpv0_off[i]);
+	}
+	dev_info(abox->dev, "W VTS_PINS gpv0-0..5 back as before the stream: CON %08x -> %08x, PUD %08x -> %08x, CONPDN %08x -> %08x; read back %08x %08x %08x\n",
+		 cur[0], now[0], cur[1], now[1], cur[2], now[2],
+		 readl(s->vts_pins + GPV0_CON), readl(s->vts_pins + GPV0_PUD),
+		 readl(s->vts_pins + GPV0_CONPDN));
+}
+
+/*
+ * The microphone bias, LDO26 of the S2MPS25 (see S2MPS25_LDO26M_CTRL), as
+ * stock's DAPM supplies MICBIAS1-3 switch it at stream start: regulator_
+ * enable() -> s2m_enable(), the enable bits [7:6] to 0b11 (normal mode),
+ * the voltage bits untouched, through ACPM only. Read first: nothing is
+ * written unless the voltage is inside stock's constraints (1.6-1.9 V) and
+ * the rail is off (it is then switched on here, and off at shutdown) or
+ * already on in normal mode (left as it is, on and untouched).
+ */
+static int abox_slif_bias_on(struct abox *abox)
+{
+	struct abox_slif *s = &abox->slif;
+	const struct acpm_pmic_ops *ops = &s->acpm->ops->pmic;
+	unsigned int uv;
+	u8 v = 0, rb = 0;
+	int ret, rret;
+
+	if (s->bias_on)
+		return 0;
+	ret = ops->read_reg(s->acpm, S2MPS25_ACPM_CHAN, S2MPS25_TYPE_PM1,
+			    S2MPS25_LDO26M_CTRL, S2MPS25_SID, &v);
+	if (ret) {
+		dev_err(abox->dev, "MICBIAS: LDO26M_CTRL (S2MPS25 PM1 0xd2) not read through ACPM: %d; not switched\n",
+			ret);
+		return ret;
+	}
+	uv = S2MPS25_LDO_UV(v);
+	if (uv < MICBIAS_MIN_UV || uv > MICBIAS_MAX_UV) {
+		dev_err(abox->dev, "MICBIAS: LDO26M_CTRL %02x is %u uV, outside stock's 1.6-1.9 V: not switched\n",
+			v, uv);
+		return -ERANGE;
+	}
+	if ((v & S2MPS25_LDO_ENABLE) == S2MPS25_LDO_ON) {
+		dev_info(abox->dev, "MICBIAS: LDO26M_CTRL %02x: already on in normal mode, %u uV; left as it is\n",
+			 v, uv);
+		return 0;
+	}
+	if (v & S2MPS25_LDO_ENABLE) {
+		dev_err(abox->dev, "MICBIAS: LDO26M_CTRL %02x: enable bits %lu, not off and not stock's normal mode: not switched\n",
+			v, FIELD_GET(S2MPS25_LDO_ENABLE, v));
+		return -EBUSY;
+	}
+
+	/* from here on shutdown switches it off again, whatever the answer */
+	s->bias_old = v;
+	s->bias_on = true;
+	ret = ops->update_reg(s->acpm, S2MPS25_ACPM_CHAN, S2MPS25_TYPE_PM1,
+			      S2MPS25_LDO26M_CTRL, S2MPS25_SID, S2MPS25_LDO_ON,
+			      S2MPS25_LDO_ENABLE);
+	rret = ops->read_reg(s->acpm, S2MPS25_ACPM_CHAN, S2MPS25_TYPE_PM1,
+			     S2MPS25_LDO26M_CTRL, S2MPS25_SID, &rb);
+	dev_info(abox->dev, "W S2MPS25 PM1+d2 LDO26M_CTRL (vdd_ldo26, MICBIAS1-3) through ACPM: %02x -> update value %02x mask %02x: %d; read back %02x (%d), %u uV\n",
+		 v, S2MPS25_LDO_ON, S2MPS25_LDO_ENABLE, ret, rb, rret,
+		 S2MPS25_LDO_UV(rb));
+	if (ret || rret || (rb & S2MPS25_LDO_ENABLE) != S2MPS25_LDO_ON ||
+	    (rb & S2MPS25_LDO_VSEL) != (v & S2MPS25_LDO_VSEL)) {
+		dev_err(abox->dev, "MICBIAS did not come on as asked\n");
+		return ret ?: -EIO;
+	}
+	/* s2mps25's enable_time: S2MPS25_ENABLE_TIME_LDO 128 us (s2mps25-regulator.h:570) */
+	usleep_range(1000, 1100);
+	return 0;
+}
+
+/* stock's s2m_disable_regmap(): the enable bits back to 0b00, the rail as it was */
+static void abox_slif_bias_off(struct abox *abox)
+{
+	struct abox_slif *s = &abox->slif;
+	const struct acpm_pmic_ops *ops;
+	u8 rb = 0;
+	int ret, rret;
+
+	if (!s->bias_on)
+		return;
+	ops = &s->acpm->ops->pmic;
+	ret = ops->update_reg(s->acpm, S2MPS25_ACPM_CHAN, S2MPS25_TYPE_PM1,
+			      S2MPS25_LDO26M_CTRL, S2MPS25_SID,
+			      s->bias_old & S2MPS25_LDO_ENABLE,
+			      S2MPS25_LDO_ENABLE);
+	rret = ops->read_reg(s->acpm, S2MPS25_ACPM_CHAN, S2MPS25_TYPE_PM1,
+			     S2MPS25_LDO26M_CTRL, S2MPS25_SID, &rb);
+	dev_info(abox->dev, "W S2MPS25 PM1+d2 LDO26M_CTRL (vdd_ldo26, MICBIAS1-3) through ACPM: update value %02x mask %02x: %d; read back %02x (%d), %02x before the stream: %s\n",
+		 s->bias_old & S2MPS25_LDO_ENABLE, S2MPS25_LDO_ENABLE, ret, rb,
+		 rret, s->bias_old, !ret && !rret && rb == s->bias_old ?
+		 "as found" : "NOT AS FOUND");
+	s->bias_on = false;
+}
+
+/*
+ * The undo of startup, for shutdown and for a startup that failed half
+ * way (ASoC calls shutdown only after a startup that succeeded).
+ */
+static void abox_slif_undo(struct abox *abox)
+{
+	struct abox_slif *s = &abox->slif;
+	int i;
+
+	if (s->pins_on) {
+		/* UAIF1's pins stay claimed; the DMIC pins are let go */
+		pinctrl_select_state(abox->pinctrl, abox->pins_active);
+		s->pins_on = false;
+	}
+	if (s->gpv0_saved) {
+		slif_gpv0_restore(abox);
+		s->gpv0_saved = false;
+	}
+	if (s->clk_on) {
+		for (i = SLIF_NR_CLK - 1; i >= 0; i--)
+			clk_disable_unprepare(s->clk[i]);
+		s->clk_on = false;
+	}
+	abox_slif_bias_off(abox);
+	s->opened = false;
+}
+
+static int abox_slif_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
+{
+	struct abox *abox = snd_soc_dai_get_drvdata(dai);
+
+	/* stock DT link uaif6: dsp_a, bitclock-inversion, the LIF the provider */
+	if ((fmt & SND_SOC_DAIFMT_FORMAT_MASK) != SND_SOC_DAIFMT_DSP_A ||
+	    (fmt & SND_SOC_DAIFMT_INV_MASK) != SND_SOC_DAIFMT_IB_NF ||
+	    (fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) != SND_SOC_DAIFMT_BP_FP)
+		return -EINVAL;
+	abox->slif.fmt = fmt;
+	return 0;
+}
+
+/*
+ * slif_soc_startup() (slif_soc.c:1382-1464): the pads ("dmic%d_default" for
+ * all three, through dmic_en_put() -> vts_port_cfg(), vts_res.c:146-181),
+ * the clocks in use, MUX_CLK_AUD_SERIAL_LIF from 73.728 MHz, and the
+ * decimators' register values stock writes at probe (set_default_gain(),
+ * slif_soc.c:269-281) and restores at every startup (regcache_sync(),
+ * :873-883).
+ */
+static int abox_slif_startup(struct snd_pcm_substream *substream,
+			     struct snd_soc_dai *dai)
+{
+	struct abox *abox = snd_soc_dai_get_drvdata(dai);
+	struct abox_slif *s = &abox->slif;
+	int i, ret;
+
+	if (s->missing) {
+		dev_err(abox->dev, "no microphones: %s not in the DT\n", s->missing);
+		return -ENODEV;
+	}
+	/* WDMA4 needs the firmware's ACP as RDMA8 does (test 10) */
+	if (READ_ONCE(abox->cal) != CAL_RUNNING) {
+		dev_err(abox->dev, "microphones only with the firmware running (debugfs firmware: boot)\n");
+		return -EPERM;
+	}
+	if (s->opened)
+		return -EBUSY;
+	ret = abox_slif_check(abox, true);
+	if (ret)
+		return ret;
+	s->opened = true;
+
+	for (i = 0; i < 3; i++)
+		s->gpv0_old[i] = readl(s->vts_pins + gpv0_off[i]);
+	s->gpv0_saved = true;
+	ret = pinctrl_select_state(abox->pinctrl, s->pins);
+	if (ret) {
+		dev_err(abox->dev, "pin state \"dmic\": %d\n", ret);
+		goto undo;
+	}
+	s->pins_on = true;
+	dev_info(abox->dev, "VTS_PINS gpv0 for the DMICs (pin state \"dmic\"): CON %08x -> %08x, PUD %08x -> %08x, CONPDN %08x -> %08x\n",
+		 s->gpv0_old[0], readl(s->vts_pins + GPV0_CON),
+		 s->gpv0_old[1], readl(s->vts_pins + GPV0_PUD),
+		 s->gpv0_old[2], readl(s->vts_pins + GPV0_CONPDN));
+
+	for (i = 0; i < SLIF_NR_CLK; i++) {
+		ret = clk_prepare_enable(s->clk[i]);
+		if (ret) {
+			while (--i >= 0)
+				clk_disable_unprepare(s->clk[i]);
+			goto undo;
+		}
+	}
+	s->clk_on = true;
+
+	/* clk_set_rate(clk_mux_serial_lif, 73728000), slif_soc.c:1409-1440 */
+	ret = slif_cmu(abox, CMU_MUX_SERIAL_LIF, CMU_MUX_SEL,
+		       CMU_MUX_SERIAL_LIF_AUDIF0, "CLK_CON_MUX_MUX_CLK_AUD_SERIAL_LIF");
+	if (ret)
+		goto undo;
+
+	for (i = 0; i < SLIF_NR_DMIC; i++) {
+		slif_w(abox, s->dmic[i], DMIC_AUD_GAIN_MODE, ~0,
+		       DMIC_AUD_GAIN_MODE_DEFAULT, slif_dmic_name[i], "GAIN_MODE");
+		slif_w(abox, s->dmic[i], DMIC_AUD_MAX_SCALE_GAIN, ~0,
+		       DMIC_AUD_MAX_SCALE_GAIN_DEFAULT, slif_dmic_name[i],
+		       "MAX_SCALE_GAIN");
+		slif_w(abox, s->dmic[i], DMIC_AUD_CONTROL, ~0,
+		       DMIC_AUD_CONTROL_DEFAULT, slif_dmic_name[i], "CONTROL");
+	}
+	/* the volumes stock's regcache assumes; written only if not there */
+	for (i = 0; i < SLIF_NR_DMIC; i++) {
+		if (readl(s->sfr + SLIF_VOL_SET(i)) != SLIF_VOL_DEFAULT)
+			slif_w(abox, s->sfr, SLIF_VOL_SET(i), ~0,
+			       SLIF_VOL_DEFAULT, "SLIF", "VOL_SET");
+		if (readl(s->sfr + SLIF_VOL_CHANGE(i)) != SLIF_VOL_CHANGE_DEFAULT)
+			slif_w(abox, s->sfr, SLIF_VOL_CHANGE(i), ~0,
+			       SLIF_VOL_CHANGE_DEFAULT, "SLIF", "VOL_CHANGE");
+	}
+	return 0;
+
+undo:
+	abox_slif_undo(abox);
+	return ret;
+}
+
+/*
+ * slif_soc_hw_params() (slif_soc.c:1181-1380) with the clock table's 48K_16
+ * entry: SYS_SEL 0, DMIC_AUD 12.288 MHz, its DIV2 3.072 MHz, the serial
+ * LIF 6.144 MHz * channels / 8. Stock's DAI offers 16 kHz only
+ * (slif.c:150-172); 48 kHz is its table's own entry, and the rate
+ * vts_clk_aud_set_rate() gives the pads either way.
+ */
+static int abox_slif_hw_params(struct snd_pcm_substream *substream,
+			       struct snd_pcm_hw_params *params,
+			       struct snd_soc_dai *dai)
+{
+	struct abox *abox = snd_soc_dai_get_drvdata(dai);
+	struct abox_slif *s = &abox->slif;
+	unsigned int ch = params_channels(params);
+	unsigned long lif = SLIF_LIF_8CH_RATE * ch / 8, src;
+	int i, ret;
+
+	if (params_rate(params) != SLIF_RATE || params_width(params) != 16 ||
+	    ch != 2)
+		return -EINVAL;
+	if (s->en) {
+		dev_err(abox->dev, "SLIF hw_params while it runs\n");
+		return -EBUSY;
+	}
+	if (abox->audif_rate % lif || abox->audif_rate / lif > 512)
+		return -EINVAL;
+	ret = abox_slif_check(abox, true);
+	if (ret)
+		return ret;
+
+	/* stock asks 73.728 MHz of VTS_DMIC_USER and DMIC_PAD at startup */
+	src = clk_get_rate(clk_get_parent(s->clk[SLIF_CLK_DMIC0]));
+	if (src != VTS_DMIC_SRC_RATE) {
+		dev_err(abox->dev, "CMU_VTS DMIC_PAD runs at %lu Hz, not %lu (DMIC_USER %08x, DMIC_PAD %08x): not changed here\n",
+			src, VTS_DMIC_SRC_RATE,
+			readl(s->vts_cmu + VTS_CMU_DMIC_USER),
+			readl(s->vts_cmu + VTS_CMU_MUX_DMIC_PAD));
+		return -EINVAL;
+	}
+	ret = slif_clk_rate(abox, SLIF_CLK_DMIC0, SLIF_DMIC_AUD_RATE,
+			    "DOUT_CLKVTS_AUD_DMIC0 (stock dmic_aud)");
+	ret = ret ?: slif_clk_rate(abox, SLIF_CLK_DMIC1, SLIF_DMIC_DIV2_RATE,
+				   "DOUT_CLKVTS_AUD_DMIC1 (stock dmic_aud_div2)");
+	if (ret)
+		return ret;
+	dev_info(abox->dev, "CMU_VTS DMIC_USER %08x DMIC_PAD %08x DIV_AUD_DMIC0 %08x DIV_AUD_DMIC1 %08x\n",
+		 readl(s->vts_cmu + VTS_CMU_DMIC_USER),
+		 readl(s->vts_cmu + VTS_CMU_MUX_DMIC_PAD),
+		 readl(s->vts_cmu + VTS_CMU_DIV_AUD_DMIC0),
+		 readl(s->vts_cmu + VTS_CMU_DIV_AUD_DMIC1));
+
+	/* clk_set_rate(clk_mux_dmic_aud0/1, ...): CMU_AUD takes CMU_VTS's clocks */
+	ret = slif_cmu(abox, CMU_DMIC0_USER, CMU_USER_MUX_SEL, CMU_USER_MUX_SEL,
+		       "PLL_CON0_MUX_CLKVTS_AUD_DMIC0_USER");
+	ret = ret ?: slif_cmu(abox, CMU_DMIC1_USER, CMU_USER_MUX_SEL,
+			      CMU_USER_MUX_SEL, "PLL_CON0_MUX_CLKVTS_AUD_DMIC1_USER");
+	/* clk_set_rate(clk_serial_lif, 6144000 * ch / 8): BCLK of the LIF */
+	ret = ret ?: slif_cmu(abox, CMU_DIV_SERIAL_LIF, CMU_DIV_RATIO,
+			      abox->audif_rate / lif - 1,
+			      "CLK_CON_DIV_DIV_CLK_AUD_SERIAL_LIF");
+	if (ret)
+		return ret;
+
+	for (i = 0; i < SLIF_NR_DMIC; i++)
+		slif_w(abox, s->dmic[i], DMIC_AUD_CONTROL, DMIC_AUD_CONTROL_SYS_SEL,
+		       FIELD_PREP(DMIC_AUD_CONTROL_SYS_SEL, SLIF_SYS_SEL),
+		       slif_dmic_name[i], "CONTROL (SYS_SEL)");
+	slif_w(abox, s->sfr, SLIF_CONFIG_MASTER, SLIF_CFG_OP_C | SLIF_CFG_OP_D,
+	       FIELD_PREP(SLIF_CFG_OP_C, ch - 1) | FIELD_PREP(SLIF_CFG_OP_D, 1),
+	       "SLIF", "CONFIG_MASTER (OP_C, OP_D)");
+	slif_w(abox, s->sfr, SLIF_CONFIG_SLAVE, SLIF_CFG_OP_C | SLIF_CFG_OP_D,
+	       FIELD_PREP(SLIF_CFG_OP_C, ch - 1) | FIELD_PREP(SLIF_CFG_OP_D, 1),
+	       "SLIF", "CONFIG_SLAVE (OP_C, OP_D)");
+	/* which inputs the two slots carry ("SLIF Ch0/Ch1 Source") */
+	slif_w(abox, s->sfr, SLIF_CHANNEL_MAP, SLIF_CHANNEL_MAP_PAIR, s->chmap,
+	       "SLIF", "CHANNEL_MAP");
+	return 0;
+}
+
+/* the bias at stream start, before the LIF, as stock's DAPM supplies */
+static int abox_slif_enable(struct abox *abox);
+
+static int abox_slif_prepare(struct snd_pcm_substream *substream,
+			     struct snd_soc_dai *dai)
+{
+	struct abox *abox = snd_soc_dai_get_drvdata(dai);
+	int ret;
+
+	ret = abox_slif_bias_on(abox);
+	return ret ?: abox_slif_enable(abox);
+}
+
+/*
+ * slif_soc_dma_en(1) (slif_soc.c:1525-1705), stock's mute_stream(unmute),
+ * in its order, then UAIF6 onto the LIF's clock. Errors here fail the
+ * prepare (it is called from .prepare; the unmute after it finds it done).
+ */
+static int abox_slif_enable(struct abox *abox)
+{
+	struct abox_slif *s = &abox->slif;
+	u32 pol = 0, val = 0;
+	int i, ret;
+
+	if (s->en)
+		return 0;
+	ret = abox_slif_check(abox, true);
+	if (ret)
+		return ret;
+
+	/* slif_soc_set_fmt_master() (slif_soc.c:942-958): IB_NF, both 0 */
+	switch (s->fmt & SND_SOC_DAIFMT_INV_MASK) {
+	case SND_SOC_DAIFMT_NB_IF:
+	case SND_SOC_DAIFMT_IB_IF:
+		pol = SLIF_CFG_WS_POLAR | SLIF_CFG_BCLK_POLAR;
+		break;
+	}
+	slif_w(abox, s->sfr, SLIF_CONFIG_MASTER,
+	       SLIF_CFG_WS_POLAR | SLIF_CFG_BCLK_POLAR, pol, "SLIF",
+	       "CONFIG_MASTER (polarity)");
+	slif_w(abox, s->sfr, SLIF_CONFIG_DONE, SLIF_DONE_MASTER | SLIF_DONE_ALL,
+	       SLIF_DONE_MASTER | SLIF_DONE_ALL, "SLIF", "CONFIG_DONE");
+
+	/*
+	 * vts_clk_aud_set_rate(5) (vts_res.c:394-480): DMIC_IF 6.144 MHz and
+	 * DMIC_IF_DIV2 ("dmic_sync") 3.072 MHz. Its VTS CPU and NOC clocks
+	 * (clk_sys, clk_sys_mux) and its RCO mux are for the VTS firmware,
+	 * which does not run here: not touched.
+	 */
+	ret = slif_clk_rate(abox, SLIF_CLK_DMIC_IF, VTS_DMIC_IF_RATE,
+			    "DOUT_CLK_VTS_DMIC_IF (stock dmic_if)");
+	ret = ret ?: slif_clk_rate(abox, SLIF_CLK_DMIC_SYNC, VTS_DMIC_SYNC_RATE,
+				   "DOUT_CLK_VTS_DMIC_IF_DIV2 (stock dmic_sync)");
+	if (ret)
+		return ret;
+
+	/* vts_set_sel_pad(1) (vts_res.c:356-372): the pads to AUD's decimators */
+	slif_w(abox, s->vts_sysreg, VTS_SEL_PAD_AUD, ~0, 0x7, "SYSREG_VTS",
+	       "SEL_PAD_AUD");
+	slif_w(abox, s->vts_sysreg, VTS_SEL_PDM_REQ, ~0, 0x7, "SYSREG_VTS",
+	       "SEL_PDM_REQ");
+	slif_w(abox, s->vts_sysreg, VTS_SEL_PDM, ~0, 0x0, "SYSREG_VTS",
+	       "SEL_PDM");
+	slif_w(abox, abox->sysreg, SYSREG_AUD_SLIF_SEL, ~0,
+	       SYSREG_AUD_SLIF_SEL_VAL, "SYSREG_AUD", "0x520");
+
+	/* vts_pad_retention(false) (vts_soc_v2.c:93-99), only if not released yet */
+	regmap_read(abox->pmu, PMU_VTS_PAD, &val);
+	if (!(val & PMU_VTS_PAD_RELEASE)) {
+		regmap_update_bits(abox->pmu, PMU_VTS_PAD, PMU_VTS_PAD_RELEASE,
+				   PMU_VTS_PAD_RELEASE);
+		regmap_read(abox->pmu, PMU_VTS_PAD, &pol);
+		dev_info(abox->dev, "W PMU+30a0 PAD_RETENTION_VTS_OPTION: %08x -> mask %08lx val %08lx, read back %08x\n",
+			 val, PMU_VTS_PAD_RELEASE, PMU_VTS_PAD_RELEASE, pol);
+	} else {
+		dev_info(abox->dev, "PMU+30a0 PAD_RETENTION_VTS_OPTION %08x: VTS pads already released, not written\n",
+			 val);
+	}
+
+	/* slif_soc_set_dmic_aud(1) (slif_soc.c:283-304, v1.1.2) */
+	for (i = 0; i < SLIF_NR_DMIC; i++)
+		slif_w(abox, s->dmic[i], DMIC_AUD_ENABLE, ~0, DMIC_AUD_ENABLE_ON,
+		       slif_dmic_name[i], "ENABLE");
+	/* mute_ms 0: the inputs at once (slif_soc.c:1612-1648) */
+	slif_w(abox, s->sfr, SLIF_INPUT_EN, SLIF_INPUT_EN_012, SLIF_INPUT_EN_012,
+	       "SLIF", "INPUT_EN");
+	slif_w(abox, s->sfr, SLIF_CTRL, SLIF_CTRL_MASTER_IF_EN | SLIF_CTRL_SPU_EN,
+	       SLIF_CTRL_MASTER_IF_EN | SLIF_CTRL_SPU_EN, "SLIF", "CTRL");
+	s->en = true;
+
+	/*
+	 * UAIF6, a clock consumer, onto the LIF's BCLK: stock's
+	 * abox_if_hw_params() asks MUX_CLK_AUD_UAIF6 for UAIF_RATE_MUX_SLAVE
+	 * (100 MHz: IOCLK_AUDIOCDCLK6, cmucal-node.c:307-316, 4836) and its
+	 * divider for the same rate (ratio 1) (abox_if.c:439-450, 497-545).
+	 * Stock does that at hw_params; here it is done with the LIF already
+	 * running, so that the mux, which only switches with both clocks
+	 * running, has its new one. Put back before the LIF stops.
+	 */
+	s->uaif6_mux_old = readl(abox->cmu + CMU_MUX_UAIF(ABOX_UAIF_MIC)) & CMU_MUX_SEL;
+	s->uaif6_div_old = readl(abox->cmu + CMU_DIV_UAIF(ABOX_UAIF_MIC)) & CMU_DIV_RATIO;
+	s->uaif6_set = true;
+	ret = slif_cmu(abox, CMU_MUX_UAIF(ABOX_UAIF_MIC), CMU_MUX_SEL,
+		       CMU_MUX_UAIF_IOCLK, "CLK_CON_MUX_MUX_CLK_AUD_UAIF6");
+	ret = ret ?: slif_cmu(abox, CMU_DIV_UAIF(ABOX_UAIF_MIC), CMU_DIV_RATIO, 0,
+			      "CLK_CON_DIV_DIV_CLK_AUD_UAIF6");
+	if (ret) {
+		/* a mux still busy is not written again */
+		s->uaif6_stuck = true;
+		dev_err(abox->dev, "UAIF6 clock mux/divider stuck busy: no capture, left as it is until reboot\n");
+		return ret;
+	}
+	dev_info(abox->dev, "SLIF running: SLIF CTRL %08x CONFIG_MASTER %08x CONFIG_DONE %08x INPUT_EN %08x CHANNEL_MAP %08x DBG %08x %08x\n",
+		 readl(s->sfr + SLIF_CTRL), readl(s->sfr + SLIF_CONFIG_MASTER),
+		 readl(s->sfr + SLIF_CONFIG_DONE), readl(s->sfr + SLIF_INPUT_EN),
+		 readl(s->sfr + SLIF_CHANNEL_MAP), readl(s->sfr + SLIF_DBG_INFO0),
+		 readl(s->sfr + SLIF_DBG_INFO1));
+	return 0;
+}
+
+/* slif_soc_dma_en(0), with UAIF6's clock put back first */
+static int abox_slif_disable(struct abox *abox)
+{
+	struct abox_slif *s = &abox->slif;
+	int i;
+
+	if (!s->en)
+		return 0;
+	if (abox_slif_check(abox, true)) {
+		dev_err(abox->dev, "SLIF not readable at stop: left running\n");
+		return -EIO;
+	}
+	if (s->uaif6_set && !s->uaif6_stuck) {
+		if (slif_cmu(abox, CMU_DIV_UAIF(ABOX_UAIF_MIC), CMU_DIV_RATIO,
+			     s->uaif6_div_old, "CLK_CON_DIV_DIV_CLK_AUD_UAIF6") ||
+		    slif_cmu(abox, CMU_MUX_UAIF(ABOX_UAIF_MIC), CMU_MUX_SEL,
+			     s->uaif6_mux_old, "CLK_CON_MUX_MUX_CLK_AUD_UAIF6"))
+			s->uaif6_stuck = true;
+	}
+	s->uaif6_set = false;
+
+	slif_w(abox, s->sfr, SLIF_CONFIG_DONE, SLIF_DONE_MASTER | SLIF_DONE_ALL,
+	       0, "SLIF", "CONFIG_DONE");
+	/* vts_set_sel_pad(0) (vts_res.c:373-386), abox_write_sysreg(0x7, 0x520) */
+	slif_w(abox, s->vts_sysreg, VTS_SEL_PAD_AUD, ~0, 0, "SYSREG_VTS",
+	       "SEL_PAD_AUD");
+	slif_w(abox, s->vts_sysreg, VTS_SEL_PDM_REQ, ~0, 0, "SYSREG_VTS",
+	       "SEL_PDM_REQ");
+	slif_w(abox, s->vts_sysreg, VTS_SEL_PDM, ~0, 0, "SYSREG_VTS", "SEL_PDM");
+	slif_w(abox, abox->sysreg, SYSREG_AUD_SLIF_SEL, ~0,
+	       SYSREG_AUD_SLIF_SEL_VAL, "SYSREG_AUD", "0x520");
+	/* slif_soc_set_dmic_aud(0) writes nothing on v1.1.2 */
+	slif_w(abox, s->sfr, SLIF_INPUT_EN, SLIF_INPUT_EN_012, 0, "SLIF",
+	       "INPUT_EN");
+	slif_w(abox, s->sfr, SLIF_CTRL, SLIF_CTRL_MASTER_IF_EN | SLIF_CTRL_SPU_EN,
+	       0, "SLIF", "CTRL");
+	s->en = false;
+	for (i = 0; i < SLIF_NR_DMIC; i++)
+		dev_dbg(abox->dev, "%s ENABLE %08x\n", slif_dmic_name[i],
+			readl(s->dmic[i] + DMIC_AUD_ENABLE));
+	return 0;
+}
+
+static int abox_slif_mute(struct snd_soc_dai *dai, int mute, int stream)
+{
+	struct abox *abox = snd_soc_dai_get_drvdata(dai);
+
+	if (stream != SNDRV_PCM_STREAM_CAPTURE)
+		return 0;
+	return mute ? abox_slif_disable(abox) : abox_slif_enable(abox);
+}
+
+/* slif_soc_shutdown() (slif_soc.c:1466-1512), then the bias, as DAPM does */
+static void abox_slif_shutdown(struct snd_pcm_substream *substream,
+			       struct snd_soc_dai *dai)
+{
+	struct abox *abox = snd_soc_dai_get_drvdata(dai);
+
+	abox_slif_disable(abox);
+	abox_slif_undo(abox);
+}
+
+static const struct snd_soc_dai_ops abox_slif_ops = {
+	.set_fmt	= abox_slif_set_fmt,
+	.startup	= abox_slif_startup,
+	.shutdown	= abox_slif_shutdown,
+	.hw_params	= abox_slif_hw_params,
+	.prepare	= abox_slif_prepare,
+	.mute_stream	= abox_slif_mute,
+};
+
+/*
+ * "SLIF Ch0 Source", "SLIF Ch1 Source": the LIF input (0-7) each captured
+ * channel carries, CHANNEL_MAP's two low nibbles, applied at the next
+ * stream's hw_params. Each decimator gives two inputs (DMIC_AUD0: 0/1,
+ * DMIC_AUD1: 2/3, DMIC_AUD2: 4/5).
+ */
+static int abox_slif_src_get(struct snd_kcontrol *kc,
+			     struct snd_ctl_elem_value *uc)
+{
+	struct abox *abox = snd_soc_component_get_drvdata(snd_kcontrol_chip(kc));
+	struct soc_mixer_control *mc = (struct soc_mixer_control *)kc->private_value;
+
+	uc->value.integer.value[0] = (abox->slif.chmap >> mc->shift) & 0xf;
+	return 0;
+}
+
+static int abox_slif_src_put(struct snd_kcontrol *kc,
+			     struct snd_ctl_elem_value *uc)
+{
+	struct abox *abox = snd_soc_component_get_drvdata(snd_kcontrol_chip(kc));
+	struct soc_mixer_control *mc = (struct soc_mixer_control *)kc->private_value;
+	long val = uc->value.integer.value[0];
+	u32 old = abox->slif.chmap;
+
+	if (val < 0 || val > 7)
+		return -EINVAL;
+	abox->slif.chmap = (old & ~(0xf << mc->shift)) | (val << mc->shift);
+	return abox->slif.chmap != old;
+}
+
+static const struct snd_kcontrol_new abox_controls[] = {
+	SOC_SINGLE_EXT("SLIF Ch0 Source", SND_SOC_NOPM, 0, 7, 0,
+		       abox_slif_src_get, abox_slif_src_put),
+	SOC_SINGLE_EXT("SLIF Ch1 Source", SND_SOC_NOPM, 4, 7, 0,
+		       abox_slif_src_get, abox_slif_src_put),
+};
+
+/* debugfs "slif": the capture side's registers, read only, each block only while it can be read */
+static int abox_slif_show(struct seq_file *m, void *unused)
+{
+	static const u32 sregs[] = {
+		SLIF_CTRL, SLIF_CONFIG_MASTER, SLIF_CONFIG_SLAVE, SLIF_CONFIG_DONE,
+		SLIF_SAMPLE_PCNT, SLIF_INPUT_EN, SLIF_VOL_SET(0), SLIF_VOL_SET(1),
+		SLIF_VOL_SET(2), SLIF_VOL_SET(3), SLIF_VOL_CHANGE(0),
+		SLIF_VOL_CHANGE(1), SLIF_VOL_CHANGE(2), SLIF_VOL_CHANGE(3),
+		SLIF_CHANNEL_MAP, SLIF_DBG_INFO0, SLIF_DBG_INFO1,
+	};
+	static const struct { u32 off; const char *name; } cmu[] = {
+		{ CMU_MUX_SERIAL_LIF, "MUX_SERIAL_LIF" },
+		{ CMU_DIV_SERIAL_LIF, "DIV_SERIAL_LIF" },
+		{ CMU_DMIC0_USER, "DMIC0_USER" },
+		{ CMU_DMIC1_USER, "DMIC1_USER" },
+		{ CMU_MUX_UAIF(ABOX_UAIF_MIC), "MUX_UAIF6" },
+		{ CMU_DIV_UAIF(ABOX_UAIF_MIC), "DIV_UAIF6" },
+	}, vts[] = {
+		{ VTS_CMU_DMIC_USER, "DMIC_USER" },
+		{ VTS_CMU_MUX_DMIC_PAD, "MUX_DMIC_PAD" },
+		{ VTS_CMU_MUX_AUD_DMIC1, "MUX_AUD_DMIC1" },
+		{ VTS_CMU_DIV_AUD_DMIC0, "DIV_AUD_DMIC0" },
+		{ VTS_CMU_DIV_AUD_DMIC1, "DIV_AUD_DMIC1" },
+		{ VTS_CMU_DIV_DMIC_IF, "DIV_DMIC_IF" },
+		{ VTS_CMU_DIV_DMIC_IF_DIV2, "DIV_DMIC_IF_DIV2" },
+	};
+	static const char * const clk_name[SLIF_NR_CLK] = {
+		"dmic0", "dmic1", "dmic-if", "dmic-sync",
+	};
+	struct abox *abox = m->private;
+	struct abox_slif *s = &abox->slif;
+	u32 aud = 0, vtsst = 0, vpad = 0, apad = 0;
+	bool vts_ok;
+	int i, j, ret;
+	u8 v;
+
+	regmap_read(abox->pmu, PMU_AUD_STATUS, &aud);
+	regmap_read(abox->pmu, PMU_VTS_STATUS, &vtsst);
+	regmap_read(abox->pmu, PMU_VTS_PAD, &vpad);
+	regmap_read(abox->pmu, PMU_AUD_PAD, &apad);
+	seq_printf(m, "PMU AUD_STATUS %08x VTS_STATUS %08x VTS_PAD %08x AUD_PAD %08x\n",
+		   aud, vtsst, vpad, apad);
+	seq_printf(m, "MISSING %s\n", s->missing ?: "none");
+	seq_printf(m, "STREAM opened %d pins %d clocks %d running %d uaif6_set %d uaif6_stuck %d bias_on %d chmap %02x\n",
+		   s->opened, s->pins_on, s->clk_on, s->en, s->uaif6_set,
+		   s->uaif6_stuck, s->bias_on, s->chmap);
+	if (s->missing)
+		return 0;
+
+	if (s->acpm) {
+		ret = s->acpm->ops->pmic.read_reg(s->acpm, S2MPS25_ACPM_CHAN,
+						  S2MPS25_TYPE_PM1,
+						  S2MPS25_LDO26M_CTRL,
+						  S2MPS25_SID, &v);
+		if (ret)
+			seq_printf(m, "MICBIAS LDO26M_CTRL not read: %d\n", ret);
+		else
+			seq_printf(m, "MICBIAS LDO26M_CTRL %02x: enable %lu (%s), %u uV\n",
+				   v, FIELD_GET(S2MPS25_LDO_ENABLE, v),
+				   (v & S2MPS25_LDO_ENABLE) == S2MPS25_LDO_ON ? "on" :
+				   (v & S2MPS25_LDO_ENABLE) ? "other mode" : "off",
+				   S2MPS25_LDO_UV(v));
+	}
+	for (i = 0; i < SLIF_NR_CLK; i++)
+		seq_printf(m, "CLK %-9s %lu Hz\n", clk_name[i],
+			   clk_get_rate(s->clk[i]));
+	seq_printf(m, "CLK dmic0 parent %lu Hz\n",
+		   clk_get_rate(clk_get_parent(s->clk[SLIF_CLK_DMIC0])));
+
+	if (abox_accessible(abox, false)) {
+		seq_puts(m, "AUD off or not readable: CMU_AUD, SLIF, DMIC_AUD not read\n");
+		return 0;
+	}
+	for (i = 0; i < ARRAY_SIZE(cmu); i++)
+		seq_printf(m, "CMU_AUD %-15s %04x: %08x\n", cmu[i].name,
+			   cmu[i].off, readl(abox->cmu + cmu[i].off));
+	for (i = 0; i < ARRAY_SIZE(slif_aud_gates); i++)
+		seq_printf(m, "CMU_AUD gate %-23s %04x: %08x%s\n",
+			   slif_aud_gates[i].name, slif_aud_gates[i].off,
+			   readl(abox->cmu + slif_aud_gates[i].off),
+			   abox_gate_off(abox, slif_aud_gates[i].off) ? " HELD OFF" : "");
+	vts_ok = vtsst & PMU_VTS_STATUS_ON;
+	if (vts_ok) {
+		for (i = 0; i < ARRAY_SIZE(vts); i++)
+			seq_printf(m, "CMU_VTS %-16s %04x: %08x\n", vts[i].name,
+				   vts[i].off, readl(s->vts_cmu + vts[i].off));
+		for (i = 0; i < ARRAY_SIZE(slif_vts_gates); i++)
+			seq_printf(m, "CMU_VTS gate %-25s %04x: %08x%s\n",
+				   slif_vts_gates[i].name, slif_vts_gates[i].off,
+				   readl(s->vts_cmu + slif_vts_gates[i].off),
+				   gate_held_off(readl(s->vts_cmu + slif_vts_gates[i].off)) ?
+				   " HELD OFF" : "");
+	} else {
+		seq_puts(m, "VTS off: CMU_VTS, SYSREG_VTS, gpv0 not read\n");
+	}
+	seq_printf(m, "CMU_TOP GATE_CLKCMU_VTS_DMIC 219c: %08x\n",
+		   readl(s->top_vts_gate));
+
+	if (!abox_gate_off(abox, CMU_GATE_SLIF_PCLK)) {
+		for (i = 0; i < ARRAY_SIZE(sregs); i++)
+			seq_printf(m, "SLIF %04x: %08x\n", sregs[i],
+				   readl(s->sfr + sregs[i]));
+	}
+	for (i = 0; i < SLIF_NR_DMIC; i++) {
+		if (abox_gate_off(abox, CMU_GATE_DMIC_PCLK(i)))
+			continue;
+		seq_printf(m, "%s", slif_dmic_name[i]);
+		for (j = 0; j <= DMIC_AUD_MAX_SCALE_GAIN; j += 4)
+			seq_printf(m, " %02x: %08x", j, readl(s->dmic[i] + j));
+		seq_putc(m, '\n');
+	}
+	if (!abox_gate_off(abox, CMU_GATE_SYSREG))
+		seq_printf(m, "SYSREG_AUD 0520: %08x\n",
+			   readl(abox->sysreg + SYSREG_AUD_SLIF_SEL));
+	if (vts_ok && !gate_held_off(readl(s->vts_cmu + VTS_GATE_SYSREG)))
+		seq_printf(m, "SYSREG_VTS SEL_PDM 0940: %08x SEL_PDM_REQ 0944: %08x SEL_PAD_AUD 1010: %08x\n",
+			   readl(s->vts_sysreg + VTS_SEL_PDM),
+			   readl(s->vts_sysreg + VTS_SEL_PDM_REQ),
+			   readl(s->vts_sysreg + VTS_SEL_PAD_AUD));
+	if (slif_pins_readable(abox))
+		seq_printf(m, "VTS_PINS gpv0 CON %08x DAT %08x PUD %08x DRV %08x CONPDN %08x PUDPDN %08x\n",
+			   readl(s->vts_pins + 0x00), readl(s->vts_pins + 0x04),
+			   readl(s->vts_pins + 0x08), readl(s->vts_pins + 0x0c),
+			   readl(s->vts_pins + 0x10), readl(s->vts_pins + 0x14));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(abox_slif);
+
+/*
+ * The capture side's regions, clocks, pin state and ACPM handle, all looked
+ * up in the node itself (an overlay may have added them to a node whose
+ * device was made at boot) and only mapped: nothing is read or written
+ * here. Without any of them the playback path is as before and "abox-slif"
+ * refuses to start.
+ */
+static void abox_slif_probe(struct abox *abox)
+{
+	static const struct { const char *name; resource_size_t min; } regs[] = {
+		{ "slif", SLIF_DBG_INFO1 + 4 },
+		{ "dmic0", DMIC_AUD_MAX_SCALE_GAIN + 4 },
+		{ "dmic1", DMIC_AUD_MAX_SCALE_GAIN + 4 },
+		{ "dmic2", DMIC_AUD_MAX_SCALE_GAIN + 4 },
+		{ "vts-sysreg", VTS_SEL_PAD_AUD + 4 },
+		{ "vts-cmu", VTS_CMU_SIZE },
+		{ "vts-pins", 0x18 },
+		{ "top-vts-gate", 4 },
+	};
+	static const char * const clks[SLIF_NR_CLK] = {
+		"dmic0", "dmic1", "dmic-if", "dmic-sync",
+	};
+	struct abox_slif *s = &abox->slif;
+	struct device *dev = abox->dev;
+	void __iomem *map[ARRAY_SIZE(regs)];
+	struct resource r;
+	int i, idx;
+
+	s->chmap = SLIF_CHANNEL_MAP_FIRST;
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		idx = of_property_match_string(dev->of_node, "reg-names",
+					       regs[i].name);
+		if (idx < 0 || of_address_to_resource(dev->of_node, idx, &r) ||
+		    resource_size(&r) < regs[i].min) {
+			s->missing = regs[i].name;
+			goto out;
+		}
+		map[i] = devm_ioremap(dev, r.start, resource_size(&r));
+		if (!map[i]) {
+			s->missing = regs[i].name;
+			goto out;
+		}
+	}
+	s->sfr = map[0];
+	for (i = 0; i < SLIF_NR_DMIC; i++)
+		s->dmic[i] = map[1 + i];
+	s->vts_sysreg = map[4];
+	s->vts_cmu = map[5];
+	s->vts_pins = map[6];
+	s->top_vts_gate = map[7];
+	if (!abox->sysreg) {
+		s->missing = "sysreg";
+		goto out;
+	}
+
+	for (i = 0; i < SLIF_NR_CLK; i++) {
+		s->clk[i] = devm_clk_get(dev, clks[i]);
+		if (IS_ERR(s->clk[i])) {
+			dev_warn(dev, "clock %s: %ld\n", clks[i], PTR_ERR(s->clk[i]));
+			s->clk[i] = NULL;
+			s->missing = clks[i];
+			goto out;
+		}
+	}
+	s->pins = pinctrl_lookup_state(abox->pinctrl, "dmic");
+	if (IS_ERR(s->pins)) {
+		s->pins = NULL;
+		s->missing = "pin state dmic";
+		goto out;
+	}
+	s->acpm = devm_acpm_get_by_phandle(dev);
+	if (IS_ERR(s->acpm)) {
+		dev_warn(dev, "samsung,acpm-ipc: %ld\n", PTR_ERR(s->acpm));
+		s->acpm = NULL;
+		s->missing = "samsung,acpm-ipc";
+		goto out;
+	}
+out:
+	if (s->missing)
+		dev_info(dev, "microphones: not available (%s missing)\n", s->missing);
+	else
+		dev_info(dev, "microphones: SLIF, DMIC_AUD0-2, SYSREG_VTS, CMU_VTS (read only), gpv0 and the bias through ACPM found; capture only with the firmware running\n");
+}
+
 static struct snd_soc_dai_driver abox_dais[] = {
 	{
 		.name = "abox-uaif1",
@@ -2685,6 +3777,19 @@ static struct snd_soc_dai_driver abox_dais[] = {
 			.formats = SNDRV_PCM_FMTBIT_S16_LE,
 		},
 		.ops = &abox_uaif_ops,
+	},
+	{
+		/* the microphones, the codec end of UAIF6's link */
+		.name = "abox-slif",
+		.id = ABOX_DAI_SLIF,
+		.capture = {
+			.stream_name = "SLIF Capture",
+			.channels_min = 2,
+			.channels_max = 2,
+			.rates = SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+		.ops = &abox_slif_ops,
 	},
 };
 
@@ -2967,6 +4072,9 @@ static int abox_pcm_prepare(struct snd_soc_component *component,
 		return -EINVAL;
 	}
 
+	/* a capture buffer starts as 0xa5: what WDMA never wrote shows */
+	if (!play)
+		memset(substream->runtime->dma_area, 0xa5, bytes);
 	dma->sw_pos = 0;
 	dma->status_n = 0;
 	dma->ticks = 0;
@@ -3135,6 +4243,15 @@ static int abox_regs_show(struct seq_file *s, void *unused)
 		{ "UAIF6_CTRL0", 0x0cc0 },
 		{ "UAIF6_CTRL1", 0x0cc4 },
 		{ "UAIF6_STATUS", 0x0cdc },
+		/* the capture side: NSRC4's route, SPUM chain 4, its SRAM bank */
+		{ "ROUTE_NSRC4", 0x0074 },
+		{ "SPUM_FC4", 0x0408 },
+		{ "SPUM_SIFS_SEL", 0x0440 },
+		{ "SPUM_FLUSH", 0x0460 },
+		{ "SIFM_CH_CTRL0", 0x0464 },
+		{ "SPUM_ASRC_ID0", 0x0480 },
+		{ "SPUM_ASRC_ID1", 0x0484 },
+		{ "SBANK_NSRC4", 0x0510 },
 	};
 	static const char * const dmaregs[] = {
 		"CTRL", "BUF_CTRL", "BUF_STR", "BUF_END", "BUF_OFFSET",
@@ -3176,6 +4293,11 @@ static int abox_regs_show(struct seq_file *s, void *unused)
 		   readl(abox->cmu + CMU_MUX_UAIF(1)),
 		   readl(abox->cmu + CMU_DIV_UAIF(1)),
 		   readl(abox->cmu + CMU_AUDIF0_USER));
+	seq_printf(s, "CMU MUX_UAIF6 %08x DIV_UAIF6 %08x MUX_SERIAL_LIF %08x DIV_SERIAL_LIF %08x\n",
+		   readl(abox->cmu + CMU_MUX_UAIF(ABOX_UAIF_MIC)),
+		   readl(abox->cmu + CMU_DIV_UAIF(ABOX_UAIF_MIC)),
+		   readl(abox->cmu + CMU_MUX_SERIAL_LIF),
+		   readl(abox->cmu + CMU_DIV_SERIAL_LIF));
 	seq_printf(s, "CMU ABOX_ACLK %08x QCH_ACLK %08x SMMU_APB %08x SMMU_S1 %08x\n",
 		   readl(abox->cmu + CMU_GATE_ABOX_ACLK),
 		   readl(abox->cmu + CMU_QCH_ABOX_ACLK),
@@ -3258,6 +4380,8 @@ DEFINE_SHOW_ATTRIBUTE(abox_rdma8_err);
 
 static const struct snd_soc_component_driver abox_component = {
 	.name		= "exynos2200-abox",
+	.controls	= abox_controls,
+	.num_controls	= ARRAY_SIZE(abox_controls),
 	.open		= abox_pcm_open,
 	.close		= abox_pcm_close,
 	.hw_params	= abox_pcm_hw_params,
@@ -3597,6 +4721,7 @@ static int abox_probe(struct platform_device *pdev)
 	abox->pins_idle = pinctrl_lookup_state(abox->pinctrl, "idle");
 	if (IS_ERR(abox->pins_idle))
 		abox->pins_idle = NULL;
+	abox_slif_probe(abox);
 
 	/* the DMA address registers are 32 bit and nothing translates them */
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
@@ -3633,6 +4758,7 @@ static int abox_probe(struct platform_device *pdev)
 	debugfs_create_file("rdma8_err", 0400, dir, abox, &abox_rdma8_err_fops);
 	debugfs_create_file("firmware", 0600, dir, abox, &abox_fw_fops);
 	debugfs_create_file("calliope_log", 0400, dir, abox, &abox_log_fops);
+	debugfs_create_file("slif", 0400, dir, abox, &abox_slif_fops);
 	ret = devm_add_action_or_reset(dev, abox_debugfs_remove, dir);
 	if (ret)
 		return ret;
