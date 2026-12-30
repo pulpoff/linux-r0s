@@ -5,3 +5,4 @@ obj-y += s3c-camif/
 obj-y += s5p-g2d/
 obj-y += s5p-jpeg/
 obj-y += s5p-mfc/
+obj-$(CONFIG_EXYNOS2200_CSIS_RAW) += exynos2200-csis-raw.o

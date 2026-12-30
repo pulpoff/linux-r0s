@@ -8,3 +8,14 @@ source "drivers/media/platform/samsung/s3c-camif/Kconfig"
 source "drivers/media/platform/samsung/s5p-g2d/Kconfig"
 source "drivers/media/platform/samsung/s5p-jpeg/Kconfig"
 source "drivers/media/platform/samsung/s5p-mfc/Kconfig"
+
+config EXYNOS2200_CSIS_RAW
+	tristate "Exynos 2200 CSIS raw capture for bring-up"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on MFD_SYSCON && OF && HAS_DMA
+	help
+	  One MIPI CSI-2 link of the Exynos 2200 CSIS v8.0 block, its port
+	  of the shared D/C-PHY and one CSIS WDMA channel, programmed with
+	  the stock kernel's sequences, write one raw frame into a CMA
+	  buffer that is read back through sysfs. For sensor bring-up only:
+	  no V4L2. Needs exynos2200-cam-power for the power domains.
