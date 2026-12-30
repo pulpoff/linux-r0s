@@ -263,9 +263,9 @@ struct csis_format {
 /*
  * The WDMA formats of v8c:292-310 (v8h:23-36): U10BIT_UNPACK_MSB_ZERO (6) and
  * U12BIT_UNPACK_MSB_ZERO (0xA), each pixel in a 16-bit little endian word,
- * the high bits zero, as V4L2's SXXXX10 and SXXXX12. Lines 32-byte aligned
- * (is-hw-common-dma.c:772-790). The packed WDMA formats wait until a frame
- * shows their layout.
+ * the high bits zero, as V4L2's SXXXX10 and SXXXX12. Lines 256-byte aligned
+ * (CSIS_STRIDE_ALIGN; stock's minimum is 32, is-hw-common-dma.c:772-790). The
+ * packed WDMA formats wait until a frame shows their layout.
  */
 #define WDMA_FMT_U10_UNPACK	0x6
 #define WDMA_FMT_U12_UNPACK	0xa
@@ -1658,8 +1658,13 @@ static const struct csis_format *csis_find_fourcc(u32 fourcc)
 	return NULL;
 }
 
-/* the width a multiple of CSIS_W_STEP and the stride 32-byte aligned
- * (v8c:292-302, 357-362, is-hw-common-dma.c:772-790) */
+/*
+ * The width a multiple of CSIS_W_STEP. The stride is 256-byte aligned, more than stock's 32
+ * (v8c:292-302, 404-406, is-hw-common-dma.c:772-790; STRIDE is a free register): the S22's
+ * GPU (radeonsi) imports only linear dma-bufs with a 256-byte aligned pitch
+ * (s22u-mainline NOTES.md 2026-11-26), and the frames go to its debayer zero-copy.
+ */
+#define CSIS_STRIDE_ALIGN	256
 static void csis_fill_pix(struct v4l2_pix_format *pix, const struct csis_format *fmt)
 {
 	pix->width = clamp_t(u32, round_down(pix->width, CSIS_W_STEP), CSIS_MIN_W,
@@ -1667,7 +1672,7 @@ static void csis_fill_pix(struct v4l2_pix_format *pix, const struct csis_format 
 	pix->height = clamp_t(u32, pix->height, CSIS_MIN_H, CSIS_MAX_WH);
 	pix->pixelformat = fmt->fourcc;
 	pix->field = V4L2_FIELD_NONE;
-	pix->bytesperline = ALIGN(pix->width * 2, 32);
+	pix->bytesperline = ALIGN(pix->width * 2, CSIS_STRIDE_ALIGN);
 	pix->sizeimage = pix->bytesperline * pix->height;
 	pix->colorspace = V4L2_COLORSPACE_RAW;
 	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
