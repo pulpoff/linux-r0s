@@ -811,6 +811,7 @@ static int csr_mod_off(struct csr *c)
 }
 
 static int csr_disarm(struct csr *c, const char *why);
+static unsigned int csr_preoff(struct csr *c, const char *when);
 
 /* csi_stream_on, csi4:2756-3056, with phy_power_on before it (csi4:3237) */
 static int csr_arm(struct csr *c, int mode)
