@@ -51,7 +51,7 @@
 //     (stock ignores it), and the arm is undone.
 //   - an armed link is disarmed after vibeos,arm-max-ms (default 20 s).
 //   - crumbs=1 (frame15v3, after frame15v2 froze the S22 on 12-30 with no
-//     line left to say where): a "crumb:" line is printed BEFORE each new
+//     line left to say where): a KERN_CRIT "crumb:" line is printed BEFORE each new
 //     register access (every write, the first read of each register per
 //     step) and the consoles are flushed, pstore's included, so that a stall
 //     leaves the access it stalled on as the last line. "phase:" lines mark
@@ -403,10 +403,12 @@ module_param(f15tpg, bool, 0444);
 MODULE_PARM_DESC(f15tpg, "frame15's exact accesses: test pattern only, frame15's clock handling");
 
 /*
- * The consoles, pstore's ramoops console among them, are legacy consoles on #15 (not RT): the
- * console_unlock() prints every pending record in this context before it returns. Then a
- * barrier, so the console's write-combined stores into the ramoops zone have completed before
- * the access that may stall.
+ * The crumbs are KERN_CRIT: #15b boots "quiet loglevel=3", so only levels 0-2 reach a console,
+ * pstore's ramoops console among them (the kits raise the console level for their own runs, so
+ * the "W" lines reach it as well). The consoles are legacy consoles on #15 (not RT): the
+ * console_unlock() prints every pending record in this context before it returns (if another
+ * CPU held the lock, it printed them before letting go). Then a barrier, so the console's
+ * write-combined stores into the ramoops zone have completed before the access that may stall.
  */
 static void csr_flush(void)
 {
@@ -435,7 +437,7 @@ static void csr_crumb(struct csr *c, const char *op, int b, u32 off)
 		if (c->nseen < ARRAY_SIZE(c->seen))
 			c->seen[c->nseen++] = key;
 	}
-	dev_notice(c->dev, "crumb: %s %s+%04x\n", op, b == B_NR ? "PMU" : c->m[b].name, off);
+	dev_crit(c->dev, "crumb: %s %s+%04x\n", op, b == B_NR ? "PMU" : c->m[b].name, off);
 	csr_flush();
 }
 
@@ -444,7 +446,7 @@ static void csr_phase(struct csr *c, const char *what)
 	csr_seen_reset(c);
 	if (!crumbs)
 		return;
-	dev_notice(c->dev, "phase: %s\n", what);
+	dev_crit(c->dev, "phase: %s\n", what);
 	csr_flush();
 }
 
