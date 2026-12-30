@@ -50,8 +50,25 @@
 //   - PG feedback that does not arrive within stock's 10 ms fails the step
 //     (stock ignores it), and the arm is undone.
 //   - an armed link is disarmed after vibeos,arm-max-ms (default 20 s).
+//   - crumbs=1 (frame15v3, after frame15v2 froze the S22 on 12-30 with no
+//     line left to say where): a "crumb:" line is printed BEFORE each new
+//     register access (every write, the first read of each register per
+//     step) and the consoles are flushed, pstore's included, so that a stall
+//     leaves the access it stalled on as the last line. "phase:" lines mark
+//     each step. Writes are still logged after the access, as before.
+//   - f15tpg=1: frame15's exact accesses (12-30, no hang): test pattern only,
+//     the clocks requested and released as frame15 did, no module reset at
+//     the disarm, none of frame15v2's extra capture reads; the sensor arm and
+//     the PHY test are refused.
+//   - the DCPHY's APB clock path (CMU_CSIS AD_APB_MIPI_PHY PCLKM and its
+//     dividers and muxes up to CMU_TOP) is read before every DCPHY access
+//     and logged by the survey, which says whether a DCPHY access would pass.
+//   - "phytest" (frame15v3's run phy, owner present only): the DCPHY port
+//     alone, without the link or a stream: 1 = power-up, one read, power-down;
+//     2 = also stock's defaults and the setfile.
 
 #include <linux/bitfield.h>
+#include <linux/console.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -354,6 +371,10 @@ struct csr {
 	u32 qch_link_found, qch_dma_found;	/* as found at probe, restored after each stream */
 	unsigned int refused, captures;
 	char result[1024];
+
+	/* crumbs: registers already announced in this step (reads and clears only) */
+	u32 seen[256];
+	unsigned int nseen;
 };
 
 static const char * const csr_link_names[NLINKS] = {
@@ -369,6 +390,62 @@ static u32 csr_pmu_rd(struct csr *c, u32 off)
 	if (regmap_read(c->pmu, off, &v))
 		return 0;	/* reads as off */
 	return v;
+}
+
+/* ------------------------------------------------------------ breadcrumbs */
+
+static bool crumbs;
+module_param(crumbs, bool, 0644);
+MODULE_PARM_DESC(crumbs, "print a line BEFORE each new register access, consoles (pstore) flushed");
+
+static bool f15tpg;
+module_param(f15tpg, bool, 0444);
+MODULE_PARM_DESC(f15tpg, "frame15's exact accesses: test pattern only, frame15's clock handling");
+
+/*
+ * The consoles, pstore's ramoops console among them, are legacy consoles on #15 (not RT): the
+ * console_unlock() prints every pending record in this context before it returns. Then a
+ * barrier, so the console's write-combined stores into the ramoops zone have completed before
+ * the access that may stall.
+ */
+static void csr_flush(void)
+{
+	console_lock();
+	console_unlock();
+	mb();
+}
+
+static void csr_seen_reset(struct csr *c)
+{
+	c->nseen = 0;
+}
+
+/* b == B_NR: the PMU (through its regmap) */
+static void csr_crumb(struct csr *c, const char *op, int b, u32 off)
+{
+	u32 key = (u32)b << 24 | (op[0] == 'w' && op[1] == '1') << 20 | off;
+	unsigned int i;
+
+	if (!crumbs)
+		return;
+	if (op[0] != 'w' || op[1] == '1') {	/* reads and clears: once per step */
+		for (i = 0; i < c->nseen; i++)
+			if (c->seen[i] == key)
+				return;
+		if (c->nseen < ARRAY_SIZE(c->seen))
+			c->seen[c->nseen++] = key;
+	}
+	dev_notice(c->dev, "crumb: %s %s+%04x\n", op, b == B_NR ? "PMU" : c->m[b].name, off);
+	csr_flush();
+}
+
+static void csr_phase(struct csr *c, const char *what)
+{
+	csr_seen_reset(c);
+	if (!crumbs)
+		return;
+	dev_notice(c->dev, "phase: %s\n", what);
+	csr_flush();
 }
 
 struct csr_clk {
@@ -428,6 +505,42 @@ static const struct { u16 off; const char *name; } csr_top_bus[] = {
 	{ 0x2088, "GATE_CLKCMU_CSIS_NOC" },
 };
 
+/*
+ * The DCPHY's APB clock path (frame15v3). frame15v2 froze the S22 (12-30) and its first DCPHY
+ * access is a prime candidate: the hard check had only looked at RSTNSYNC_CLK_CSIS_DCPHY.
+ * AD_APB_MIPI_PHY PCLKM (CMU_CSIS 0x200c, sfr:1508) is fed by DIV_CLK_CSIS_DCPHY (0x1800,
+ * sfr:742), MUX_CLK_CSIS_DCPHY (0x1000, sfr:304) and MUX_CLKCMU_CSIS_DCPHY_USER (0x620,
+ * sfr:409) from CMU_TOP's CLKCMU_CSIS_DCPHY (MUX 0x10c4, DIV 0x1820, GATE 0x2084)
+ * (cmucal-node.c:3391, 2621, 2229, 2356, 2547, 3195). A gate must read CG_VAL 1, as every
+ * CMU_CSIS gate known to work does (00200000 in frame15's survey); a mux or a divider must not
+ * read BUSY (bit 16, sfr:5060, 5297, 6068).
+ */
+enum { CK_GATE, CK_BUSY };
+static const struct { u8 b; u8 kind; u16 off; const char *name; } csr_dcphy_path[] = {
+	{ B_CMU_CSIS, CK_GATE, 0x200c, "GATE AD_APB_MIPI_PHY_PCLKM" },
+	{ B_CMU_CSIS, CK_GATE, 0x2058, "GATE RSTNSYNC_CLK_CSIS_DCPHY" },
+	{ B_CMU_CSIS, CK_BUSY, 0x1800, "DIV_CLK_CSIS_DCPHY" },
+	{ B_CMU_CSIS, CK_BUSY, 0x1000, "MUX_CLK_CSIS_DCPHY" },
+	{ B_CMU_CSIS, CK_BUSY, 0x0620, "MUX_CLKCMU_CSIS_DCPHY_USER" },
+	{ B_TOP, CK_BUSY, 0x10c4, "TOP MUX_CLKCMU_CSIS_DCPHY" },
+	{ B_TOP, CK_BUSY, 0x1820, "TOP DIV_CLKCMU_CSIS_DCPHY" },
+	{ B_TOP, CK_GATE, 0x2084, "TOP GATE_CLKCMU_CSIS_DCPHY" },
+};
+#define CK_BUSY_BIT	BIT(16)
+
+/* index of the first item of the path that is not as wanted, or -1; its value in *v */
+static int csr_dcphy_path_bad(struct csr *c, u32 *v)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(csr_dcphy_path); i++) {
+		*v = readl(c->m[csr_dcphy_path[i].b].va + csr_dcphy_path[i].off);
+		if (csr_dcphy_path[i].kind == CK_GATE ? !(*v & GATE_CG_VAL) : !!(*v & CK_BUSY_BIT))
+			return i;
+	}
+	return -1;
+}
+
 static int csr_refuse(struct csr *c, const char *why, const char *what, u32 v)
 {
 	c->refused++;
@@ -444,6 +557,7 @@ static int csr_may(struct csr *c, int b, u32 off, const char *what)
 	struct csr_clk clk[6];
 	char why[48];
 	unsigned int i, n;
+	int bad;
 	u32 v;
 
 	if (WARN_ON(off + 4 > c->m[b].size))
@@ -477,13 +591,19 @@ static int csr_may(struct csr *c, int b, u32 off, const char *what)
 		v = csr_pmu_rd(c, PMU_PG(c->port));
 		if (v & PG_ALL)
 			return csr_refuse(c, why, "this port's PHY power gating", v);
+		bad = csr_dcphy_path_bad(c, &v);
+		if (bad >= 0)
+			return csr_refuse(c, why, csr_dcphy_path[bad].name, v);
 	}
 	return 0;
 }
 
 static int csr_rd(struct csr *c, int b, u32 off, u32 *v)
 {
-	int ret = csr_may(c, b, off, "read");
+	int ret;
+
+	csr_crumb(c, "rd", b, off);
+	ret = csr_may(c, b, off, "read");
 
 	if (!ret)
 		*v = readl(c->m[b].va + off);
@@ -500,6 +620,7 @@ static int __csr_wr(struct csr *c, int b, u32 off, u32 mask, u32 val, bool quiet
 	u32 old, new;
 	int ret;
 
+	csr_crumb(c, "wr", b, off);
 	ret = csr_may(c, b, off, "write");
 	if (ret)
 		return ret;
@@ -529,6 +650,7 @@ static int csr_w1c(struct csr *c, int b, u32 off, u32 *v)
 
 	if (ret || !*v)
 		return ret;
+	csr_crumb(c, "w1c", b, off);
 	ret = csr_may(c, b, off, "clear");
 	if (!ret)
 		writel(*v, c->m[b].va + off);
@@ -539,8 +661,12 @@ static int csr_w1c(struct csr *c, int b, u32 off, u32 *v)
 static int csr_pmu_upd(struct csr *c, u32 off, u32 mask, u32 val, const char *name,
 		       const char *src)
 {
-	u32 old = csr_pmu_rd(c, off);
-	int ret = regmap_update_bits(c->pmu, off, mask, val);
+	u32 old;
+	int ret;
+
+	csr_crumb(c, "wr", B_NR, off);
+	old = csr_pmu_rd(c, off);
+	ret = regmap_update_bits(c->pmu, off, mask, val);
 
 	dev_info(c->dev, "W PMU+%04x %s: %08x -> [%08x] %08x, read back %08x (%s)%s\n", off, name,
 		 old, mask, val, csr_pmu_rd(c, off), src, ret ? " FAILED" : "");
@@ -553,6 +679,7 @@ static int csr_pg_wait(struct csr *c, u32 off, u32 bit, bool exp, const char *sr
 	unsigned int i;
 	u32 v = 0;
 
+	csr_crumb(c, "rd", B_NR, off);
 	for (i = 0; i < 1000; i++) {
 		udelay(10);
 		v = csr_pmu_rd(c, off);
@@ -571,10 +698,10 @@ static int csr_pg_wait(struct csr *c, u32 off, u32 bit, bool exp, const char *sr
 /* ------------------------------------------------------------ DCPHY */
 
 /* phy_power_on: mphy:252-261 (no LDOs on these nodes), mphy:121-137, 363-470 */
-static int csr_phy_on(struct csr *c)
+static int csr_phy_pg_on(struct csr *c)
 {
-	u32 pg = PMU_PG(c->port), base = 0x1300 + 0x800 * c->port, v;
-	unsigned int i, p, l;
+	u32 pg = PMU_PG(c->port), v;
+	unsigned int p;
 	int ret;
 
 	/* bias/PLL is shared by the ports: stock zeroes it only for the first one powered
@@ -605,8 +732,14 @@ static int csr_phy_on(struct csr *c)
 	      csr_pmu_upd(c, pg, PG_SCPRE, 0, "PG SCPRE", "mphy:128-130") ?:
 	      csr_pg_wait(c, pg, PG_SCPRE_FB, false, "mphy:131-133") ?:
 	      csr_pmu_upd(c, pg, PG_ISO_EN, 0, "PG ISO_EN", "mphy:135-137");
-	if (ret)
-		return ret;
+	return ret;
+}
+
+static int csr_phy_defaults(struct csr *c)
+{
+	u32 base = 0x1300 + 0x800 * c->port;
+	unsigned int i, l;
+	int ret = 0;
 
 	/* __set_def_cfg_0800_0000_bias_pll, mphy:363-385 */
 	for (i = 0; i < 6 && !ret; i++)
@@ -623,6 +756,18 @@ static int csr_phy_on(struct csr *c)
 	for (i = 0; i < ARRAY_SIZE(def_sd) && !ret; i++)
 		ret = csr_wr(c, B_DCPHY, base + def_sd[i], 0, "SD default", "mphy:447-470");
 	return ret;
+}
+
+static int csr_phy_on(struct csr *c)
+{
+	int ret;
+
+	csr_phase(c, "phy_on: the port's power gating released (mphy:116-137)");
+	ret = csr_phy_pg_on(c);
+	if (ret)
+		return ret;
+	csr_phase(c, "phy_on: the first DCPHY access, stock's defaults (mphy:363-470)");
+	return csr_phy_defaults(c);
 }
 
 /* phy_power_off: mphy:938-948, 116-133, 273 */
@@ -653,6 +798,7 @@ static int csr_phy_set(struct csr *c)
 	char src[24];
 	int ret;
 
+	csr_phase(c, "phy_set: version, the reset asserted (mphy:196-201)");
 	ret = csr_rd(c, B_LINK0 + c->link, L_VERSION, &v);	/* phy:166, v8c:33-36 */
 	if (ret)
 		return ret;
@@ -671,6 +817,7 @@ static int csr_phy_set(struct csr *c)
 	if (ret)
 		return ret;
 	usleep_range(200, 201);		/* phy:89 */
+	csr_phase(c, "phy_set: the setfile (phy:92-128)");
 	/* set_common_setfile, phy:92-107: index 5 entries on the bias block */
 	for (i = 0; i < sf->ncomm && !ret; i++) {
 		const struct csr_sf *e = &sf->comm[i];
@@ -697,6 +844,7 @@ static int csr_phy_set(struct csr *c)
 	if (ret)
 		return ret;
 	usleep_range(200, 201);		/* phy:154 */
+	csr_phase(c, "phy_set: the reset released (mphy:190-195)");
 	/* reset release, phy:192 -> mphy:959-976, 190-195; no lock poll in stock */
 	return csr_rmw(c, B_SYSREG, S_PHY_CON, BIT(c->port), BIT(c->port),
 		       "MIPI_RESETN_DCPHY (release)", "mphy:190-195") ?:
@@ -751,7 +899,7 @@ static int csr_qch_req(struct csr *c, int cmu, u32 off, bool *done, bool on, con
 				 c->m[cmu].name, off, name, v);
 			return 0;
 		}
-		if (v & QCH_CLOCK_REQ) {
+		if ((v & QCH_CLOCK_REQ) && !f15tpg) {
 			dev_info(c->dev, "R %s+%04x %s %08x: CLOCK_REQ already 1 (as found): kept, not released\n",
 				 c->m[cmu].name, off, name, v);
 			return 0;
@@ -816,24 +964,32 @@ static unsigned int csr_preoff(struct csr *c, const char *when);
 /* csi_stream_on, csi4:2756-3056, with phy_power_on before it (csi4:3237) */
 static int csr_arm(struct csr *c, int mode)
 {
-	int lk = B_LINK0 + c->link, v, i, ret;
+	int lk = B_LINK0 + c->link, v, i, ret = 0;
 	u32 r, dat;
 
 	if (c->armed)
 		return -EBUSY;
+	if (f15tpg && mode != ARM_TPG) {
+		dev_err(c->dev, "f15tpg: only the test pattern may be armed\n");
+		return -EPERM;
+	}
 	c->armed = mode;	/* from here on, csr_disarm() undoes what was done */
 	c->result[0] = 0;
+	csr_phase(c, mode == ARM_SENSOR ? "arm (sensor): clocks" : "arm (tpg): clocks");
 	/*
 	 * The sensor's internal clocks first, iclk:96-123 (is-device-sensor_v2.c:443-490): stock
 	 * turns them on at the sensor's runtime resume (is-device-sensor_v2.c:4033), before any
 	 * CSIS or WDMA access of the open and the stream. frame15 (12-30) read the WDMA before
 	 * them and was refused once a stream before had released them.
 	 */
-	ret = csr_qch_req(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &c->req_link_qch, true,
-			  "QCH_MIPI_PHY_LINK_WRAP") ?:
-	      csr_qch_req(c, B_CMU_ALLCSIS, 0x3044, &c->req_dma_qch, true, "QCH_CSIS_PDP_DMA");
+	if (!f15tpg)	/* f15tpg: frame15 requested them after the WDMA read below */
+		ret = csr_qch_req(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &c->req_link_qch, true,
+				  "QCH_MIPI_PHY_LINK_WRAP") ?:
+		      csr_qch_req(c, B_CMU_ALLCSIS, 0x3044, &c->req_dma_qch, true,
+				  "QCH_CSIS_PDP_DMA");
 	if (ret)
 		goto undo;
+	csr_phase(c, "arm: PDP and WDMA checks");
 	/* open question 9 of the notes: a PDP fed from our link could back-pressure it */
 	for (i = 0; i < 4; i++) {
 		ret = csr_rd(c, B_SYSREG, S_PDP_EN(i), &r);
@@ -852,7 +1008,17 @@ static int csr_arm(struct csr *c, int mode)
 		goto undo;
 	}
 	memset(c->buf, 0xa5, c->buf_bytes);
+	if (f15tpg) {	/* frame15's order (538238bee) */
+		csr_phase(c, "arm: clocks (frame15's order)");
+		ret = csr_qch_req(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &c->req_link_qch, true,
+				  "QCH_MIPI_PHY_LINK_WRAP") ?:
+		      csr_qch_req(c, B_CMU_ALLCSIS, 0x3044, &c->req_dma_qch, true,
+				  "QCH_CSIS_PDP_DMA");
+		if (ret)
+			goto undo;
+	}
 
+	csr_phase(c, "arm: IP processing, link reset");
 	/* csi_s_power(1)'s IP processing = 1 (csi4:2240-2244), then the link reset */
 	ret = csr_mod_on(c) ?:
 	      csr_link_reset(c);				/* csi4:2192-2217 */
@@ -863,6 +1029,7 @@ static int csr_arm(struct csr *c, int mode)
 		if (ret)
 			goto undo;
 	}
+	csr_phase(c, "arm: DMA attach, FRO, masks");
 	/* csi_dma_attach, csi4:80-140 -> v8c:564-577, 1036-1067 */
 	for (v = 0; v < 4 && !ret; v++)
 		ret = csr_wr(c, B_WDMA, V(v) + V_CTRL, 0, "CTRL", "v8c:570") ?:
@@ -899,6 +1066,7 @@ static int csr_arm(struct csr *c, int mode)
 		if (ret)
 			goto undo;
 	}
+	csr_phase(c, "arm: lanes, controls, ISP channels");
 	/* lanes and controls, csi4:2894-2898 -> v8c:84-181 */
 	if (c->sf->cphy)	/* v8c:90-108, stock's "TO DO" C-PHY table */
 		dat = c->lanes == 3 ? 0xf : 0x3;
@@ -929,6 +1097,7 @@ static int csr_arm(struct csr *c, int mode)
 	}
 	if (ret)
 		goto undo;
+	csr_phase(c, "arm: WDMA path and format, buffer, DMA enable");
 	/* csi_s_config_dma, csi4:834-986: path select, then DMA config (csi4:850-863) */
 	ret = csr_wr(c, B_SYSREG, S_WDMA_MUX(c->wdma), c->link, "WDMA mux = csi_ch",
 		     "csi4:850-863") ?:
@@ -955,6 +1124,7 @@ static int csr_arm(struct csr *c, int mode)
 	if (ret)
 		goto undo;
 	if (mode == ARM_SENSOR) {
+		csr_phase(c, "arm: csi_hw_enable (UPDATE_SHADOW .. CSI_EN, v8c:1069-1099)");
 		/* csi_hw_enable, v8c:1069-1099 (stock skips it for the test pattern, csi4:3033) */
 		ret = csr_wr(c, lk, L_UPD_SDW, 0xffffffff, "UPDATE_SHADOW", "v8c:1072-1073") ?:
 		      csr_rmw(c, lk, L_CMN_CTRL, CMN_PHY_SEL, c->sf->cphy ? CMN_PHY_SEL : 0,
@@ -987,6 +1157,7 @@ static int csr_disarm(struct csr *c, const char *why)
 	if (!c->armed)
 		return 0;
 	dev_info(c->dev, "disarm (%s)\n", why);
+	csr_phase(c, "disarm: pattern off, csi_hw_disable, link reset");
 	cancel_delayed_work(&c->auto_off);
 	/* the pattern generator off first, v8c:882-886 */
 	if (!csr_rd(c, B_WCMN, M_TP_ON, &r) && (r & TP_TESTPATTERN))
@@ -998,6 +1169,7 @@ static int csr_disarm(struct csr *c, const char *why)
 	err |= csr_rmw(c, lk, L_CMN_CTRL, CMN_QCHANNEL_EN, CMN_QCHANNEL_EN, "QCHANNEL_EN",
 		       "v8c:1114-1117");
 	err |= csr_link_reset(c);				/* csi4:3125 */
+	csr_phase(c, "disarm: VC reset, DMA abort");
 	/* csi4:3138-3157 */
 	for (v = 0; v < 4; v++) {
 		err |= csr_rmw(c, B_WDMA, V(v) + V_CTRL, V_DMA_ENABLE, 0, "DMA_ENABLE", "csi4:3144");
@@ -1020,6 +1192,7 @@ static int csr_disarm(struct csr *c, const char *why)
 	if (!csr_rd(c, B_WDMA, C_CMN_CTRL, &r))		/* open question 3 */
 		dev_info(c->dev, "R WDMA CMN_CTRL after the abort: %08x (DMA_ABORT_REQ %s)\n", r,
 			 r & DMA_ABORT_REQ ? "still 1" : "self-cleared");
+	csr_phase(c, "disarm: VOTF, mux, masks");
 	err |= csr_rmw(c, B_WCMN, M_DMA_CFG(c->wdma), CFG_VOTF_EN_CH0 | CFG_BUSINFO, 0,
 		       "VOTF_EN_CH0|BUSINFO", "csi4:3168-3186");
 	err |= csr_wr(c, B_SYSREG, S_WDMA_MUX(c->wdma), MUX_DISCONNECTED, "WDMA mux", "csi4:3189-3193");
@@ -1027,6 +1200,8 @@ static int csr_disarm(struct csr *c, const char *why)
 	err |= csr_wr(c, lk, L_INT_MSK0, 0, "INT_MSK0", "v8c:430-437");
 	err |= csr_wr(c, lk, L_INT_MSK1, 0, "INT_MSK1", "v8c:430-437");
 	err |= csr_wr(c, lk, L_DBG_INTR_MSK, 0xff00, "DBG_INTR_MSK", "v8c:437");
+	if (c->phy_on)
+		csr_phase(c, "disarm: the port gated again (mphy:116-133)");
 	err |= csr_phy_off(c);					/* csi4:3254 */
 	/*
 	 * csi_s_power(0)'s "For safe power-off: IP processing = 0" (csi4:2245-2249) BEFORE the
@@ -1034,7 +1209,11 @@ static int csr_disarm(struct csr *c, const char *why)
 	 * GPIO off, then iclk_off (is-device-sensor_v2.c:3960-3982). frame15 (12-30) released the
 	 * clocks first; IP_PROCESSING = 0 was then refused and ALLCSIS stayed on (-110).
 	 */
-	err |= csr_mod_off(c);
+	if (!f15tpg) {	/* f15tpg: frame15's disarm had no module reset */
+		csr_phase(c, "disarm: module reset, IP processing 0 (v8c:752-803)");
+		err |= csr_mod_off(c);
+	}
+	csr_phase(c, "disarm: clock requests released");
 	err |= csr_qch_req(c, B_CMU_ALLCSIS, 0x3044, &c->req_dma_qch, false, "QCH_CSIS_PDP_DMA");
 	err |= csr_qch_req(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &c->req_link_qch, false,
 			   "QCH_MIPI_PHY_LINK_WRAP");		/* iclk:136-145 */
@@ -1083,11 +1262,12 @@ static int csr_capture(struct csr *c, unsigned int timeout_ms)
 	u32 dbg = 0, cmn = 0, pcmn = 0, ovf = 0;
 	unsigned int polls = 0;
 	unsigned long t0, t_fs = 0, t_fe = 0, end;
-	bool started = false, done = false;
+	bool started = false, done = false, diag = c->armed == ARM_SENSOR;
 	size_t written, guard;
 
 	if (!c->armed)
 		return -EINVAL;
+	csr_phase(c, "capture: stale sources out");
 	/* stale sources out (W1C) */
 	ret = csr_w1c(c, B_WDMA, C_INT_SRC, &r) ?: csr_w1c(c, lk, L_INT_SRC0, &r) ?:
 	      csr_w1c(c, lk, L_INT_SRC1, &r) ?: csr_w1c(c, lk, L_FS_INT_SRC, &r) ?:
@@ -1110,15 +1290,20 @@ static int csr_capture(struct csr *c, unsigned int timeout_ms)
 		if (ret)
 			return ret;
 	}
-	/* read only: the lanes before the wait (PHY_STATUS: STOPSTATEDAT [7:4], STOPSTATECLK [0]) */
-	if (!csr_rd(c, lk, L_PHY_STATUS, &ps_first))
+	/*
+	 * read only, the sensor only (frame15v3): the lanes before the wait (PHY_STATUS:
+	 * STOPSTATEDAT [7:4], STOPSTATECLK [0]). frame15v2 also read it in the test pattern, with
+	 * the port power-gated, before it froze; frame15 never did.
+	 */
+	if (diag && !csr_rd(c, lk, L_PHY_STATUS, &ps_first))
 		dev_info(c->dev, "R %s+0700 PHY_STATUS before the wait: %08x\n",
 			 csr_link_names[c->link], ps_first);
+	csr_phase(c, "capture: the wait (each register announced on the first poll only)");
 	t0 = jiffies;
 	end = t0 + msecs_to_jiffies(timeout_ms);
 	do {
 		/* read only: every poll, so a lane that ever leaves its stop state shows */
-		if (!csr_rd(c, lk, L_PHY_STATUS, &ps)) {
+		if (diag && !csr_rd(c, lk, L_PHY_STATUS, &ps)) {
 			ps_and &= ps;
 			ps_or |= ps;
 			polls++;
@@ -1150,6 +1335,7 @@ static int csr_capture(struct csr *c, unsigned int timeout_ms)
 		}
 		usleep_range(POLL_US, 2 * POLL_US);
 	} while (time_before(jiffies, end));
+	csr_phase(c, done ? "capture: frame end seen, read-back" : "capture: no frame end, read-back");
 	if (c->armed == ARM_TPG)
 		csr_rmw(c, B_WCMN, M_TP_ON, TP_TESTPATTERN, 0, "TESTPATTERN", "v8c:882-886");
 	if (!started)	/* not stock: no frame, so no write must follow */
@@ -1159,15 +1345,17 @@ static int csr_capture(struct csr *c, unsigned int timeout_ms)
 	csr_rd(c, lk, L_FRM_CNT_CH0, &frm);
 	csr_rd(c, B_WCMN, M_VCNT(c->wdma, 0), &vcnt);
 	csr_rd(c, B_WCMN, M_HDCNT(c->wdma, 0), &hdcnt);
-	/* read only: stock's link error and debug registers (v8h:338-358), the overflow source */
-	csr_rd(c, lk, L_ERR_LOST_FS, &lfs);
-	csr_rd(c, lk, L_ERR_LOST_FE, &lfe);
-	csr_rd(c, lk, L_ERR_VRESOL, &vres);
-	csr_rd(c, lk, L_ERR_HRESOL, &hres);
-	csr_rd(c, lk, L_DBG_INTR_SRC, &dbg);
-	csr_rd(c, lk, L_CMN_CTRL, &cmn);
-	csr_rd(c, lk, L_PHY_CMN_CTRL, &pcmn);
-	csr_rd(c, B_WCMN, M_OVERFLOW_SRC, &ovf);
+	/* read only, the sensor only: stock's link error and debug registers (v8h:338-358) */
+	if (diag) {
+		csr_rd(c, lk, L_ERR_LOST_FS, &lfs);
+		csr_rd(c, lk, L_ERR_LOST_FE, &lfe);
+		csr_rd(c, lk, L_ERR_VRESOL, &vres);
+		csr_rd(c, lk, L_ERR_HRESOL, &hres);
+		csr_rd(c, lk, L_DBG_INTR_SRC, &dbg);
+		csr_rd(c, lk, L_CMN_CTRL, &cmn);
+		csr_rd(c, lk, L_PHY_CMN_CTRL, &pcmn);
+		csr_rd(c, B_WCMN, M_OVERFLOW_SRC, &ovf);
+	}
 	csr_scan(c, &written, &guard);
 	c->captures++;
 	scnprintf(c->result, sizeof(c->result),
@@ -1183,6 +1371,66 @@ static int csr_capture(struct csr *c, unsigned int timeout_ms)
 	if (guard)
 		dev_err(c->dev, "the WDMA wrote %zu bytes past the frame (into the guard)\n", guard);
 	return ret ?: (done ? 0 : -ETIMEDOUT);
+}
+
+/*
+ * frame15v3's "run phy" (owner present only): the DCPHY port alone, no link enable, no WDMA, no
+ * stream. Level 1: the port's power gating released (mphy:116-137), ONE read of DCPHY+0x1000
+ * (M_BIAS_CON0, the first register stock writes, mphy:369), the port gated again (mphy:116-133).
+ * Level 2: level 1, then stock's defaults (mphy:363-470) and csr_phy_set (the reset assert, the
+ * setfile, the reset release: phy:74-155, mphy:190-201), then gated again. Each level on a fresh
+ * boot, as the kit's run sheet says.
+ */
+static int csr_phytest(struct csr *c, int level)
+{
+	bool req_link = false;
+	int ret, err;
+	u32 v = 0;
+
+	if (c->armed || c->phy_on)
+		return -EBUSY;
+	if (f15tpg) {
+		dev_err(c->dev, "f15tpg: no PHY test\n");
+		return -EPERM;
+	}
+	c->result[0] = 0;
+	csr_phase(c, "phytest: domains and clocks (no DCPHY access)");
+	ret = csr_may(c, B_SYSREG, S_PHY_CON, "phytest");	/* the domains on, CMU_TOP's bus */
+	if (!ret && level >= 2)		/* csr_phy_set reads the link's version */
+		ret = csr_qch_req(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &req_link, true,
+				  "QCH_MIPI_PHY_LINK_WRAP");
+	if (!ret) {
+		int bad = csr_dcphy_path_bad(c, &v);
+
+		if (bad >= 0)
+			ret = csr_refuse(c, "phytest", csr_dcphy_path[bad].name, v);
+	}
+	if (ret)
+		goto out;
+	csr_phase(c, "phytest: the port's power gating released (mphy:116-137)");
+	ret = csr_phy_pg_on(c);
+	if (!ret) {
+		csr_phase(c, "phytest: the first DCPHY access, a read of M_BIAS_CON0 (mphy:369)");
+		ret = csr_rd(c, B_DCPHY, 0x1000, &v);
+		if (!ret)
+			dev_info(c->dev, "R DCPHY+1000 M_BIAS_CON0 %08x: the first DCPHY access completed\n", v);
+	}
+	if (!ret && level >= 2) {
+		csr_phase(c, "phytest: stock's defaults (mphy:363-470)");
+		ret = csr_phy_defaults(c) ?: csr_phy_set(c);
+	}
+out:
+	csr_phase(c, "phytest: the port gated again (mphy:116-133)");
+	err = csr_phy_off(c);
+	if (req_link)
+		err |= csr_qch_req(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &req_link, false,
+				   "QCH_MIPI_PHY_LINK_WRAP");
+	scnprintf(c->result, sizeof(c->result), "phytest %d %s: %s (%d)%s\n", level,
+		  ret || err ? "FAIL" : "PASS",
+		  ret ? "stopped (see the log)" : level >= 2 ? "power-up, defaults, setfile, power-down" :
+		  "power-up, one read, power-down", ret, err ? ", the power-down reported errors" : "");
+	dev_info(c->dev, "result: %s", c->result);
+	return ret ?: (err ? -EIO : 0);
 }
 
 /* ------------------------------------------------------------ sysfs */
@@ -1235,6 +1483,23 @@ static ssize_t disarm_store(struct device *dev, struct device_attribute *attr,
 	return ret ?: count;
 }
 static DEVICE_ATTR_WO(disarm);
+
+static ssize_t phytest_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct csr *c = dev_get_drvdata(dev);
+	unsigned int level;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &level);
+	if (ret || level < 1 || level > 2)
+		return -EINVAL;
+	mutex_lock(&c->lock);
+	ret = csr_phytest(c, level);
+	mutex_unlock(&c->lock);
+	return ret ?: count;
+}
+static DEVICE_ATTR_WO(phytest);
 
 static ssize_t result_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -1297,7 +1562,8 @@ static const struct bin_attribute bin_attr_frame = __BIN_ATTR(frame, 0400, frame
 
 static struct attribute *csr_attrs[] = {
 	&dev_attr_arm.attr, &dev_attr_capture.attr, &dev_attr_disarm.attr,
-	&dev_attr_result.attr, &dev_attr_state.attr, &dev_attr_preoff.attr, NULL
+	&dev_attr_result.attr, &dev_attr_state.attr, &dev_attr_preoff.attr, &dev_attr_phytest.attr,
+	NULL
 };
 static const struct bin_attribute *const csr_bin_attrs[] = { &bin_attr_frame, NULL };
 static const struct attribute_group csr_group = {
@@ -1312,6 +1578,15 @@ static const struct attribute_group *csr_groups[] = { &csr_group, NULL };
 static int csr_survey(struct csr *c)
 {
 	static const struct { u8 b; u16 off; const char *name; } rd[] = {
+		/* frame15v3: the DCPHY's APB clock path, see csr_dcphy_path (CMU reads only) */
+		{ B_CMU_CSIS, 0x200c, "GATE AD_APB_MIPI_PHY_PCLKM" },
+		{ B_CMU_CSIS, 0x1800, "DIV_CLK_CSIS_DCPHY" },
+		{ B_CMU_CSIS, 0x1000, "MUX_CLK_CSIS_DCPHY" },
+		{ B_CMU_CSIS, 0x0620, "PLL_CON0_MUX_CLKCMU_CSIS_DCPHY_USER" },
+		{ B_CMU_CSIS, 0x0624, "PLL_CON1_MUX_CLKCMU_CSIS_DCPHY_USER" },
+		{ B_TOP, 0x10c4, "MUX_CLKCMU_CSIS_DCPHY" },
+		{ B_TOP, 0x1820, "DIV_CLKCMU_CSIS_DCPHY" },
+		{ B_TOP, 0x2084, "GATE_CLKCMU_CSIS_DCPHY" },
 		{ B_CMU_CSIS, 0x2058, "GATE RSTNSYNC_CLK_CSIS_DCPHY" },
 		{ B_CMU_CSIS, 0x2074, "GATE SYSREG_CSIS_PCLK" },
 		{ B_CMU_CSIS, 0x3060, "QCH SYSREG_CSIS" },
@@ -1394,6 +1669,15 @@ static int csr_survey(struct csr *c)
 	ret = csr_rd(c, B_LINK0 + c->link, L_VERSION, &v);
 	if (!ret)
 		dev_info(c->dev, "as found: %s+0000 CSIS_VERSION %08x\n", csr_link_names[c->link], v);
+	if (!ret) {	/* frame15v3: no DCPHY access, the clock path only (CMU reads above) */
+		int bad = csr_dcphy_path_bad(c, &v);
+
+		if (bad < 0)
+			dev_info(c->dev, "DCPHY APB clock path: as wanted (the gates CG_VAL 1, no mux or divider BUSY)\n");
+		else
+			dev_warn(c->dev, "DCPHY APB clock path: %s reads %08x: a DCPHY access WOULD BE REFUSED\n",
+				 csr_dcphy_path[bad].name, v);
+	}
 	return ret;
 }
 
@@ -1555,6 +1839,7 @@ static int csr_probe(struct platform_device *pdev)
 		ret = dev_err_probe(dev, -ENODEV, "NOCL1C/CSIS/ALLCSIS not all on: nothing touched\n");
 		goto put;
 	}
+	csr_phase(c, "probe: survey (reads only)");
 	ret = csr_survey(c) ?:
 	      csr_rd(c, B_CMU_CSIS, 0x3038 + 4 * c->link, &c->qch_link_found) ?:
 	      csr_rd(c, B_CMU_ALLCSIS, 0x3044, &c->qch_dma_found);
@@ -1577,6 +1862,7 @@ static int csr_probe(struct platform_device *pdev)
 	}
 	memset(c->buf, 0xa5, c->buf_bytes);
 
+	csr_phase(c, "probe: first-open writes");
 	/* once after the power-on: stock's first resource open (is-resourcemgr.c:1950-1966) */
 	for (i = 0; i < NLINKS && !ret; i++)
 		ret = csr_rmw(c, B_LINK0 + i, L_CMN_CTRL, CMN_QCHANNEL_EN, CMN_QCHANNEL_EN,
@@ -1610,6 +1896,7 @@ static unsigned int csr_preoff(struct csr *c, const char *when)
 	unsigned int i, bad = 0;
 	u32 v;
 
+	csr_phase(c, "pre-off read-back");
 #define PREOFF(cond, fmt, ...) do {						\
 		bool ok_ = (cond);						\
 		bad += !ok_;							\
