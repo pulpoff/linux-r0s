@@ -9,12 +9,14 @@
  * (-ENOIOCTLCMD) gets the receiver node's defaults and no side channels.
  *
  * The image is always the sensor's source pad format on VC0 into ISP channel 0 and WDMA VC0.
- * The side channels are stock's vc1..vc3 entries that have an input (an "in" format other than
- * HW_FORMAT_UNKNOWN): the link's ISP channel isp_ch takes CSI-2 virtual channel vc with data type
- * dt. If to_memory is set (stock's "out" VC_TAILPDAF), the WDMA VC of the same number writes it
- * into the receiver's own buffers (3, rotated by the WDMA as stock's csis_s_vc_dma_multibuf);
- * otherwise the channel is only configured, as stock does for an "out" of VC_NOTHING with
- * HW_FORMAT_UNKNOWN.
+ * The side channels are ALL of the mode's stock vc1..vc3 entries, in order, also those whose "in"
+ * format is HW_FORMAT_UNKNOWN (dt 0, size 0): stock programs every ISP channel from its entry
+ * (is-device-csi_v4.c:2908-2920, csi_hw_s_config), so the VC map of an unused channel is stock's
+ * too. ISP channel isp_ch takes CSI-2 virtual channel vc with data type dt. If to_memory is set
+ * (stock's "out" VC_TAILPDAF), the WDMA VC of the same number writes it into the receiver's own
+ * buffers (stock's csis_s_vc_dma_multibuf: 3 of them at 30 fps or less, else 8,
+ * is-device-csi_v4.c:3379-3383); otherwise the channel is only configured (stock's VC_NOTHING;
+ * stock's VC_EMBEDDED and VC_FRO outputs are not written by the receiver either).
  */
 #ifndef _MEDIA_EXYNOS2200_CSIS_H
 #define _MEDIA_EXYNOS2200_CSIS_H
@@ -41,6 +43,7 @@ struct exynos2200_csis_side_ch {
 };
 
 struct exynos2200_csis_link_cfg {
+	u32 fps;		/* stock's "common" fps of the mode */
 	u32 interleave;		/* EXYNOS2200_CSIS_MODE_*: stock's "common" interleave */
 	bool lrte;		/* stock's "common" LRTE_ENABLE */
 	u32 n_side;		/* 0..EXYNOS2200_CSIS_MAX_SIDE */
