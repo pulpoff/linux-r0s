@@ -1445,25 +1445,48 @@
 	 * only). The DRAM is given by path, stock's abox@88d800000 having no
 	 * label: the runtime overlay of test 11 cannot reference it either, and
 	 * this node carries exactly the overlay's properties.
+	 *
+	 * The microphones (its "abox-slif" DAI), from stock's vts_s_lif and
+	 * vts nodes: the serial LIF and the three DMIC_AUD decimators in AUD,
+	 * SYSREG_VTS's pad selects, CMU_VTS's DMIC dividers (through the clock
+	 * driver; CMU_VTS itself is only read, for its gates), the gpv0 pads
+	 * (pin state "dmic", put back by hand at the end of a stream: there is
+	 * no idle state for them), CMU_TOP's VTS_DMIC gate (read only), and the
+	 * microphone bias, the S2MPS25's LDO26 (stock "vdd_ldo26", MICBIAS1-3),
+	 * switched through ACPM as stock's s2mps25 regulator driver does.
 	 */
 	abox: audio-controller@18c50000 {
 		compatible = "samsung,exynos2200-abox";
 		reg = <0x18c50000 0x10000>, <0x18c00000 0x4000>,
 		      <0x18d50000 0x9000>, <0x1a322000 0x100>,
 		      <0x02100000 0x40000>, <0x18c10000 0x1000>,
-		      <0x18ce0000 0x1000>;
+		      <0x18ce0000 0x1000>,
+		      <0x18f50000 0x400>, <0x18f60000 0x20>,
+		      <0x18f70000 0x20>, <0x18f80000 0x20>,
+		      <0x15310000 0x1020>, <0x15300000 0x2140>,
+		      <0x15320000 0x20>, <0x1a32219c 0x4>;
 		reg-names = "sfr", "cmu", "sysmmu", "top-gates", "sram", "sysreg",
-			    "timer";
+			    "timer", "slif", "dmic0", "dmic1", "dmic2", "vts-sysreg",
+			    "vts-cmu", "vts-pins", "top-vts-gate";
 		interrupts = <GIC_SPI 77 IRQ_TYPE_LEVEL_HIGH 0>;
 		interrupt-names = "sysmmu";
 		clocks = <&cmu_top CLK_DOUT_CMU_DIV_AUD_AUDIF0>,
-			 <&cmu_top CLK_DOUT_CMU_DIV_AUD_CPU>;
-		clock-names = "audif", "cpu";
+			 <&cmu_top CLK_DOUT_CMU_DIV_AUD_CPU>,
+			 <&cmu_vts CLK_DOUT_CLKVTS_AUD_DMIC0>,
+			 <&cmu_vts CLK_DOUT_CLKVTS_AUD_DMIC1>,
+			 <&cmu_vts CLK_DOUT_CLKVTS_DMIC_IF>,
+			 <&cmu_vts CLK_DOUT_CLKVTS_DMIC_IF_DIV2>;
+		clock-names = "audif", "cpu", "dmic0", "dmic1", "dmic-if",
+			      "dmic-sync";
 		samsung,dram-region = "/reserved-memory/abox@88d800000";
 		samsung,pmu-syscon = <&pmu_system_controller>;
 		samsung,aud-power = <&aud_power>;
-		pinctrl-names = "active";
+		samsung,acpm-ipc = <&acpm_ipc>;
+		pinctrl-names = "active", "dmic";
 		pinctrl-0 = <&aud_i2s1_bus>;
+		pinctrl-1 = <&aud_i2s1_bus &dmic_bus_clk0 &dmic_pdm0_bus
+			     &dmic_bus_clk1 &dmic_pdm1_bus &dmic_bus_clk2
+			     &dmic_pdm2_bus>;
 		#sound-dai-cells = <1>;
 	};
 };
