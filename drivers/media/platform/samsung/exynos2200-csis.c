@@ -52,9 +52,16 @@
 // while bound. In the interrupt handlers a refusal disables that interrupt
 // (nothing could clear it).
 //
+// The link per mode: the sensor driver reports its current mode's link as
+// stock's sensor DT has it (interleave, LRTE, the vc1..vc3 side channels,
+// include/media/exynos2200-csis.h); the ISP channels are set from it
+// (csi4:2894-2921) and a tail PDAF goes to memory as stock's internal VC
+// buffers (csi4:368-406, 880-984), into this driver's own buffers (not
+// exported: nothing on Linux reads PDAF yet; tail_pdaf=0 leaves it out).
+//
 // Not stock (each marked where it happens): the address slots other than
-// ADDR1 hold a scratch frame, so a moving frame pointer can only write
-// there; link interrupts are masked after a burst until the next frame
+// ADDR1 (a side channel: other than its own) hold a scratch frame, so a
+// moving frame pointer can only write there; link interrupts are masked after a burst until the next frame
 // start; the WDMA common block, the first-open writes and the pattern
 // generator are shared by every instance, refcounted here. The C-PHY lane
 // enable is v8c:90-108's table, marked "TO DO" there but the same in every
@@ -65,7 +72,8 @@
 //   interrupts = <link SPI>, <WDMA channel SPI>; interrupt-names = "csis", "dma";
 //   samsung,pmu-syscon, vibeos,cam-power, vibeos,link, vibeos,wdma,
 //   phys = <&dcphy PORT SETFILE>; phy-names = "csis"; vibeos,interleave,
-//   optional vibeos,lrte, vibeos,descramble (the stock DT sensor mode's);
+//   optional vibeos,lrte (both only for a sensor that does not report its
+//   link), vibeos,descramble (stock's per-sensor "scramble");
 //   port@0 { endpoint { remote-endpoint = <&sensor_ep>; data-lanes = <1 2 3 4>; }; };
 
 #include <linux/bitfield.h>
@@ -87,7 +95,9 @@
 #include <linux/regmap.h>
 #include <linux/sizes.h>
 #include <linux/spinlock.h>
+#include <linux/string_choices.h>
 
+#include <media/exynos2200-csis.h>
 #include <media/media-device.h>
 #include <media/mipi-csi2.h>
 #include <media/v4l2-async.h>
@@ -108,6 +118,9 @@ MODULE_PARM_DESC(tpg, "stream the WDMA module's test pattern, without the PHY an
 static bool verbose = true;
 module_param(verbose, bool, 0644);
 MODULE_PARM_DESC(verbose, "log every register write of the stream setup (default on)");
+static bool tail_pdaf = true;
+module_param(tail_pdaf, bool, 0644);
+MODULE_PARM_DESC(tail_pdaf, "write the sensor's tail PDAF channel into memory, as stock (default on)");
 
 /* PMU (samsung,pmu-syscon): flexpmu_cal_local_s5e9925.h:400, 615, 617, 722 */
 #define PMU_NOCL1C_STATUS	0x1a84
@@ -171,7 +184,8 @@ MODULE_PARM_DESC(verbose, "log every register write of the stream setup (default
 #define M_TP_SIZE		0x028
 #define M_DMA_CFG(n)		(0x02c + 4 * (n))
 #define  CFG_BUSINFO		GENMASK(25, 16)
-#define  CFG_VOTF_EN_CH0	BIT(12)
+#define  CFG_VOTF_EN_CH(v)	BIT(12 + (v))	/* v8h:1048-1051 */
+#define  CFG_VOTF_EN_CH0	CFG_VOTF_EN_CH(0)
 #define M_FRO_CSIS_MODE		0x060
 #define  FRO_CSIS_SEL		GENMASK(9, 8)
 #define  FRO_CSIS_MODE_BIT	BIT(0)
@@ -204,7 +218,15 @@ MODULE_PARM_DESC(verbose, "log every register write of the stream setup (default
 #define  DMA_FSTART(v)		BIT(4 + (v))
 #define  DMA_FEND(v)		BIT(8 + (v))
 #define  DMA_ABORT_DONE		BIT(13)
-#define  DMA_ERRORS		((u32)(BIT(12) | BIT(14) | BIT(15) | GENMASK(23, 20)))
+/*
+ * The errors (v8c:1290-1318): FIFO_FULL (12), LASTDATA (14) and LASTADDR (15)
+ * are not a VC's and stock gives them to VC0; OVERLAP (20 + VC) is per VC. The
+ * enabled ones (CSIS_DMA_IRQ_MASK): a VC0 frame is in error on these, a side
+ * channel's OVERLAP is only counted.
+ */
+#define  DMA_OVERLAP(v)		BIT(20 + (v))
+#define  DMA_ERRORS		((u32)(BIT(12) | BIT(14) | BIT(15) | DMA_OVERLAP(0)))
+#define  DMA_SIDE_ERRORS	((u32)GENMASK(23, 21))
 #define C_CMN_CTRL		(C_BASE + 0x014)
 #define  DMA_ABORT_REQ		BIT(0)
 #define C_FRO_INT_FRAME_NUM	(C_BASE + 0x020)
@@ -235,25 +257,38 @@ struct csis_format {
 	u32 fourcc;
 	u8 dt;
 	u8 bpp;
+	u8 wfmt;	/* the WDMA DATAFORMAT */
 };
 
 /*
- * WDMA format 6, U10BIT_UNPACK_MSB_ZERO (v8c:292-302): each RAW10 pixel in
- * a 16-bit little endian word, bits 15:10 zero, as V4L2's SXXXX10.
- * Lines 32-byte aligned, as exynos2200-csis-raw. The packed WDMA format
- * waits until a frame shows its layout.
+ * The WDMA formats of v8c:292-310 (v8h:23-36): U10BIT_UNPACK_MSB_ZERO (6) and
+ * U12BIT_UNPACK_MSB_ZERO (0xA), each pixel in a 16-bit little endian word,
+ * the high bits zero, as V4L2's SXXXX10 and SXXXX12. Lines 32-byte aligned
+ * (is-hw-common-dma.c:772-790). The packed WDMA formats wait until a frame
+ * shows their layout.
  */
-static const struct csis_format csis_formats[] = {
-	{ MEDIA_BUS_FMT_SBGGR10_1X10, V4L2_PIX_FMT_SBGGR10, MIPI_CSI2_DT_RAW10, 10 },
-	{ MEDIA_BUS_FMT_SGBRG10_1X10, V4L2_PIX_FMT_SGBRG10, MIPI_CSI2_DT_RAW10, 10 },
-	{ MEDIA_BUS_FMT_SGRBG10_1X10, V4L2_PIX_FMT_SGRBG10, MIPI_CSI2_DT_RAW10, 10 },
-	{ MEDIA_BUS_FMT_SRGGB10_1X10, V4L2_PIX_FMT_SRGGB10, MIPI_CSI2_DT_RAW10, 10 },
-};
 #define WDMA_FMT_U10_UNPACK	0x6
+#define WDMA_FMT_U12_UNPACK	0xa
+static const struct csis_format csis_formats[] = {
+	{ MEDIA_BUS_FMT_SBGGR10_1X10, V4L2_PIX_FMT_SBGGR10, MIPI_CSI2_DT_RAW10, 10, WDMA_FMT_U10_UNPACK },
+	{ MEDIA_BUS_FMT_SGBRG10_1X10, V4L2_PIX_FMT_SGBRG10, MIPI_CSI2_DT_RAW10, 10, WDMA_FMT_U10_UNPACK },
+	{ MEDIA_BUS_FMT_SGRBG10_1X10, V4L2_PIX_FMT_SGRBG10, MIPI_CSI2_DT_RAW10, 10, WDMA_FMT_U10_UNPACK },
+	{ MEDIA_BUS_FMT_SRGGB10_1X10, V4L2_PIX_FMT_SRGGB10, MIPI_CSI2_DT_RAW10, 10, WDMA_FMT_U10_UNPACK },
+	{ MEDIA_BUS_FMT_SBGGR12_1X12, V4L2_PIX_FMT_SBGGR12, MIPI_CSI2_DT_RAW12, 12, WDMA_FMT_U12_UNPACK },
+	{ MEDIA_BUS_FMT_SGBRG12_1X12, V4L2_PIX_FMT_SGBRG12, MIPI_CSI2_DT_RAW12, 12, WDMA_FMT_U12_UNPACK },
+	{ MEDIA_BUS_FMT_SGRBG12_1X12, V4L2_PIX_FMT_SGRBG12, MIPI_CSI2_DT_RAW12, 12, WDMA_FMT_U12_UNPACK },
+	{ MEDIA_BUS_FMT_SRGGB12_1X12, V4L2_PIX_FMT_SRGGB12, MIPI_CSI2_DT_RAW12, 12, WDMA_FMT_U12_UNPACK },
+};
 
 #define CSIS_MIN_W		64
 #define CSIS_MIN_H		64
-#define CSIS_MAX_WH		0x3ff8	/* exynos2200-csis-raw's limits; width a multiple of 8 */
+#define CSIS_MAX_WH		0x3ff8	/* exynos2200-csis-raw's limits */
+/*
+ * The width a multiple of 4: the WDMA line is ALIGN(width, 8) (v8c:357-362)
+ * and stock streams the front's 1988-pixel modes (module_imx374.dtsi:155-169);
+ * the 32-byte aligned stride always holds the aligned line.
+ */
+#define CSIS_W_STEP		4
 #define CSIS_ERR_BURST		64	/* link interrupts between two frame starts */
 
 struct csis_buffer {
@@ -269,6 +304,18 @@ static inline struct csis_buffer *to_csis_buffer(struct vb2_v4l2_buffer *vb)
 
 struct csr_isp_ch {
 	u32 map, dt, w, h, par;
+};
+
+/*
+ * A side channel the WDMA writes into memory (stock's VC_TAILPDAF): its own
+ * buffers, rotated by the WDMA through FCNTSEQ (csis_s_vc_dma_multibuf,
+ * csi4:368-406), in one allocation below 4 GiB.
+ */
+struct csr_side_dma {
+	u32 ch;			/* the ISP channel = the WDMA VC (csi4:880-984) */
+	u32 w, h, stride, nbuf;
+	size_t frame;		/* stride * h */
+	size_t offset;		/* of buffer 0 in the side allocation */
 };
 
 enum { ARM_NONE, ARM_TPG, ARM_SENSOR };
@@ -295,6 +342,14 @@ struct csr {
 	u32 width, height, fmt, stride, tpg_fps;
 	unsigned long phy_rate;		/* Hz: D-PHY bits a lane, C-PHY symbols a trio */
 	struct csr_isp_ch isp[4];
+	u32 n_isp;			/* ISP channels written: 1 for CH0_ONLY (csi4:2900-2921) */
+	struct exynos2200_csis_link_cfg lcfg;	/* the sensor's, or the node's defaults */
+	struct csr_side_dma side[EXYNOS2200_CSIS_MAX_SIDE];
+	u32 n_side;			/* of side[] */
+	void *side_mem;
+	dma_addr_t side_addr;
+	size_t side_size;
+	bool side_pending;		/* their slots and DMA enables, at the first frame start */
 
 	int armed;
 	bool mod_on, phy_on, req_link_qch, req_dma_qch, common_held;	/* phy_on: phy_power_off owed */
@@ -328,6 +383,7 @@ struct csr {
 	/* per stream, logged when it stops */
 	u32 cnt_fs, cnt_fe, cnt_drop, cnt_lost_fe, cnt_link, burst, err_dma, err_write;
 	u32 seen_src0, seen_src1, last_dma_err;
+	u32 cnt_side_fe[4], err_side, last_side_err;
 	bool link_dead, dma_dead;	/* an interrupt the hard check refused: turned off */
 	bool use_tpg;			/* this stream's "tpg", latched at its start */
 };
@@ -713,16 +769,17 @@ static int csis_hw_start(struct csr *c, int mode, dma_addr_t first)
 		      "LANE_NUMBER", "v8c:84-88") ?:
 	      csr_rmw(c, lk, L_PHY_CMN_CTRL, PHY_ENABLE_DAT, FIELD_PREP(PHY_ENABLE_DAT, dat),
 		      "ENABLE_DAT", "v8c:90-136") ?:
-	      csr_rmw(c, lk, L_CMN_CTRL, CMN_INTERLEAVE, FIELD_PREP(CMN_INTERLEAVE, c->interleave),
+	      csr_rmw(c, lk, L_CMN_CTRL, CMN_INTERLEAVE, FIELD_PREP(CMN_INTERLEAVE, c->lcfg.interleave),
 		      "INTERLEAVE_MODE", "v8c:144-148") ?:
 	      csr_rmw(c, lk, L_DBG_OPTION, DBG_PIXEL_ALIGN_EN, DBG_PIXEL_ALIGN_EN, "PIXEL_ALIGN_EN",
 		      "v8c:170-173") ?:
-	      csr_rmw(c, lk, L_LRTE_CONFIG, LRTE_EPD_EN, c->lrte ? LRTE_EPD_EN : 0, "EPD_EN",
+	      csr_rmw(c, lk, L_LRTE_CONFIG, LRTE_EPD_EN, c->lcfg.lrte ? LRTE_EPD_EN : 0, "EPD_EN",
 		      "v8c:174-177") ?:
 	      csr_rmw(c, lk, L_CMN_CTRL, CMN_DESCRAMBLE, c->descramble ? CMN_DESCRAMBLE : 0,
 		      "DESCRAMBLE_EN", "v8c:178-181");
-	/* the four ISP channels, csi4:2899-2921 -> csi_hw_s_config v8c:190-228 */
-	for (i = 0; i < 4 && !ret; i++) {
+	/* the ISP channels, csi4:2899-2921 -> csi_hw_s_config v8c:190-228 (channel 0 alone
+	 * for CSI_MODE_CH0_ONLY, csi4:2900-2905) */
+	for (i = 0; i < c->n_isp && !ret; i++) {
 		const struct csr_isp_ch *x = &c->isp[i];
 		u32 cfg = FIELD_PREP(GENMASK(20, 16), x->map) | FIELD_PREP(GENMASK(15, 14), x->par) |
 			  FIELD_PREP(GENMASK(13, 12), 3) | FIELD_PREP(GENMASK(7, 2), x->dt & 0x3f);
@@ -746,6 +803,28 @@ static int csis_hw_start(struct csr *c, int mode, dma_addr_t first)
 	      csr_rmw(c, B_WDMA, C_SBWC_CTRL, GENMASK(2, 0), 0, "SBWC_ENABLE", "v8c:399-401") ?:
 	      csr_wr(c, B_WDMA, V(0) + V_STRIDE, c->stride, "STRIDE", "v8c:404-406") ?:
 	      csr_rmw(c, B_WDMA, C_DATA_CTRL, BIT(0), 0, "DMA_INPUT_PATH_CH0", "v8c:1325-1354");
+	/*
+	 * The side channels written to memory, the same loop's later VCs (csi4:880-984):
+	 * vOTF off, csi_hw_s_config_dma with a VC_TAILPDAF's SBGGR16 (csi4:893-900: 2D,
+	 * U10BIT_UNPACK_MSB_ZERO for RAW10_POTF, v8c:255-302), csi_hw_s_config_dma_cmn
+	 * nothing for VC2-3 (v8c:1336-1349). Their slots and DMA enables follow at the
+	 * first frame start, as stock's (csis_side_arm).
+	 */
+	for (i = 0; i < c->n_side && !ret; i++) {
+		const struct csr_side_dma *d = &c->side[i];
+		unsigned int k;
+
+		ret = csr_rmw(c, B_WCMN, M_DMA_CFG(c->wdma), CFG_VOTF_EN_CH(d->ch) | CFG_BUSINFO, 0,
+			      "VOTF_EN_CHn|BUSINFO", "v8c:888-909") ?:
+		      csr_rmw(c, B_WDMA, V(d->ch) + V_FMT, V_FMT_DIM | V_FMT_DATAFORMAT,
+			      WDMA_FMT_U10_UNPACK, "FMT", "v8c:352-355") ?:
+		      csr_wr(c, B_WDMA, V(d->ch) + V_RESOL, d->h << 16 | ALIGN(d->w, 8), "RESOL",
+			     "v8c:357-362") ?:
+		      csr_wr(c, B_WDMA, V(d->ch) + V_STRIDE, d->stride, "STRIDE", "v8c:404-406");
+		for (k = d->nbuf; k < NSLOTS && !ret; k++)	/* not stock: as VC0's other slots */
+			ret = __csr_wr(c, B_WDMA, V(d->ch) + V_ADDR(k), ~0u, (u32)c->scratch_addr, true,
+				       "ADDRn", "");
+	}
 	if (ret)
 		goto undo;
 	/* csi_s_buffer, csi4:3478-3491 -> csi_hw_s_dma_addr v8c:617-628 */
@@ -771,9 +850,9 @@ static int csis_hw_start(struct csr *c, int mode, dma_addr_t first)
 		if (ret)
 			goto undo;
 	}
-	dev_info(c->dev, "started (%s): link %u, port csi%u, WDMA%u VC0, first buffer %pad, stride %u\n",
+	dev_info(c->dev, "started (%s): link %u, port csi%u, WDMA%u VC0, first buffer %pad, stride %u, %u side channel%s to memory\n",
 		 mode == ARM_SENSOR ? "sensor" : "test pattern", c->link, c->port, c->wdma, &first,
-		 c->stride);
+		 c->stride, c->n_side, c->n_side == 1 ? "" : "s");
 	return 0;
 undo:
 	dev_err(c->dev, "stream start failed (%d): undoing\n", ret);
@@ -786,7 +865,7 @@ static int csis_hw_stop(struct csr *c, const char *why)
 {
 	int lk = B_LINK0 + c->link, v, ret, err = 0;
 	unsigned long end;
-	u32 r = 0;
+	u32 r = 0, votf;
 
 	if (!c->armed)
 		return 0;
@@ -823,8 +902,11 @@ static int csis_hw_stop(struct csr *c, const char *why)
 	if (!csr_rd(c, B_WDMA, C_CMN_CTRL, &r))		/* open question 3 */
 		dev_info(c->dev, "R WDMA CMN_CTRL after the abort: %08x (DMA_ABORT_REQ %s)\n", r,
 			 r & DMA_ABORT_REQ ? "still 1" : "self-cleared");
-	err |= csr_rmw(c, B_WCMN, M_DMA_CFG(c->wdma), CFG_VOTF_EN_CH0 | CFG_BUSINFO, 0,
-		       "VOTF_EN_CH0|BUSINFO", "csi4:3168-3186");
+	/* every VC this stream used, csi4:3168-3186 */
+	votf = CFG_VOTF_EN_CH0 | CFG_BUSINFO;
+	for (v = 0; v < c->n_side; v++)
+		votf |= CFG_VOTF_EN_CH(c->side[v].ch);
+	err |= csr_rmw(c, B_WCMN, M_DMA_CFG(c->wdma), votf, 0, "VOTF_EN_CHn|BUSINFO", "csi4:3168-3186");
 	err |= csr_wr(c, B_SYSREG, S_WDMA_MUX(c->wdma), MUX_DISCONNECTED, "WDMA mux", "csi4:3189-3193");
 	err |= csr_wr(c, B_WDMA, C_INT_ENABLE, 0, "INT_ENABLE", "v8c:1266-1281");
 	err |= csr_wr(c, lk, L_INT_MSK0, 0, "INT_MSK0", "v8c:430-437");
@@ -1065,6 +1147,35 @@ static void csis_program_next(struct csr *c)
 	c->next = NULL;
 }
 
+/*
+ * Under slock, at the first frame start: csis_s_vc_dma_multibuf (csi4:368-406, called
+ * from every frame start and done once a stream, csi4:633-634). Each side buffer into
+ * its slot with its FCNTSEQ bit (csi_hw_s_dma_addr, v8c:617-628), the VC's DMA enable
+ * (csi_hw_s_output_dma, v8c:725-731).
+ */
+static void csis_side_arm(struct csr *c)
+{
+	unsigned int i, k;
+	u32 r;
+
+	for (i = 0; i < c->n_side; i++) {
+		const struct csr_side_dma *d = &c->side[i];
+
+		for (k = 0; k < d->nbuf; k++) {
+			dma_addr_t a = c->side_addr + d->offset + k * d->frame;
+
+			if (__csr_wr(c, B_WDMA, V(d->ch) + V_ADDR(k), ~0u, (u32)a, true, "ADDRn", "") ||
+			    csr_rd(c, B_WDMA, V(d->ch) + V_FCNTSEQ, &r) ||
+			    __csr_wr(c, B_WDMA, V(d->ch) + V_FCNTSEQ, ~0u, r | BIT(k), true, "FCNTSEQ", "") ||
+			    __csr_wr(c, B_WDMA, V(d->ch) + V_CTRL, V_DMA_ENABLE, V_DMA_ENABLE, true,
+				     "DMA_ENABLE", "")) {
+				c->err_write++;
+				return;
+			}
+		}
+	}
+}
+
 static void csis_restore_link_irqs(struct csr *c)
 {
 	int lk = B_LINK0 + c->link;
@@ -1080,6 +1191,7 @@ static irqreturn_t csis_dma_irq(int irq, void *data)
 	struct csr *c = data;
 	struct csis_buffer *buf;
 	u32 src = 0;
+	int v;
 
 	spin_lock(&c->slock);
 	if (csr_w1c(c, B_WDMA, C_INT_SRC, &src)) {
@@ -1098,6 +1210,13 @@ static irqreturn_t csis_dma_irq(int irq, void *data)
 		c->last_dma_err = src;
 		c->frame_err = true;
 	}
+	if (src & DMA_SIDE_ERRORS) {
+		c->err_side++;
+		c->last_side_err = src;
+	}
+	for (v = 1; v < 4; v++)		/* the side channels' frames: counted */
+		if (src & DMA_FEND(v))
+			c->cnt_side_fe[v]++;
 	/* an end and the following start in one interrupt: the end first */
 	if (src & DMA_FEND(0)) {
 		c->cnt_fe++;
@@ -1124,6 +1243,10 @@ static irqreturn_t csis_dma_irq(int irq, void *data)
 			c->cnt_drop++;
 		if (c->streaming)
 			csis_program_next(c);
+		if (c->streaming && c->side_pending) {
+			csis_side_arm(c);
+			c->side_pending = false;
+		}
 		if (c->burst >= CSIS_ERR_BURST)
 			csis_restore_link_irqs(c);
 		c->burst = 0;
@@ -1226,12 +1349,17 @@ static void csis_return_buffers(struct csr *c, enum vb2_buffer_state state)
 	spin_unlock_irqrestore(&c->slock, flags);
 }
 
+/* the scratch frame and the side channels' buffers */
 static void csis_free_scratch(struct csr *c)
 {
 	if (c->scratch)
 		dma_free_attrs(c->dev, c->scratch_size, c->scratch, c->scratch_addr,
 			       DMA_ATTR_NO_KERNEL_MAPPING);
 	c->scratch = NULL;
+	if (c->side_mem)
+		dma_free_attrs(c->dev, c->side_size, c->side_mem, c->side_addr,
+			       DMA_ATTR_NO_KERNEL_MAPPING);
+	c->side_mem = NULL;
 }
 
 /* the stream's PHY rate from the sensor, for phy_configure's hs_clk_rate (in Hz); the PHY
@@ -1265,19 +1393,99 @@ static int csis_stream_timing(struct csr *c)
 	return 0;
 }
 
-static void csis_stream_layout(struct csr *c)
+/*
+ * The stream's link: the sensor's current mode as stock's sensor DT gives it
+ * (core.command EXYNOS2200_CSIS_LINK_CFG, include/media/exynos2200-csis.h), or, from a
+ * sensor that does not answer and for the test pattern, the node's interleave and LRTE
+ * with channels 1-3 taking VC1-3 with no data type (stock's front mode12,
+ * module_imx374.dtsi:195-202). VC0 the image into ISP channel 0 (csi4:2908-2920).
+ */
+static int csis_stream_layout(struct csr *c)
 {
-	unsigned int i;
+	struct exynos2200_csis_link_cfg *l = &c->lcfg;
+	unsigned int i, seen = 0;
+	size_t off = 0, side_max = 0;
+	bool from_sensor = false;
+	int ret = -ENOIOCTLCMD;
 
 	c->width = c->pix.width;
 	c->height = c->pix.height;
-	c->fmt = WDMA_FMT_U10_UNPACK;
+	c->fmt = c->cfmt->wfmt;
 	c->stride = c->pix.bytesperline;
-	/* VC0 the image into ISP channel 0; channels 1-3 VC1-3 with no data type, as stock's
-	 * front mode12 (module_imx374.dtsi:195-202) */
+	c->n_side = 0;
+	c->side_size = 0;
+
+	memset(l, 0, sizeof(*l));
+	if (!c->use_tpg)
+		ret = v4l2_subdev_call(c->sensor, core, command, EXYNOS2200_CSIS_LINK_CFG, l);
+	if (ret == -ENOIOCTLCMD) {
+		memset(l, 0, sizeof(*l));
+		l->interleave = c->interleave;
+		l->lrte = c->lrte;
+	} else if (ret) {
+		dev_err(c->dev, "the sensor's link configuration: %d\n", ret);
+		return ret;
+	} else {
+		from_sensor = true;
+	}
+	if (l->interleave > EXYNOS2200_CSIS_MODE_VC_DT || l->n_side > EXYNOS2200_CSIS_MAX_SIDE) {
+		dev_err(c->dev, "sensor link configuration: interleave %u, %u side channels\n",
+			l->interleave, l->n_side);
+		return -EINVAL;
+	}
+
 	c->isp[0] = (struct csr_isp_ch){ 0, c->cfmt->dt, c->width, c->height, 0 };
 	for (i = 1; i < 4; i++)
 		c->isp[i] = (struct csr_isp_ch){ i, 0, 0, 0, 0 };
+	c->n_isp = l->interleave == EXYNOS2200_CSIS_MODE_CH0_ONLY ? 1 : 4;
+
+	for (i = 0; i < l->n_side; i++) {
+		const struct exynos2200_csis_side_ch *x = &l->side[i];
+		struct csr_side_dma *d;
+
+		if (x->isp_ch < 1 || x->isp_ch > 3 || (seen & BIT(x->isp_ch)) || x->vc > 3 ||
+		    x->dt > 0x3f || x->parallel > 3 || x->width > CSIS_MAX_WH ||
+		    x->height > CSIS_MAX_WH) {
+			dev_err(c->dev, "sensor side channel %u: ISP channel %u, VC%u, DT %#x, parallel %u, %ux%u\n",
+				i, x->isp_ch, x->vc, x->dt, x->parallel, x->width, x->height);
+			return -EINVAL;
+		}
+		seen |= BIT(x->isp_ch);
+		c->isp[x->isp_ch] = (struct csr_isp_ch){ x->vc, x->dt, x->width, x->height,
+							 x->parallel };
+		dev_info(c->dev, "side channel: ISP channel %u <- VC%u DT %#x %ux%u parallel %u%s\n",
+			 x->isp_ch, x->vc, x->dt, x->width, x->height, x->parallel,
+			 !x->to_memory ? "" : tail_pdaf ? ", to memory" : ", to memory but tail_pdaf=0");
+		if (!x->to_memory || !tail_pdaf)
+			continue;
+		/*
+		 * Stock's VC_TAILPDAF: RAW10 written unpacked (csi4:893-900), on the WDMA VC of
+		 * the channel's number; every S22 mode has it on channel 2. Channel 1 would
+		 * also need DMA_INPUT_PATH_CH1 (v8c:1336-1349): refused, as any other format.
+		 */
+		if (x->dt != MIPI_CSI2_DT_RAW10 || x->isp_ch < 2 || !x->width || !x->height) {
+			dev_err(c->dev, "side channel %u to memory: not a RAW10 tail PDAF on channel 2-3\n",
+				i);
+			return -EINVAL;
+		}
+		d = &c->side[c->n_side++];
+		d->ch = x->isp_ch;
+		d->w = x->width;
+		d->h = x->height;
+		d->stride = ALIGN(x->width * 2, 32);		/* is-hw-common-dma.c:772-790 */
+		d->nbuf = l->fps <= 30 ? 3 : 8;			/* csi4:3379-3383 */
+		d->frame = (size_t)d->stride * d->h;
+		d->offset = off;
+		off += d->nbuf * d->frame;
+		side_max = max(side_max, d->frame);
+	}
+	c->side_size = PAGE_ALIGN(off);
+	c->scratch_size = PAGE_ALIGN(max_t(size_t, c->pix.sizeimage, side_max));
+	dev_info(c->dev, "link: %s, interleave %u, LRTE %s, %u fps, %u ISP channel%s, %u side channel%s to memory (%zu bytes)\n",
+		 from_sensor ? "the sensor's mode" : "the node's defaults", l->interleave,
+		 str_on_off(l->lrte), l->fps, c->n_isp, c->n_isp == 1 ? "" : "s", c->n_side,
+		 c->n_side == 1 ? "" : "s", c->side_size);
+	return 0;
 }
 
 /* both interrupts off and their handlers done; one a handler turned off itself is
@@ -1308,14 +1516,31 @@ static int csis_start_streaming(struct vb2_queue *vq, unsigned int count)
 		if (ret)
 			goto err_pipe;
 	}
-	csis_stream_layout(c);
+	ret = csis_stream_layout(c);
+	if (ret)
+		goto err_pipe;
+	if (c->use_tpg && c->width % 8) {	/* exynos2200-csis-raw's rule for the pattern */
+		dev_err(c->dev, "the test pattern needs a width a multiple of 8\n");
+		ret = -EINVAL;
+		goto err_pipe;
+	}
 
-	c->scratch_size = PAGE_ALIGN(c->pix.sizeimage);
 	c->scratch = dma_alloc_attrs(c->dev, c->scratch_size, &c->scratch_addr, GFP_KERNEL,
 				     DMA_ATTR_NO_KERNEL_MAPPING);
 	if (!c->scratch || upper_32_bits(c->scratch_addr + c->scratch_size - 1)) {
+		dev_err(c->dev, "no scratch frame of %zu bytes below 4 GiB\n", c->scratch_size);
 		ret = -ENOMEM;
 		goto err_scratch;
+	}
+	if (c->side_size) {
+		c->side_mem = dma_alloc_attrs(c->dev, c->side_size, &c->side_addr, GFP_KERNEL,
+					      DMA_ATTR_NO_KERNEL_MAPPING);
+		if (!c->side_mem || upper_32_bits(c->side_addr + c->side_size - 1)) {
+			dev_err(c->dev, "no %zu bytes below 4 GiB for the side channels (tail_pdaf=0 leaves them out)\n",
+				c->side_size);
+			ret = -ENOMEM;
+			goto err_scratch;
+		}
 	}
 
 	spin_lock_irqsave(&c->slock, flags);
@@ -1323,6 +1548,9 @@ static int csis_start_streaming(struct vb2_queue *vq, unsigned int count)
 	c->cnt_fs = c->cnt_fe = c->cnt_drop = c->cnt_lost_fe = 0;
 	c->cnt_link = c->burst = c->err_dma = c->err_write = 0;
 	c->seen_src0 = c->seen_src1 = c->last_dma_err = 0;
+	memset(c->cnt_side_fe, 0, sizeof(c->cnt_side_fe));
+	c->err_side = c->last_side_err = 0;
+	c->side_pending = c->n_side > 0;
 	c->link_dead = c->dma_dead = false;
 	c->frame_err = false;
 	c->active = NULL;
@@ -1390,9 +1618,10 @@ static void csis_stop_streaming(struct vb2_queue *vq)
 	csis_irqs_off(c);
 	csis_hw_stop(c, "stream off");
 
-	dev_info(c->dev, "stream: %u frames, %u WDMA frame starts, %u ends, %u without a buffer, %u without an end, %u link interrupts (SRC0 %08x SRC1 %08x), %u DMA errors (last %08x), %u failed writes%s\n",
+	dev_info(c->dev, "stream: %u frames, %u WDMA frame starts, %u ends, %u without a buffer, %u without an end, %u link interrupts (SRC0 %08x SRC1 %08x), %u DMA errors (last %08x), side frame ends VC1 %u VC2 %u VC3 %u, %u side errors (last %08x), %u failed writes%s\n",
 		 c->sequence, c->cnt_fs, c->cnt_fe, c->cnt_drop, c->cnt_lost_fe, c->cnt_link,
-		 c->seen_src0, c->seen_src1, c->err_dma, c->last_dma_err, c->err_write,
+		 c->seen_src0, c->seen_src1, c->err_dma, c->last_dma_err, c->cnt_side_fe[1],
+		 c->cnt_side_fe[2], c->cnt_side_fe[3], c->err_side, c->last_side_err, c->err_write,
 		 c->link_dead || c->dma_dead ? ", AN INTERRUPT WAS REFUSED BY THE HARD CHECK" : "");
 	csis_return_buffers(c, VB2_BUF_STATE_ERROR);
 	csis_free_scratch(c);
@@ -1429,11 +1658,12 @@ static const struct csis_format *csis_find_fourcc(u32 fourcc)
 	return NULL;
 }
 
-/* the width a multiple of 8 and the stride 32-byte aligned, as exynos2200-csis-raw
- * (v8c:292-302, is-hw-common-dma.c:772-790) */
+/* the width a multiple of CSIS_W_STEP and the stride 32-byte aligned
+ * (v8c:292-302, 357-362, is-hw-common-dma.c:772-790) */
 static void csis_fill_pix(struct v4l2_pix_format *pix, const struct csis_format *fmt)
 {
-	pix->width = clamp_t(u32, round_down(pix->width, 8), CSIS_MIN_W, CSIS_MAX_WH);
+	pix->width = clamp_t(u32, round_down(pix->width, CSIS_W_STEP), CSIS_MIN_W,
+			     round_down(CSIS_MAX_WH, CSIS_W_STEP));
 	pix->height = clamp_t(u32, pix->height, CSIS_MIN_H, CSIS_MAX_WH);
 	pix->pixelformat = fmt->fourcc;
 	pix->field = V4L2_FIELD_NONE;
@@ -1502,7 +1732,7 @@ static int csis_enum_framesizes(struct file *file, void *fh, struct v4l2_frmsize
 	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fsize->stepwise.min_width = CSIS_MIN_W;
 	fsize->stepwise.max_width = CSIS_MAX_WH;
-	fsize->stepwise.step_width = 8;
+	fsize->stepwise.step_width = CSIS_W_STEP;
 	fsize->stepwise.min_height = CSIS_MIN_H;
 	fsize->stepwise.max_height = CSIS_MAX_WH;
 	fsize->stepwise.step_height = 1;
