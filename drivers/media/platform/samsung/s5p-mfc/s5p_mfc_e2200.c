@@ -193,6 +193,12 @@ struct e2200 {
 	void *fw_va;		/* write-combined: the CPU's copy reaches memory at wmb() */
 	bool granted;		/* EL2 verified the image and granted stage 2 */
 	bool mmu_on;
+	/*
+	 * A stop found the codec's bus accesses still pending: from then on
+	 * nothing more is done to it in this boot (no firmware reload, the
+	 * grant and the page tables kept, MFC0 left on by the power module).
+	 */
+	bool wedged;
 };
 
 /* ---- the page table ---- */
@@ -511,15 +517,20 @@ static void e2200_stop(struct e2200 *e)
 		mfc_write(dev, 0x1, MFC_OFF);
 		ret = readl_poll_timeout(dev->regs_base + MFC_BUS_STATUS, st, !st,
 					 10, MFC_BW_TIMEOUT * USEC_PER_MSEC);
-		if (ret)
-			dev_err(e->d, "stop: MFC access pending R %#x W %#x, BUS_STATUS %#x\n",
+		if (ret) {
+			dev_err(e->d, "stop: MFC access pending R %#x W %#x, BUS_STATUS %#x: MFC0 wedged, left as it is until reboot\n",
 				mfc_read(dev, MFC_RPEND), mfc_read(dev, MFC_WPEND), st);
+			e->wedged = true;
+		}
+		/* stock's mfc_core_risc_off(): RISC_ON 0 after the wait, done or not */
 		mfc_write(dev, 0x0, MFC_RISC_ON);
 		dev->risc_on = 0;
 	}
 	if (e->mmu_on)
 		e2200_mmu_disable(e);
-	e2200_release(e);
+	/* accesses in flight keep EL2's grant: no stage 2 fault for them */
+	if (!e->wedged)
+		e2200_release(e);
 }
 
 static void e2200_deinit_hw(struct s5p_mfc_dev *dev)
@@ -540,6 +551,10 @@ static int e2200_load_firmware(struct s5p_mfc_dev *dev)
 
 	if (!e2200_ready(e))
 		return -EIO;
+	if (e->wedged) {
+		dev_err(e->d, "MFC0 wedged in this boot: no firmware load until reboot\n");
+		return -EIO;
+	}
 	if (e->granted) {
 		/* a run without a stop (the watchdog's reload): stop it first */
 		e2200_stop(e);
@@ -709,8 +724,14 @@ static void e2200_remove(struct s5p_mfc_dev *dev)
 
 	if (!e)
 		return;
-	if (e->granted || e->mmu_on)
+	if (!e->wedged && (e->granted || e->mmu_on))
 		e2200_stop(e);
+	if (e->wedged) {
+		/* a no-block SysMMU may still walk them for the accesses in flight */
+		dev_warn(e->d, "MFC0 wedged: its page tables (%u KiB) kept until reboot\n",
+			 (LV1_BYTES + LV2_POOL * LV2_BYTES) / 1024);
+		return;
+	}
 	/* the SysMMUs walk the table no more: ALL_INV done, or blocked */
 	e2200_free(e);
 }
