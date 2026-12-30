@@ -31,6 +31,7 @@
 #include "s5p_mfc_opr.h"
 #include "s5p_mfc_cmd.h"
 #include "s5p_mfc_pm.h"
+#include "s5p_mfc_e2200.h"
 
 #define S5P_MFC_DEC_NAME	"s5p-mfc-dec"
 #define S5P_MFC_ENC_NAME	"s5p-mfc-enc"
@@ -954,7 +955,11 @@ static int s5p_mfc_open(struct file *file)
 err_queue_init:
 	if (dev->num_inst == 1)
 		s5p_mfc_deinit_hw(dev);
+	goto err_load_fw;
 err_init_hw:
+	/* a SoC variant's firmware was verified and the codec started */
+	if (dev->num_inst == 1 && dev->variant->soc_ops)
+		dev->variant->soc_ops->deinit_hw(dev);
 err_load_fw:
 err_pwr_enable:
 	if (dev->num_inst == 1) {
@@ -1371,7 +1376,10 @@ static int s5p_mfc_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	ret = s5p_mfc_configure_dma_memory(dev);
+	if (dev->variant->soc_ops)
+		ret = dev->variant->soc_ops->probe(dev);
+	else
+		ret = s5p_mfc_configure_dma_memory(dev);
 	if (ret < 0) {
 		dev_err(&pdev->dev, "failed to configure DMA memory\n");
 		return ret;
@@ -1386,8 +1394,10 @@ static int s5p_mfc_probe(struct platform_device *pdev)
 	/*
 	 * Load fails if fs isn't mounted. Try loading anyway.
 	 * _open() will load it, it fails now. Ignore failure.
+	 * A SoC variant loads it at each first open only.
 	 */
-	s5p_mfc_load_firmware(dev);
+	if (!dev->variant->soc_ops)
+		s5p_mfc_load_firmware(dev);
 
 	mutex_init(&dev->mfc_mutex);
 	init_waitqueue_head(&dev->queue);
@@ -1476,7 +1486,10 @@ err_dec_alloc:
 err_v4l2_dev_reg:
 	s5p_mfc_final_pm(dev);
 err_dma:
-	s5p_mfc_unconfigure_dma_memory(dev);
+	if (dev->variant->soc_ops)
+		dev->variant->soc_ops->remove(dev);
+	else
+		s5p_mfc_unconfigure_dma_memory(dev);
 
 	pr_debug("%s-- with error\n", __func__);
 	return ret;
@@ -1513,7 +1526,10 @@ static void s5p_mfc_remove(struct platform_device *pdev)
 	video_unregister_device(dev->vfd_enc);
 	video_unregister_device(dev->vfd_dec);
 	v4l2_device_unregister(&dev->v4l2_dev);
-	s5p_mfc_unconfigure_dma_memory(dev);
+	if (dev->variant->soc_ops)
+		dev->variant->soc_ops->remove(dev);
+	else
+		s5p_mfc_unconfigure_dma_memory(dev);
 
 	s5p_mfc_final_pm(dev);
 }
@@ -1527,6 +1543,15 @@ static int s5p_mfc_suspend(struct device *dev)
 
 	if (m_dev->num_inst == 0)
 		return 0;
+
+	/*
+	 * A SoC variant's firmware, SysMMU and secure-world grant would all
+	 * have to be set up again after a sleep: not done, sleep refused.
+	 */
+	if (m_dev->variant->soc_ops) {
+		mfc_err("%d instance(s) open: system sleep refused\n", m_dev->num_inst);
+		return -EBUSY;
+	}
 
 	if (test_and_set_bit(0, &m_dev->enter_suspend) != 0) {
 		mfc_err("Error: going to suspend for a second time\n");
@@ -1791,6 +1816,50 @@ static struct s5p_mfc_variant mfc_drvdata_v13 = {
 	.clear_ctx_mem	= true,
 };
 
+#if IS_ENABLED(CONFIG_EXYNOS2200_MFC_POWER)
+/*
+ * Exynos 2200 (Galaxy S22): MFC v16 with Samsung's phone firmware, MFC0
+ * only. Stock's buffer sizes (Samsung's mfc.c:1577-1591) and DT values
+ * (security_ctrl, wait_fw_status, stride_align, mem_clear, MFC0's ip_ver
+ * and IOVA), the firmware ("mfc_fw.bin", read at runtime from the phone's
+ * own vendor partition) in stock's place, verified by EL2, and the
+ * SysMMUs and the power domain set up by the SoC glue (s5p_mfc_e2200.c,
+ * exynos2200-mfc-power.c). No clocks: CMU_TOP's MFC0 clocks stay as the
+ * bootloader left them and the power domain module checks them.
+ */
+static struct s5p_mfc_buf_size_v6 mfc_buf_size_v16 = {
+	.dev_ctx        = MFC_CTX_BUF_SIZE_V16,
+	.h264_dec_ctx   = MFC_H264_DEC_CTX_BUF_SIZE_V16,
+	.other_dec_ctx  = MFC_OTHER_DEC_CTX_BUF_SIZE_V16,
+	.h264_enc_ctx   = MFC_H264_ENC_CTX_BUF_SIZE_V16,
+	.hevc_enc_ctx   = MFC_HEVC_ENC_CTX_BUF_SIZE_V16,
+	.other_enc_ctx  = MFC_OTHER_ENC_CTX_BUF_SIZE_V16,
+};
+
+static struct s5p_mfc_buf_size buf_size_v16 = {
+	.fw     = MAX_FW_SIZE_V16,
+	.cpb    = MAX_CPB_SIZE_V16,
+	.priv   = &mfc_buf_size_v16,
+};
+
+static struct s5p_mfc_variant mfc_drvdata_v16_2200 = {
+	.version        = MFC_VERSION_V16,
+	.version_bit    = MFC_V16_BIT,
+	.port_num       = MFC_NUM_PORTS_V16,
+	.buf_size       = &buf_size_v16,
+	.fw_name[0]     = "mfc_fw.bin",
+	.num_clocks	= 0,
+	.phone_fw	= true,
+	.hw_version	= MFC_HW_VERSION_EXYNOS2200,
+	.iova_start	= MFC_IOVA_START_EXYNOS,
+	.clear_ctx_mem	= true,
+	.security_ctrl	= true,
+	.wait_fw_status	= true,
+	.dec_stride_align = MFC_DEC_STRIDE_ALIGN_V16,
+	.soc_ops	= &s5p_mfc_e2200_ops,
+};
+#endif
+
 static const struct of_device_id exynos_mfc_match[] = {
 	{
 		.compatible = "samsung,mfc-v5",
@@ -1823,6 +1892,12 @@ static const struct of_device_id exynos_mfc_match[] = {
 		.compatible = "samsung,exynos9820-mfc",
 		.data = &mfc_drvdata_v13,
 	},
+#if IS_ENABLED(CONFIG_EXYNOS2200_MFC_POWER)
+	{
+		.compatible = "samsung,exynos2200-mfc",
+		.data = &mfc_drvdata_v16_2200,
+	},
+#endif
 	{},
 };
 MODULE_DEVICE_TABLE(of, exynos_mfc_match);

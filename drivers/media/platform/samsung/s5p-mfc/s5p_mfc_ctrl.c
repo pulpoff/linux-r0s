@@ -51,6 +51,10 @@ int s5p_mfc_load_firmware(struct s5p_mfc_dev *dev)
 	 * into kernel. */
 	mfc_debug_enter();
 
+	/* the SoC copies, verifies and maps it itself, at every run */
+	if (dev->variant->soc_ops)
+		return dev->variant->soc_ops->load_firmware(dev);
+
 	/* In case of MFC v12, RET_SYS_INIT response from hardware fails due to
 	 * incorrect firmware transfer and therefore it is not able to initialize
 	 * the hardware. This causes failed response for SYS_INIT command when
@@ -93,6 +97,10 @@ int s5p_mfc_release_firmware(struct s5p_mfc_dev *dev)
 {
 	/* Before calling this function one has to make sure
 	 * that MFC is no longer processing */
+	if (dev->variant->soc_ops) {
+		dev->fw_get_done = false;
+		return 0;
+	}
 	s5p_mfc_release_priv_buf(dev, &dev->fw_buf);
 	dev->fw_get_done = false;
 	return 0;
@@ -178,7 +186,13 @@ int s5p_mfc_reset(struct s5p_mfc_dev *dev)
 
 static inline void s5p_mfc_init_memctrl(struct s5p_mfc_dev *dev)
 {
-	if (IS_MFCV6_PLUS(dev)) {
+	if (dev->variant->security_ctrl) {
+		/* stock v16 with security_ctrl: mfc_core_set_risc_base_addr() */
+		mfc_write(dev, dev->dma_base[BANK_L_CTX],
+			  S5P_FIMV_RISC_NONSECURE_BASE_ADDR_V16);
+		mfc_debug(2, "Non-secure base address : %pad\n",
+			  &dev->dma_base[BANK_L_CTX]);
+	} else if (IS_MFCV6_PLUS(dev)) {
 		mfc_write(dev, dev->dma_base[BANK_L_CTX],
 			  S5P_FIMV_RISC_BASE_ADDRESS_V6);
 		mfc_debug(2, "Base Address : %pad\n",
@@ -205,6 +219,18 @@ static inline void s5p_mfc_clear_cmds(struct s5p_mfc_dev *dev)
 		mfc_write(dev, 0, S5P_FIMV_RISC2HOST_CMD);
 		mfc_write(dev, 0, S5P_FIMV_HOST2RISC_CMD);
 	}
+}
+
+/*
+ * A failed start: reset, and clocks off. A SoC variant is stopped as its
+ * stock driver stops it, by soc_ops->deinit_hw() from the caller: stock
+ * resets nothing here (mfc_core_run.c:140-145, clocks off only).
+ */
+static void s5p_mfc_init_hw_failed(struct s5p_mfc_dev *dev)
+{
+	if (!dev->variant->soc_ops)
+		s5p_mfc_reset(dev);
+	s5p_mfc_clock_off(dev);
 }
 
 /* Initialize hardware */
@@ -248,8 +274,7 @@ int s5p_mfc_init_hw(struct s5p_mfc_dev *dev)
 	mfc_debug(2, "Will now wait for completion of firmware transfer\n");
 	if (s5p_mfc_wait_for_done_dev(dev, S5P_MFC_R2H_CMD_FW_STATUS_RET)) {
 		mfc_err("Failed to load firmware\n");
-		s5p_mfc_reset(dev);
-		s5p_mfc_clock_off(dev);
+		s5p_mfc_init_hw_failed(dev);
 		return -EIO;
 	}
 	s5p_mfc_clean_dev_int_flags(dev);
@@ -257,15 +282,13 @@ int s5p_mfc_init_hw(struct s5p_mfc_dev *dev)
 	ret = s5p_mfc_hw_call(dev->mfc_cmds, sys_init_cmd, dev);
 	if (ret) {
 		mfc_err("Failed to send command to MFC - timeout\n");
-		s5p_mfc_reset(dev);
-		s5p_mfc_clock_off(dev);
+		s5p_mfc_init_hw_failed(dev);
 		return ret;
 	}
 	mfc_debug(2, "Ok, now will wait for completion of hardware init\n");
 	if (s5p_mfc_wait_for_done_dev(dev, S5P_MFC_R2H_CMD_SYS_INIT_RET)) {
 		mfc_err("Failed to init hardware\n");
-		s5p_mfc_reset(dev);
-		s5p_mfc_clock_off(dev);
+		s5p_mfc_init_hw_failed(dev);
 		return -EIO;
 	}
 	dev->int_cond = 0;
@@ -274,8 +297,7 @@ int s5p_mfc_init_hw(struct s5p_mfc_dev *dev)
 		/* Failure. */
 		mfc_err("Failed to init firmware - error: %d int: %d\n",
 						dev->int_err, dev->int_type);
-		s5p_mfc_reset(dev);
-		s5p_mfc_clock_off(dev);
+		s5p_mfc_init_hw_failed(dev);
 		return -EIO;
 	}
 	if (IS_MFCV6_PLUS(dev))
@@ -288,8 +310,19 @@ int s5p_mfc_init_hw(struct s5p_mfc_dev *dev)
 	if (dev->variant->hw_version) {
 		u32 hw = mfc_read(dev, S5P_FIMV_MFC_HW_VERSION_V12);
 
-		if (hw != dev->variant->hw_version)
+		if (hw != dev->variant->hw_version) {
 			mfc_err("unexpected MFC hardware version %#x\n", hw);
+			/* stock v16 refuses it: mfc_core_run.c:114-120 */
+			if (dev->variant->soc_ops) {
+				s5p_mfc_clock_off(dev);
+				return -EIO;
+			}
+		} else if (hw > 0xffff)
+			/* v16: the full ip_ver, stock's mfc_core_get_mfc_version() */
+			dev_info(&dev->plat_dev->dev,
+				 "MFC v%x (MFC_VERSION %#x), firmware 20%02x-%02x-%02x\n",
+				 hw >> 16, hw, (ver >> 16) & 0xff,
+				 (ver >> 8) & 0xff, ver & 0xff);
 		else
 			dev_info(&dev->plat_dev->dev,
 				 "MFC %x.%x, firmware 20%02x-%02x-%02x\n",
@@ -307,7 +340,11 @@ void s5p_mfc_deinit_hw(struct s5p_mfc_dev *dev)
 {
 	s5p_mfc_clock_on(dev);
 
-	s5p_mfc_reset(dev);
+	/* the SoC stops the codec as its stock driver does, without a reset */
+	if (dev->variant->soc_ops)
+		dev->variant->soc_ops->deinit_hw(dev);
+	else
+		s5p_mfc_reset(dev);
 	s5p_mfc_hw_call(dev->mfc_ops, release_dev_context_buffer, dev);
 
 	s5p_mfc_clock_off(dev);

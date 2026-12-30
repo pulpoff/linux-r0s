@@ -540,6 +540,10 @@ static void s5p_mfc_dec_calc_dpb_size_v6(struct s5p_mfc_ctx *ctx)
 	unsigned int halign = IS_MFC_PHONE_FW(dev) ? MFC_DEC_STRIDE_ALIGN_PHONE :
 				S5P_FIMV_NV12MT_HALIGN_V6;
 
+	/* v16: the stock DT's stride_align (mfc_set_linear_stride_size()) */
+	if (dev->variant->dec_stride_align)
+		halign = dev->variant->dec_stride_align;
+
 	ctx->buf_width = ALIGN(ctx->img_width, S5P_FIMV_NV12MT_HALIGN_V6);
 	ctx->buf_height = ALIGN(ctx->img_height, S5P_FIMV_NV12MT_VALIGN_V6);
 	ctx->chroma_size_1 = 0;
@@ -935,10 +939,15 @@ static int s5p_mfc_set_enc_params(struct s5p_mfc_ctx *ctx)
 
 	mfc_debug_enter();
 
-	/* width */
-	writel(ctx->img_width, mfc_regs->e_frame_width); /* 16 align */
-	/* height */
-	writel(ctx->img_height, mfc_regs->e_frame_height); /* 16 align */
+	/*
+	 * width and height; v16 has no E_FRAME_WIDTH/HEIGHT (its 0xf770/0xf774
+	 * are the decoder's D_PAYLOAD_TYPE/SIZE, Samsung's mfc_regs.h:246-247):
+	 * there the cropped size below is the frame size
+	 */
+	if (mfc_regs->e_frame_width) {
+		writel(ctx->img_width, mfc_regs->e_frame_width); /* 16 align */
+		writel(ctx->img_height, mfc_regs->e_frame_height); /* 16 align */
+	}
 
 	/* cropped width */
 	writel(ctx->img_width, mfc_regs->e_cropped_frame_width);
@@ -1213,8 +1222,9 @@ static int s5p_mfc_set_enc_params_h264(struct s5p_mfc_ctx *ctx)
 
 	/* height */
 	if (p_h264->interlace) {
-		writel(ctx->img_height >> 1,
-				mfc_regs->e_frame_height); /* 32 align */
+		if (mfc_regs->e_frame_height)
+			writel(ctx->img_height >> 1,
+			       mfc_regs->e_frame_height); /* 32 align */
 		/* cropped height */
 		writel(ctx->img_height >> 1,
 				mfc_regs->e_cropped_frame_height);
@@ -2734,6 +2744,12 @@ const struct s5p_mfc_regs *s5p_mfc_init_regs_v6_plus(struct s5p_mfc_dev *dev)
 	R(e_hevc_lf_beta_offset_div2, S5P_FIMV_E_HEVC_LF_BETA_OFFSET_DIV2_V10);
 	R(e_hevc_lf_tc_offset_div2, S5P_FIMV_E_HEVC_LF_TC_OFFSET_DIV2_V10);
 	R(e_hevc_nal_control, S5P_FIMV_E_HEVC_NAL_CONTROL_V10);
+
+	/* v16 has no E_FRAME_WIDTH/HEIGHT (Samsung's mfc_regs.h:246-252) */
+	if (IS_MFCV16(dev)) {
+		mfc_regs.e_frame_width = NULL;
+		mfc_regs.e_frame_height = NULL;
+	}
 
 done:
 	return &mfc_regs;

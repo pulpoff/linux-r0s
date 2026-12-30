@@ -93,4 +93,31 @@
  */
 #define MAX_CPB_SIZE_EXYNOS9810		(3 * SZ_1M)
 
+/*
+ * MFCv16 (Exynos 2200): Samsung's phone firmware with the v12 host
+ * interface. From Samsung's driver (drivers/media/platform/exynos/mfc,
+ * LineageOS android_kernel_samsung_s5e9925): base/mfc_regs.h:25,33,38,49,77,
+ * mfc.c:1577-1591 (the buffer sizes), and the stock device tree's MFC node
+ * (security_ctrl, wait_fw_status, stride_align, mem_clear, ip_ver).
+ */
+#define S5P_FIMV_RISC_NONSECURE_BASE_ADDR_V16	0x0068
+#define S5P_FIMV_MFC_BUS_STATUS_V16		0x7018
+#define S5P_FIMV_MFC_STATE_V16			0x7124
+#define S5P_FIMV_FIRMWARE_STATUS_INFO_V16	0xf0a4
+#define S5P_FIMV_FW_STATUS_READY_V16		BIT(0)
+#define MFC_CTX_BUF_SIZE_V16			0x7800
+#define MFC_H264_DEC_CTX_BUF_SIZE_V16		0x200000
+#define MFC_OTHER_DEC_CTX_BUF_SIZE_V16		0xf000
+#define MFC_H264_ENC_CTX_BUF_SIZE_V16		0x19000
+#define MFC_HEVC_ENC_CTX_BUF_SIZE_V16		0xc800
+#define MFC_OTHER_ENC_CTX_BUF_SIZE_V16		0xc800
+#define MAX_FW_SIZE_V16				(SZ_1M)
+#define MAX_CPB_SIZE_V16			(3 * SZ_1M)
+#define MFC_VERSION_V16				0x100
+#define MFC_NUM_PORTS_V16			1
+/* MFC0's ip_ver (stock DT); the firmware's MFC_VERSION after SYS_INIT */
+#define MFC_HW_VERSION_EXYNOS2200		0x1600010c
+/* the stock DT's stride_align: decoder rows of 256 bytes */
+#define MFC_DEC_STRIDE_ALIGN_V16		256
+
 #endif /*_REGS_MFC_V12_H*/

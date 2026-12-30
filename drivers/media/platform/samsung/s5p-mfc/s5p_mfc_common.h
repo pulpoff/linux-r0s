@@ -21,7 +21,9 @@
 #include "regs-mfc.h"
 #include "regs-mfc-v12.h"
 
+#ifndef S5P_MFC_NAME
 #define S5P_MFC_NAME		"s5p-mfc"
+#endif
 
 /* Definitions related to MFC memory */
 
@@ -245,6 +247,32 @@ struct s5p_mfc_variant {
 	unsigned int	hw_version;
 	dma_addr_t	iova_start;
 	bool		clear_ctx_mem;
+	/*
+	 * v16 (Exynos 2200): the firmware base in RISC_NONSECURE_BASE_ADDR
+	 * (stock's security_ctrl), the firmware's status polled before each
+	 * command (stock's wait_fw_status), decoder rows of dec_stride_align
+	 * bytes (0: MFC_DEC_STRIDE_ALIGN_PHONE), and the SoC's own firmware
+	 * and SysMMU handling (soc_ops, NULL: mainline's).
+	 */
+	bool		security_ctrl;
+	bool		wait_fw_status;
+	unsigned int	dec_stride_align;
+	const struct s5p_mfc_soc_ops *soc_ops;
+};
+
+/*
+ * SoC glue for a variant whose firmware is verified and guarded by the
+ * SoC's secure world, with a SysMMU driven by the codec driver itself
+ * (s5p_mfc_e2200.c). probe replaces the DMA memory setup and remove its
+ * teardown; load_firmware puts the firmware in place before init_hw;
+ * deinit_hw stops the codec in place of the reset of s5p_mfc_deinit_hw().
+ */
+struct s5p_mfc_dev;
+struct s5p_mfc_soc_ops {
+	int (*probe)(struct s5p_mfc_dev *dev);
+	void (*remove)(struct s5p_mfc_dev *dev);
+	int (*load_firmware)(struct s5p_mfc_dev *dev);
+	void (*deinit_hw)(struct s5p_mfc_dev *dev);
 };
 
 /**
@@ -358,6 +386,7 @@ struct s5p_mfc_dev {
 	enum s5p_mfc_fw_ver fw_ver;
 	bool fw_get_done;
 	bool risc_on; /* indicates if RISC is on or off */
+	void *soc_priv;	/* the variant's soc_ops data */
 };
 
 /*
@@ -802,6 +831,7 @@ void s5p_mfc_cleanup_queue(struct list_head *lh, struct vb2_queue *vq);
 #define IS_MFCV10_PLUS(dev)	((dev)->variant->version >= 0xA0)
 #define IS_MFCV12(dev)		((dev)->variant->version >= 0xC0)
 #define IS_MFCV13(dev)		((dev)->variant->version >= 0xD0)
+#define IS_MFCV16(dev)		((dev)->variant->version >= 0x100)
 #define IS_MFC_PHONE_FW(dev)	((dev)->variant->phone_fw)
 #define FW_HAS_E_MIN_SCRATCH_BUF(dev) (IS_MFCV10_PLUS(dev))
 
@@ -825,16 +855,19 @@ static inline unsigned int s5p_mfc_enc_src_rows_v12(unsigned int height)
 #define MFC_V10_BIT	BIT(5)
 #define MFC_V12_BIT	BIT(7)
 #define MFC_V13_BIT	BIT(8)
+#define MFC_V16_BIT	BIT(9)
 
 #define MFC_V5PLUS_BITS		(MFC_V5_BIT | MFC_V6_BIT | MFC_V7_BIT | \
 					MFC_V8_BIT | MFC_V10_BIT | MFC_V12_BIT | \
-					MFC_V13_BIT)
+					MFC_V13_BIT | MFC_V16_BIT)
 #define MFC_V6PLUS_BITS		(MFC_V6_BIT | MFC_V7_BIT | MFC_V8_BIT | \
-					MFC_V10_BIT | MFC_V12_BIT | MFC_V13_BIT)
+					MFC_V10_BIT | MFC_V12_BIT | MFC_V13_BIT | \
+					MFC_V16_BIT)
 #define MFC_V7PLUS_BITS		(MFC_V7_BIT | MFC_V8_BIT | MFC_V10_BIT | \
-					MFC_V12_BIT | MFC_V13_BIT)
+					MFC_V12_BIT | MFC_V13_BIT | MFC_V16_BIT)
 
-#define MFC_V10PLUS_BITS	(MFC_V10_BIT | MFC_V12_BIT | MFC_V13_BIT)
-#define MFC_V12PLUS_BITS	(MFC_V12_BIT | MFC_V13_BIT)
+#define MFC_V10PLUS_BITS	(MFC_V10_BIT | MFC_V12_BIT | MFC_V13_BIT | \
+					MFC_V16_BIT)
+#define MFC_V12PLUS_BITS	(MFC_V12_BIT | MFC_V13_BIT | MFC_V16_BIT)
 
 #endif /* S5P_MFC_COMMON_H_ */
