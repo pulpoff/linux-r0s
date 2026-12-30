@@ -299,7 +299,7 @@
 #define S2MPS25_LDO_ENABLE		GENMASK(7, 6)
 #define S2MPS25_LDO_ON			0xc0
 #define S2MPS25_LDO_VSEL		GENMASK(5, 0)
-#define S2MPS25_LDO_UV(v)		(1500000 + 12500 * ((v) & S2MPS25_LDO_VSEL))
+#define S2MPS25_LDO_UV(v)		((unsigned int)(1500000 + 12500 * ((v) & S2MPS25_LDO_VSEL)))
 #define MICBIAS_MIN_UV			1600000
 #define MICBIAS_MAX_UV			1900000
 
@@ -1280,6 +1280,20 @@ static void abox_acp_qch(struct abox *abox, bool disable)
  * changed). Only the playback chain, SIFS1, UAIF1's route and the capture
  * NSRC are written; another chain pointing at SIFS1 is cut.
  */
+/*
+ * As abox_update(), without a write when the register holds the value
+ * already: the path is set up again before every stream (with the
+ * firmware), and a capture stream must not rewrite the registers of a
+ * playback running beside it.
+ */
+static void abox_update_changed(struct abox *abox, u32 reg, u32 mask, u32 val)
+{
+	u32 old = abox_readl(abox, reg), now = (old & ~mask) | (val & mask);
+
+	if (now != old)
+		abox_writel(abox, reg, now);
+}
+
 static void abox_path_setup(struct abox *abox, bool diff)
 {
 	u32 regs[] = {
@@ -1301,10 +1315,10 @@ static void abox_path_setup(struct abox *abox, bool diff)
 	 * 7517) gives a 10 ms period or more, each RDMA at n * 512 as stock's
 	 * reg_default_evt1 (abox_soc_4.c:964-975).
 	 */
-	abox_writel(abox, ABOX_SPUS_SBANK_RDMA(rdma_idx),
-		    (SZ_512 << 16) | (rdma_idx * SZ_512));
-	abox_writel(abox, ABOX_SPUM_SBANK_NSRC(nsrc_idx),
-		    (SZ_512 << 16) | (nsrc_idx * SZ_512));
+	abox_update_changed(abox, ABOX_SPUS_SBANK_RDMA(rdma_idx), ~0,
+			    (SZ_512 << 16) | (rdma_idx * SZ_512));
+	abox_update_changed(abox, ABOX_SPUM_SBANK_NSRC(nsrc_idx), ~0,
+			    (SZ_512 << 16) | (nsrc_idx * SZ_512));
 
 	/*
 	 * RDMAn -> SPUS chain n (no ASRC, no tuning) -> SIFS1 (takes SPUS
@@ -1315,22 +1329,22 @@ static void abox_path_setup(struct abox *abox, bool diff)
 		u32 chain = (abox_readl(abox, reg) >> sh) & ABOX_FC_CHAIN;
 
 		if (i == rdma_idx)
-			abox_update(abox, reg, ABOX_FC_CHAIN << sh,
+			abox_update_changed(abox, reg, ABOX_FC_CHAIN << sh,
 				    FIELD_PREP(ABOX_FC_IN, 0) << sh |
 				    FIELD_PREP(ABOX_FC_OUT, ABOX_FC_OUT_SIFS1) << sh);
 		else if (FIELD_GET(ABOX_FC_OUT, chain) == ABOX_FC_OUT_SIFS1)
-			abox_update(abox, reg, ABOX_FC_OUT << sh, 0);
+			abox_update_changed(abox, reg, ABOX_FC_OUT << sh, 0);
 	}
-	abox_update(abox, ABOX_SPUS_SIFS_SEL(1),
+	abox_update_changed(abox, ABOX_SPUS_SIFS_SEL(1),
 		    ABOX_SIFS_SEL << ABOX_SIFS_SEL_SHIFT(1),
 		    rdma_idx << ABOX_SIFS_SEL_SHIFT(1));
-	abox_update(abox, ABOX_ROUTE_CTRL0, ABOX_ROUTE_UAIF_SPK(ABOX_UAIF_AMP),
+	abox_update_changed(abox, ABOX_ROUTE_CTRL0, ABOX_ROUTE_UAIF_SPK(ABOX_UAIF_AMP),
 		    ABOX_ROUTE_SIFS1 << (8 * ABOX_UAIF_AMP));
 
 	/* UAIF6 -> NSRCn -> SIFMn -> WDMAn, no ASRC */
-	abox_update(abox, ABOX_SPUM_CTRL_FC(nsrc_idx),
+	abox_update_changed(abox, ABOX_SPUM_CTRL_FC(nsrc_idx),
 		    0xffff << ABOX_FC_SHIFT(nsrc_idx), 0);
-	abox_update(abox, ABOX_ROUTE_CTRL_NSRC(nsrc_idx),
+	abox_update_changed(abox, ABOX_ROUTE_CTRL_NSRC(nsrc_idx),
 		    ABOX_ROUTE_NSRC(nsrc_idx),
 		    ABOX_ROUTE_NSRC_UAIF(ABOX_UAIF_MIC) << (8 * (nsrc_idx % 4)));
 
@@ -3072,7 +3086,7 @@ static int abox_slif_bias_on(struct abox *abox)
 	rret = ops->read_reg(s->acpm, S2MPS25_ACPM_CHAN, S2MPS25_TYPE_PM1,
 			     S2MPS25_LDO26M_CTRL, S2MPS25_SID, &rb);
 	dev_info(abox->dev, "W S2MPS25 PM1+d2 LDO26M_CTRL (vdd_ldo26, MICBIAS1-3) through ACPM: %02x -> update value %02x mask %02x: %d; read back %02x (%d), %u uV\n",
-		 v, S2MPS25_LDO_ON, S2MPS25_LDO_ENABLE, ret, rb, rret,
+		 v, S2MPS25_LDO_ON, (unsigned int)S2MPS25_LDO_ENABLE, ret, rb, rret,
 		 S2MPS25_LDO_UV(rb));
 	if (ret || rret || (rb & S2MPS25_LDO_ENABLE) != S2MPS25_LDO_ON ||
 	    (rb & S2MPS25_LDO_VSEL) != (v & S2MPS25_LDO_VSEL)) {
@@ -3102,7 +3116,8 @@ static void abox_slif_bias_off(struct abox *abox)
 	rret = ops->read_reg(s->acpm, S2MPS25_ACPM_CHAN, S2MPS25_TYPE_PM1,
 			     S2MPS25_LDO26M_CTRL, S2MPS25_SID, &rb);
 	dev_info(abox->dev, "W S2MPS25 PM1+d2 LDO26M_CTRL (vdd_ldo26, MICBIAS1-3) through ACPM: update value %02x mask %02x: %d; read back %02x (%d), %02x before the stream: %s\n",
-		 s->bias_old & S2MPS25_LDO_ENABLE, S2MPS25_LDO_ENABLE, ret, rb,
+		 (unsigned int)(s->bias_old & S2MPS25_LDO_ENABLE),
+		 (unsigned int)S2MPS25_LDO_ENABLE, ret, rb,
 		 rret, s->bias_old, !ret && !rret && rb == s->bias_old ?
 		 "as found" : "NOT AS FOUND");
 	s->bias_on = false;
