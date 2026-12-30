@@ -2667,6 +2667,11 @@ static void s5p_mfc_buf_queue(struct vb2_buffer *vb)
 	unsigned long flags;
 	struct s5p_mfc_buf *mfc_buf;
 
+	/* the SoC glue's codec clock follows the source frames (mfc_mutex held) */
+	if (vq->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
+	    dev->variant->soc_ops && dev->variant->soc_ops->src_queued)
+		dev->variant->soc_ops->src_queued(ctx, vb);
+
 	if (ctx->state == MFCINST_ERROR) {
 		vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
 		cleanup_ref_queue(ctx);

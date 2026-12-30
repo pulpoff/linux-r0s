@@ -40,9 +40,17 @@
  *    __sysmmu_disable() does (:170-183). Their fault interrupts are logged
  *    and cleared (async-fault: no stall, dt above).
  *
- * 3. The power domain: exynos2200-mfc-power.c, which holds MFC0 on while
- *    this module is loaded; every register access here is made with the
- *    domain read on (exynos2200_mfc_power_ready()).
+ * 3. The power domain: exynos2200-mfc-power.c, a generic PM domain the
+ *    codec's node names in power-domains. s5p-mfc's runtime PM holds it on
+ *    from the first open to the last close (s5p_mfc_pm.c), as stock's
+ *    mfc_core_pm_power_on/off() hold pd_mfc0 (mfc_core_pm.c); every
+ *    register access here is made with the domain read on
+ *    (exynos2200_mfc_power_ready()), and the interrupts are not served
+ *    while the device is runtime suspended.
+ *
+ * 4. MFC0's clock: stock's QoS steps (mfc_core_qos.c:880-976, the MFC-0
+ *    node's tables) choose a frequency from the load of the open
+ *    instances, which ACPM DVFS sets (e2200_qos_*, below).
  *
  * The codec itself is s5p-mfc's v12 host interface with the v16 changes in
  * the variant (s5p_mfc.c): stock's buffer sizes, the base in
@@ -57,6 +65,7 @@
 #include <linux/bitfield.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/firmware/samsung/exynos-acpm-protocol.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -65,13 +74,16 @@
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/sizes.h>
+#include <linux/workqueue.h>
 #include <linux/soc/samsung/exynos2200-mfc-power.h>
 #include <media/videobuf2-dma-contig.h>
 
 #include "s5p_mfc_common.h"
 #include "s5p_mfc_debug.h"
 #include "s5p_mfc_e2200.h"
+#include "s5p_mfc_opr.h"
 
 /* include/soc/samsung/exynos-hvc.h:34-36, exynos-s2mpu.h:20-21 */
 #define HVC_FID_VERIFY_SUBSYSTEM_FW	0xc6000110
@@ -174,6 +186,7 @@ struct e2200_mmu {
 	const struct e2200_mmu_desc *desc;
 	void __iomem *base;
 	bool no_block;
+	int irq;
 	unsigned int faults;
 	bool irq_off;
 	struct e2200 *e;
@@ -199,6 +212,13 @@ struct e2200 {
 	 * grant and the page tables kept, MFC0 left on by the power module).
 	 */
 	bool wedged;
+
+	/* MFC0's clock through ACPM DVFS (e2200_qos_*): kHz asked for, kHz set */
+	struct acpm_handle *acpm;
+	struct delayed_work dvfs_work;
+	u32 khz_want;
+	u32 khz_cur;
+	unsigned int dvfs_fails;
 };
 
 /* ---- the page table ---- */
@@ -423,6 +443,9 @@ static irqreturn_t e2200_mmu_irq(int irq, void *data)
 	struct e2200_mmu *m = data;
 	u32 st, va, info, bit, vm;
 
+	/* MFC0 powered off (runtime suspended): not its SysMMUs' interrupt */
+	if (pm_runtime_suspended(m->e->d))
+		return IRQ_NONE;
 	if (!e2200_ready(m->e)) {
 		dev_err(m->e->d, "%s fault interrupt with MFC0 not readable: interrupt disabled\n",
 			m->desc->name);
@@ -521,6 +544,8 @@ static void e2200_stop(struct e2200 *e)
 			dev_err(e->d, "stop: MFC access pending R %#x W %#x, BUS_STATUS %#x: MFC0 wedged, left as it is until reboot\n",
 				mfc_read(dev, MFC_RPEND), mfc_read(dev, MFC_WPEND), st);
 			e->wedged = true;
+			/* its power domain stays on: no runtime suspend from now on */
+			pm_runtime_get_noresume(e->d);
 		}
 		/* stock's mfc_core_risc_off(): RISC_ON 0 after the wait, done or not */
 		mfc_write(dev, 0x0, MFC_RISC_ON);
@@ -625,6 +650,292 @@ static int e2200_fw_region(struct e2200 *e)
 	return 0;
 }
 
+/* ---- MFC0's clock: ACPM DVFS with stock's QoS steps ---- */
+
+/*
+ * Stock (mfc_core_qos.c:535-735, 880-976): each open instance's load is
+ * its frame's macroblocks times its frame rate, weighted per codec; a
+ * decoder between HD and FHD counts as FHD. Raised by the time the driver
+ * and the firmware spend per frame (MFC_DRV_TIME plus the step's time_fw),
+ * the total chooses the highest step whose threshold it passes: of the
+ * decoder table while a decoder is open, else of the encoder table. The
+ * step's freq_mfc is asked of devfreq_mfc0 (PM QoS), which sets it through
+ * ACPM (dt:20906-20919, dfs_id 0xb040012). Here the same choice is asked of
+ * ACPM directly, on the DVFS channel the GPU driver uses (exynos2200-g3d.c
+ * G3D_ACPM_DVFS_CHAN), rounded up to one of MFC0's levels (dt:29629
+ * mfc_freqs, as devfreq rounds a QoS request up to an OPP), and set only
+ * between frames, with s5p-mfc's hardware lock and mutex held. The INT
+ * and MIF floors and the BTS scenario of the steps are not asked: MIF is
+ * the GPU driver's to set through ACPM, and two writers of one ACPM domain
+ * would undo each other. A frame rate comes from the source buffers'
+ * timestamps; until there is one, stock's DEC/ENC_DEFAULT_FPS (240).
+ */
+#define MFC0_ACPM_DVFS_CHAN		0	/* exynos2200-g3d.c G3D_ACPM_DVFS_CHAN */
+#define MFC0_ACPM_DVFS_ID		18	/* dfs_id 0xb040012, dt:20912 */
+#define MFC_DRV_TIME_US			500	/* mfc_core_qos.h:22 */
+#define MFC_DEFAULT_FPS			240	/* base/mfc_qos.h:20-21 */
+#define MFC_FPS_WINDOW			16
+#define MFC0_MAX_MB			5093269	/* MFC-0 max_mb, dt:29966 */
+#define MFC_HD_RES_MB			(80 * 45)	/* base/mfc_common.h:249 */
+#define MFC_FHD_RES_MB			(120 * 68)	/* base/mfc_common.h:244 */
+/* dt:29634,29642,29646,29670 (qos_weight_*, in percent) */
+#define QOS_WEIGHT_H264_HEVC		100
+#define QOS_WEIGHT_VP8_VP9		100
+#define QOS_WEIGHT_OTHER		25
+#define QOS_WEIGHT_3PLANE		80
+
+struct e2200_qos {
+	u32 thrd_mb;
+	u32 time_fw;	/* us */
+	u32 khz;
+};
+
+/* MFC-0's mfc_default_qos_table, mfc_d_qos_variant_0..9 (dt:30042-30124) */
+static const struct e2200_qos qos_dec[] = {
+	{       0, 1238, 133000 }, {  546599, 842, 267000 }, { 1167159, 667, 332000 },
+	{ 1859381,  578, 332000 }, { 2078433, 483, 468000 }, { 2563082, 362, 534000 },
+	{ 3173773,  306, 663000 }, { 3716529, 267, 745000 }, { 4282126, 235, 745000 },
+	{ 4856842,  175, 800000 },
+};
+
+/* MFC-0's mfc_encoder_qos_table, mfc_e_qos_variant_0..6 (dt:29968-30032) */
+static const struct e2200_qos qos_enc[] = {
+	{       0, 1238, 133000 }, {  546599, 842, 267000 }, { 1167159, 667, 332000 },
+	{ 1859381,  578, 332000 }, { 2078433, 471, 534000 }, { 2553457, 359, 468000 },
+	{ 3175870,  287, 663000 },
+};
+
+/* MFC0's levels, dt:29629 mfc_freqs */
+static const u32 mfc0_levels_khz[] = {
+	133000, 267000, 332000, 400000, 534000, 663000, 800000,
+};
+
+static bool dvfs = true;
+module_param(dvfs, bool, 0444);
+MODULE_PARM_DESC(dvfs, "set MFC0's clock with stock's QoS steps through ACPM (0: leave it as it is)");
+static unsigned int dvfs_max_khz = 534000;
+module_param(dvfs_max_khz, uint, 0444);
+MODULE_PARM_DESC(dvfs_max_khz, "the highest MFC0 clock asked for, kHz (stock: 800000)");
+
+/* weighted macroblocks per second of one instance (mfc_core_qos.c:535-735) */
+static u64 e2200_ctx_load(struct s5p_mfc_ctx *ctx, unsigned int *fps)
+{
+	u64 mb, weight = 1000;
+
+	if (ctx->img_width <= 0 || ctx->img_height <= 0)
+		return 0;	/* a decoder before its header */
+	mb = (u64)DIV_ROUND_UP(ctx->img_width, 16) * DIV_ROUND_UP(ctx->img_height, 16);
+	if (ctx->type == MFCINST_DECODER && mb > MFC_HD_RES_MB && mb < MFC_FHD_RES_MB)
+		mb = MFC_FHD_RES_MB;
+	*fps = ctx->soc_fps ?: MFC_DEFAULT_FPS;
+
+	switch (ctx->codec_mode) {
+	case S5P_MFC_CODEC_H264_DEC:
+	case S5P_MFC_CODEC_H264_MVC_DEC:
+	case S5P_MFC_CODEC_HEVC_DEC:
+	case S5P_MFC_CODEC_H264_ENC:
+	case S5P_MFC_CODEC_H264_MVC_ENC:
+	case S5P_MFC_CODEC_HEVC_ENC:
+		weight = weight * 100 / QOS_WEIGHT_H264_HEVC;
+		break;
+	case S5P_MFC_CODEC_VP8_DEC:
+	case S5P_MFC_CODEC_VP9_DEC:
+	case S5P_MFC_CODEC_VP8_ENC:
+		weight = weight * 100 / QOS_WEIGHT_VP8_VP9;
+		break;
+	default:
+		weight = weight * 100 / QOS_WEIGHT_OTHER;
+		break;
+	}
+	if (ctx->dst_fmt && ctx->dst_fmt->num_planes == 3)
+		weight = weight * 100 / QOS_WEIGHT_3PLANE;
+	return mb * *fps * weight / 1000;
+}
+
+/* the step and its MFC0 level (mfc_core_qos.c:880-976), under mfc_mutex */
+static u32 e2200_qos_khz(struct s5p_mfc_dev *dev, u64 *load, int *step, bool *dec)
+{
+	const struct e2200_qos *t;
+	u64 hw_mb = 0, total_mb = 0, fps_sum = 0, sw;
+	unsigned int fps, khz, i;
+	int n;
+	bool any = false;
+
+	*dec = false;
+	for (i = 0; i < MFC_NUM_CONTEXTS; i++) {
+		struct s5p_mfc_ctx *ctx = dev->ctx[i];
+		u64 l;
+
+		if (!ctx)
+			continue;
+		l = e2200_ctx_load(ctx, &fps);
+		if (!l)
+			continue;
+		any = true;
+		*dec |= ctx->type == MFCINST_DECODER;
+		hw_mb += l;
+		fps_sum += fps;
+	}
+	*load = 0;
+	*step = -1;
+	if (!any)
+		return mfc0_levels_khz[0];
+	t = *dec ? qos_dec : qos_enc;
+	n = *dec ? ARRAY_SIZE(qos_dec) : ARRAY_SIZE(qos_enc);
+	for (*step = n - 1; *step >= 0; (*step)--) {
+		sw = MFC_DRV_TIME_US + t[*step].time_fw;
+		if (fps_sum * sw >= USEC_PER_SEC)
+			total_mb = MFC0_MAX_MB;
+		else
+			total_mb = div64_u64(USEC_PER_SEC * hw_mb, USEC_PER_SEC - fps_sum * sw);
+		if (total_mb > t[*step].thrd_mb || total_mb == 0 || *step == 0)
+			break;
+	}
+	*load = total_mb;
+	khz = t[*step].khz;
+	for (i = 0; i < ARRAY_SIZE(mfc0_levels_khz) - 1; i++)
+		if (mfc0_levels_khz[i] >= khz)
+			break;
+	khz = mfc0_levels_khz[i];
+	/* the cap, rounded down to a level */
+	while (khz > dvfs_max_khz && i > 0)
+		khz = mfc0_levels_khz[--i];
+	return khz;
+}
+
+static void e2200_qos_update(struct s5p_mfc_dev *dev)
+{
+	struct e2200 *e = dev->soc_priv;
+	u64 load;
+	int step;
+	bool dec;
+	u32 khz;
+
+	if (!e || !e->acpm)
+		return;
+	khz = e2200_qos_khz(dev, &load, &step, &dec);
+	if (khz == READ_ONCE(e->khz_want))
+		return;
+	dev_info(e->d, "MFC0 clock: %u kHz asked (load %llu MB/s, %s step %d)\n",
+		 khz, load, step < 0 ? "no instance:" : dec ? "decoder" : "encoder", step);
+	WRITE_ONCE(e->khz_want, khz);
+	mod_delayed_work(system_freezable_wq, &e->dvfs_work, 0);
+}
+
+/* between frames and commands, and not during an open or a close */
+static void e2200_dvfs_work(struct work_struct *w)
+{
+	struct e2200 *e = container_of(to_delayed_work(w), struct e2200, dvfs_work);
+	struct s5p_mfc_dev *dev = e->dev;
+	u32 khz = READ_ONCE(e->khz_want);
+	int ret;
+
+	if (!e->acpm || khz == e->khz_cur)
+		return;
+	if (!mutex_trylock(&dev->mfc_mutex))
+		goto later;
+	if (test_and_set_bit(0, &dev->hw_lock)) {
+		mutex_unlock(&dev->mfc_mutex);
+		goto later;
+	}
+	ret = e->acpm->ops->dvfs.set_rate(e->acpm, MFC0_ACPM_DVFS_CHAN,
+					  MFC0_ACPM_DVFS_ID, khz * 1000UL);
+	clear_bit(0, &dev->hw_lock);
+	if (ret) {
+		dev_err(e->d, "ACPM DVFS %u:%u set %u kHz: %d\n", MFC0_ACPM_DVFS_CHAN,
+			MFC0_ACPM_DVFS_ID, khz, ret);
+		if (++e->dvfs_fails >= 3) {
+			dev_err(e->d, "MFC0 clock left at %u kHz: no more DVFS in this boot\n",
+				e->khz_cur);
+			e->acpm = NULL;
+		}
+	} else {
+		dev_info(e->d, "MFC0 clock: %u -> %u kHz\n", e->khz_cur, khz);
+		e->khz_cur = khz;
+	}
+	mutex_unlock(&dev->mfc_mutex);
+	/* a frame held off while the lock was taken here */
+	s5p_mfc_hw_call(dev->mfc_ops, try_run, dev);
+	return;
+later:
+	queue_delayed_work(system_freezable_wq, &e->dvfs_work, msecs_to_jiffies(1));
+}
+
+/* the frame rate from MFC_FPS_WINDOW source timestamps (decode order is fine: their span) */
+static void e2200_src_queued(struct s5p_mfc_ctx *ctx, struct vb2_buffer *vb)
+{
+	u64 ts = vb->timestamp;
+
+	if (ts) {
+		if (!ctx->soc_ts_n) {
+			ctx->soc_ts_min = ts;
+			ctx->soc_ts_max = ts;
+		}
+		ctx->soc_ts_min = min(ctx->soc_ts_min, ts);
+		ctx->soc_ts_max = max(ctx->soc_ts_max, ts);
+		if (++ctx->soc_ts_n >= MFC_FPS_WINDOW) {
+			u64 span = ctx->soc_ts_max - ctx->soc_ts_min;
+
+			if (span)
+				ctx->soc_fps = clamp_t(u64,
+					div64_u64((MFC_FPS_WINDOW - 1) * NSEC_PER_SEC + span / 2, span),
+					1, MFC_DEFAULT_FPS);
+			ctx->soc_ts_n = 0;
+		}
+	}
+	e2200_qos_update(ctx->dev);
+}
+
+static void e2200_ctx_gone(struct s5p_mfc_dev *dev)
+{
+	e2200_qos_update(dev);
+}
+
+static bool e2200_busy(struct s5p_mfc_dev *dev)
+{
+	struct e2200 *e = dev->soc_priv;
+
+	return e && e->wedged;
+}
+
+static void e2200_dvfs_init(struct e2200 *e)
+{
+	struct device_node *np;
+	unsigned long hz;
+
+	INIT_DELAYED_WORK(&e->dvfs_work, e2200_dvfs_work);
+	np = of_find_compatible_node(NULL, NULL, "samsung,exynos2200-acpm-ipc");
+	e->acpm = np ? devm_acpm_get_by_node(e->d, np) : NULL;
+	of_node_put(np);
+	if (IS_ERR_OR_NULL(e->acpm)) {
+		dev_warn(e->d, "no ACPM (%d): MFC0's clock stays as the bootloader left it\n",
+			 PTR_ERR_OR_ZERO(e->acpm));
+		e->acpm = NULL;
+		return;
+	}
+	hz = e->acpm->ops->dvfs.get_rate(e->acpm, MFC0_ACPM_DVFS_CHAN, MFC0_ACPM_DVFS_ID);
+	e->khz_cur = hz / 1000;
+	e->khz_want = e->khz_cur;
+	dev_info(e->d, "MFC0 clock: ACPM DVFS %u:%u reads %lu kHz; %s\n",
+		 MFC0_ACPM_DVFS_CHAN, MFC0_ACPM_DVFS_ID, hz / 1000,
+		 dvfs ? "stock's QoS steps from here on" : "dvfs=0: left as it is");
+	if (!dvfs)
+		e->acpm = NULL;
+}
+
+static void e2200_dvfs_exit(struct e2200 *e)
+{
+	struct acpm_handle *acpm = e->acpm;
+
+	e->acpm = NULL;
+	cancel_delayed_work_sync(&e->dvfs_work);
+	/* no instance is open: MFC0's lowest level, as stock's QoS removal leaves it */
+	if (acpm && e->khz_cur != mfc0_levels_khz[0] &&
+	    !acpm->ops->dvfs.set_rate(acpm, MFC0_ACPM_DVFS_CHAN, MFC0_ACPM_DVFS_ID,
+				      mfc0_levels_khz[0] * 1000UL))
+		dev_info(e->d, "MFC0 clock: %u -> %u kHz\n", e->khz_cur, mfc0_levels_khz[0]);
+}
+
 static void e2200_free(struct e2200 *e)
 {
 	if (e->lv1)
@@ -700,6 +1011,7 @@ static int e2200_probe(struct s5p_mfc_dev *dev)
 						&e->mmu[i]);
 		if (ret)
 			goto err;
+		e->mmu[i].irq = irq;
 	}
 
 	/* s5p-mfc's single memory bank: the firmware at the bottom of MFC0's IOVA */
@@ -710,6 +1022,7 @@ static int e2200_probe(struct s5p_mfc_dev *dev)
 	dev->fw_buf.size = FW_MEM_SIZE;
 	dev->mem_virt = NULL;
 	vb2_dma_contig_set_max_seg_size(e->d, DMA_BIT_MASK(32));
+	e2200_dvfs_init(e);
 	dev_info(e->d, "MFC0 ready: firmware at IOVA %#x, buffers below 4 GiB at their own address\n",
 		 MFC_IOVA_START_EXYNOS);
 	return 0;
@@ -721,9 +1034,19 @@ err:
 static void e2200_remove(struct s5p_mfc_dev *dev)
 {
 	struct e2200 *e = dev->soc_priv;
+	unsigned int i;
 
 	if (!e)
 		return;
+	/*
+	 * No interrupt served from here on: the domain is detached and may
+	 * go off before devres frees the handlers.
+	 */
+	disable_irq(dev->irq);
+	for (i = 0; i < ARRAY_SIZE(e->mmu); i++)
+		if (e->mmu[i].irq > 0 && !e->mmu[i].irq_off)
+			disable_irq(e->mmu[i].irq);
+	e2200_dvfs_exit(e);
 	if (!e->wedged && (e->granted || e->mmu_on))
 		e2200_stop(e);
 	if (e->wedged) {
@@ -741,4 +1064,7 @@ const struct s5p_mfc_soc_ops s5p_mfc_e2200_ops = {
 	.remove = e2200_remove,
 	.load_firmware = e2200_load_firmware,
 	.deinit_hw = e2200_deinit_hw,
+	.src_queued = e2200_src_queued,
+	.ctx_gone = e2200_ctx_gone,
+	.busy = e2200_busy,
 };

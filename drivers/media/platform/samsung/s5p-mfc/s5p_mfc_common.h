@@ -266,13 +266,22 @@ struct s5p_mfc_variant {
  * (s5p_mfc_e2200.c). probe replaces the DMA memory setup and remove its
  * teardown; load_firmware puts the firmware in place before init_hw;
  * deinit_hw stops the codec in place of the reset of s5p_mfc_deinit_hw().
+ * The optional rest: src_queued sees each source buffer queued and
+ * ctx_gone each instance closed (the codec clock's load), both under
+ * mfc_mutex; busy refuses system sleep.
  */
 struct s5p_mfc_dev;
+struct s5p_mfc_ctx;
+struct vb2_buffer;
+
 struct s5p_mfc_soc_ops {
 	int (*probe)(struct s5p_mfc_dev *dev);
 	void (*remove)(struct s5p_mfc_dev *dev);
 	int (*load_firmware)(struct s5p_mfc_dev *dev);
 	void (*deinit_hw)(struct s5p_mfc_dev *dev);
+	void (*src_queued)(struct s5p_mfc_ctx *ctx, struct vb2_buffer *vb);
+	void (*ctx_gone)(struct s5p_mfc_dev *dev);
+	bool (*busy)(struct s5p_mfc_dev *dev);
 };
 
 /**
@@ -770,6 +779,12 @@ struct s5p_mfc_ctx {
 	int is_10bit;
 	int is_422;
 	int stride[VB2_MAX_PLANE_COUNT];
+
+	/* the SoC glue's frame rate, from the source buffers' timestamps */
+	u64 soc_ts_min;
+	u64 soc_ts_max;
+	unsigned int soc_ts_n;
+	unsigned int soc_fps;
 };
 
 /*

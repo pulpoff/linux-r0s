@@ -12,6 +12,7 @@
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/videodev2.h>
@@ -660,6 +661,12 @@ static irqreturn_t s5p_mfc_irq(int irq, void *priv)
 	unsigned int err;
 
 	mfc_debug_enter();
+	/*
+	 * A SoC variant's codec is powered only while its device is runtime
+	 * active (its power domain): no register read with it off.
+	 */
+	if (dev->variant->soc_ops && pm_runtime_suspended(&dev->plat_dev->dev))
+		return IRQ_NONE;
 	/* Reset the timeout watchdog */
 	atomic_set(&dev->watchdog_cnt, 0);
 	spin_lock(&dev->irqlock);
@@ -1024,8 +1031,11 @@ static int s5p_mfc_release(struct file *file)
 			s5p_mfc_clock_off(dev);
 		}
 	}
-	if (dev)
+	if (dev) {
 		dev->ctx[ctx->num] = NULL;
+		if (dev->variant->soc_ops && dev->variant->soc_ops->ctx_gone)
+			dev->variant->soc_ops->ctx_gone(dev);
+	}
 	s5p_mfc_dec_ctrls_delete(ctx);
 	v4l2_fh_del(&ctx->fh, file);
 	/* vdev is gone if dev is null */
@@ -1541,12 +1551,20 @@ static int s5p_mfc_suspend(struct device *dev)
 	struct s5p_mfc_dev *m_dev = dev_get_drvdata(dev);
 	int ret;
 
+	/* a SoC variant's glue may hold its codec on (wedged): no sleep then */
+	if (m_dev->variant->soc_ops && m_dev->variant->soc_ops->busy &&
+	    m_dev->variant->soc_ops->busy(m_dev)) {
+		mfc_err("codec held on by its SoC glue: system sleep refused\n");
+		return -EBUSY;
+	}
+
 	if (m_dev->num_inst == 0)
 		return 0;
 
 	/*
 	 * A SoC variant's firmware, SysMMU and secure-world grant would all
 	 * have to be set up again after a sleep: not done, sleep refused.
+	 * With no instance open its power domain is off and sleep goes on.
 	 */
 	if (m_dev->variant->soc_ops) {
 		mfc_err("%d instance(s) open: system sleep refused\n", m_dev->num_inst);
