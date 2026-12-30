@@ -62,14 +62,24 @@
 // before it lets the domain go. If not, MFC0 is left on, before the DTZPC
 // save, and nothing of the off sequence is done.
 //
-// The domain is powered on at probe and off at remove, and only if it was
-// off at probe: a domain found on is not touched at all (its TrustZone and
-// clock setup are not known). While the domain is held on, system sleep is
-// refused: nothing here restores the domain's TrustZone, clock, SysMMU or
-// firmware state after a sleep. Each write is logged with the value before,
-// the value written and the read-back. CMU_MFC0 and SYSREG_MFC0 are touched
-// only while CMU_TOP's MFC0 gates read not held off (read only), as reading
-// or writing a block without its bus clock freezes the SoC.
+// The domain is a generic PM domain, as stock's pd_mfc0 is one
+// (exynos-pd.c:337-342, pm_genpd_init() with the state read at probe): the
+// codec's node names it in power-domains, and the codec's runtime PM
+// (s5p_mfc_pm.c, a reference from the first open to the last close)
+// switches it, so MFC0 is off whenever no codec instance is open. genpd
+// also powers it on at its consumer's attach and in every system resume,
+// and off again once nothing uses it (drivers/pmdomain/core.c), as it
+// does for stock. It is registered only if MFC0 reads off at probe: a
+// domain found on is not touched at all (its TrustZone and clock setup are
+// not known). Every power-on is a first power-on (cmu_init); stock's later
+// ones restore what its save sequence read instead (pmucal_local.c:76-91),
+// the same registers cmu_init writes plus the Q-channel controls, which
+// nothing here changes. A power-off is refused while MFC0 is not idle, and
+// then system sleep is refused too. The first power-ons of a boot log every
+// write with the value before, the value written and the read-back (all of
+// them with verbose=1). CMU_MFC0 and SYSREG_MFC0 are touched only while
+// CMU_TOP's MFC0 gates read not held off (read only), as reading or writing
+// a block without its bus clock freezes the SoC.
 
 #include <linux/arm-smccc.h>
 #include <linux/bits.h>
@@ -79,7 +89,9 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_domain.h>
 #include <linux/regmap.h>
+#include <linux/slab.h>
 #include <linux/soc/samsung/exynos2200-mfc-power.h>
 
 /* PMU (samsung,pmu-syscon): mfc0_on/mfc0_off/mfc0_status, F:1842-1843,1947,1952-1953 */
@@ -160,6 +172,7 @@ static const struct mfc_pd_write mfc0_off_cmu[] = {
 };
 
 struct mfc_power {
+	struct generic_pm_domain pd;
 	struct device *dev;
 	struct regmap *pmu;
 	void __iomem *blk[2];
@@ -167,15 +180,32 @@ struct mfc_power {
 	void __iomem *mfc;		/* read only */
 	u32 tzpc;
 	u64 s2mpu_bitmap;
-	bool owned;		/* powered on here: powered off at remove */
+	bool on;		/* powered on here, not yet off */
+	bool off_refused;	/* a power-off found MFC0 busy: it stays on, no sleep */
+	unsigned int ons;	/* power-ons in this boot */
 };
+
+/* the first power-ons of a boot log each step; later ones a line each way */
+#define MFC_VERBOSE_ONS			3
+static bool verbose;
+module_param(verbose, bool, 0644);
+MODULE_PARM_DESC(verbose, "log every write of every power-on and power-off");
+
+#define mp_info(mp, fmt, ...)							\
+	do {									\
+		if (verbose || (mp)->ons < MFC_VERBOSE_ONS)			\
+			dev_info((mp)->dev, fmt, ##__VA_ARGS__);		\
+		else								\
+			dev_dbg((mp)->dev, fmt, ##__VA_ARGS__);			\
+	} while (0)
 
 static const char * const blk_name[] = { "CMU_MFC0", "SYSREG_MFC0" };
 
 /*
  * The probed instance, for exynos2200_mfc_power_ready(). Set once the
- * domain is on and cleared before it is switched off; the codec driver
- * links against this module, so it cannot be removed under it.
+ * domain is registered and cleared at remove; the codec driver links
+ * against this module, and its device holds a module reference while it is
+ * attached to the domain, so the module cannot be removed under either.
  */
 static struct mfc_power *mfc_power_inst;
 
@@ -225,7 +255,7 @@ static void mfc_pd_write(struct mfc_power *mp, const struct mfc_pd_write *w)
 	else
 		val = (old & ~w->mask) | (w->val & w->mask);
 	writel(val, r);
-	dev_info(mp->dev, "W %s+%04x %s: %08x -> %08x, read back %08x\n",
+	mp_info(mp, "W %s+%04x %s: %08x -> %08x, read back %08x\n",
 		 blk_name[w->blk], w->off, w->name, old, val, readl(r));
 }
 
@@ -236,7 +266,7 @@ static int mfc_pmu_update(struct mfc_power *mp, u32 off, u32 mask, u32 val,
 	int ret;
 
 	ret = regmap_update_bits(mp->pmu, off, mask, val);
-	dev_info(mp->dev, "W PMU+%04x %s: %08x -> mask %08x val %08x, read back %08x\n",
+	mp_info(mp, "W PMU+%04x %s: %08x -> mask %08x val %08x, read back %08x\n",
 		 off, name, old, mask, val, pmu_rd(mp, off));
 	return ret;
 }
@@ -250,7 +280,7 @@ static int mfc_wait_status(struct mfc_power *mp, bool on)
 	ret = regmap_read_poll_timeout(mp->pmu, PMU_MFC0_STATUS, st,
 				       !!(st & PMU_PD_ON) == on, 10,
 				       MFC0_STATUS_WAIT_US);
-	dev_info(mp->dev, "R PMU+%04x MFC0_STATUS = %08x (%s, wanted %s)\n",
+	mp_info(mp, "R PMU+%04x MFC0_STATUS = %08x (%s, wanted %s)\n",
 		 PMU_MFC0_STATUS, st, ret ? "timed out" : "ok", on ? "on" : "off");
 	return ret;
 }
@@ -263,7 +293,12 @@ static int mfc_tzpc(struct mfc_power *mp, unsigned long mode,
 
 	arm_smccc_smc(SMC_CMD_PREPARE_PD_ONOFF, mode, mp->tzpc,
 		      RUNTIME_PM_TZPC_GROUP, 0, 0, 0, 0, &res);
-	dev_info(mp->dev, "SMC %#x(%lu, %#x, %d): a0 %#lx a1 %#lx\n",
+	if (res.a0)
+		dev_err(mp->dev, "SMC %#x(%lu, %#x, %d): a0 %#lx a1 %#lx\n",
+			SMC_CMD_PREPARE_PD_ONOFF, mode, mp->tzpc,
+			RUNTIME_PM_TZPC_GROUP, res.a0, res.a1);
+	else
+		mp_info(mp, "SMC %#x(%lu, %#x, %d): a0 %#lx a1 %#lx\n",
 		 SMC_CMD_PREPARE_PD_ONOFF, mode, mp->tzpc,
 		 RUNTIME_PM_TZPC_GROUP, res.a0, res.a1);
 	*s2mpu_pd = res.a1;
@@ -278,14 +313,18 @@ static int mfc_s2mpu(struct mfc_power *mp, unsigned long mode,
 	struct arm_smccc_res res;
 
 	if (pd >= 64 || !(mp->s2mpu_bitmap & BIT_ULL(pd))) {
-		dev_info(mp->dev, "S2MPU: PD %u not in EL2's bitmap %#llx: no HVC (as stock)\n",
+		mp_info(mp, "S2MPU: PD %u not in EL2's bitmap %#llx: no HVC (as stock)\n",
 			 pd, mp->s2mpu_bitmap);
 		return 0;
 	}
 	arm_smccc_hvc(HVC_FID_BACKUP_RESTORE_S2MPU, mode, pd, 0, 0, 0, 0, 0,
 		      &res);
-	dev_info(mp->dev, "HVC %#x(%lu, %u): a0 %#lx\n",
-		 HVC_FID_BACKUP_RESTORE_S2MPU, mode, pd, res.a0);
+	if (res.a0)
+		dev_err(mp->dev, "HVC %#x(%lu, %u): a0 %#lx\n",
+			HVC_FID_BACKUP_RESTORE_S2MPU, mode, pd, res.a0);
+	else
+		mp_info(mp, "HVC %#x(%lu, %u): a0 %#lx\n",
+			HVC_FID_BACKUP_RESTORE_S2MPU, mode, pd, res.a0);
 	return res.a0 ? -EIO : 0;
 }
 
@@ -294,7 +333,7 @@ static void mfc_snapshot(struct mfc_power *mp, const char *when)
 {
 	if (!mfc_blk_ok(mp))
 		return;
-	dev_info(mp->dev, "%s: MFC0 RISC_ON %08x BUS_STATUS %08x RPEND %08x WPEND %08x MFC_OFF %08x MFC_STATE %08x FW_STATUS %08x VERSION %08x\n",
+	mp_info(mp, "%s: MFC0 RISC_ON %08x BUS_STATUS %08x RPEND %08x WPEND %08x MFC_OFF %08x MFC_STATE %08x FW_STATUS %08x VERSION %08x\n",
 		 when, readl(mp->mfc + MFC_RISC_ON), readl(mp->mfc + MFC_BUS_STATUS),
 		 readl(mp->mfc + MFC_RPEND), readl(mp->mfc + MFC_WPEND),
 		 readl(mp->mfc + MFC_OFF), readl(mp->mfc + MFC_STATE),
@@ -318,7 +357,12 @@ static int mfc_idle(struct mfc_power *mp)
 		return -EIO;
 	ret = read_poll_timeout(mfc_busy, busy, !busy, 100, MFC_IDLE_WAIT_US,
 				false, mp);
-	mfc_snapshot(mp, ret ? "not idle" : "idle");
+	if (ret)
+		dev_err(mp->dev, "not idle: MFC0 RISC_ON %08x BUS_STATUS %08x RPEND %08x WPEND %08x\n",
+			readl(mp->mfc + MFC_RISC_ON), readl(mp->mfc + MFC_BUS_STATUS),
+			readl(mp->mfc + MFC_RPEND), readl(mp->mfc + MFC_WPEND));
+	else
+		mfc_snapshot(mp, "idle");
 	return ret ? -EBUSY : 0;
 }
 
@@ -356,7 +400,7 @@ static int mfc_power_off(struct mfc_power *mp, bool mfc_used)
 	if (ret)
 		dev_err(mp->dev, "MFC0 did not power off\n");
 	else
-		dev_info(mp->dev, "MFC0 powered off\n");
+		dev_info(mp->dev, "MFC0 powered off (power-on %u)\n", mp->ons);
 	return ret;
 }
 
@@ -414,10 +458,11 @@ fail:
 }
 
 /**
- * exynos2200_mfc_power_ready() - MFC0 held on by this driver, its registers
- * safe to access: the PMU reads it on and CMU_TOP's MFC0 gates are not held
- * off (all read only). The caller links against this module, so the module
- * stays loaded, and the domain on, while the caller is loaded.
+ * exynos2200_mfc_power_ready() - MFC0 powered on by this driver, its
+ * registers safe to access: the domain is on (switched by the codec's
+ * runtime PM), the PMU reads it on and CMU_TOP's MFC0 gates are not held
+ * off (all read only). For the codec driver, between a runtime resume and
+ * the matching suspend.
  *
  * Return: 0, or -ENODEV / -EIO with the reason logged.
  */
@@ -425,7 +470,7 @@ int exynos2200_mfc_power_ready(void)
 {
 	struct mfc_power *mp = READ_ONCE(mfc_power_inst);
 
-	if (!mp || !mp->owned) {
+	if (!mp || !READ_ONCE(mp->on)) {
 		pr_err("exynos2200-mfc-power: MFC0 not powered on by this driver\n");
 		return -ENODEV;
 	}
@@ -433,49 +478,130 @@ int exynos2200_mfc_power_ready(void)
 }
 EXPORT_SYMBOL_GPL(exynos2200_mfc_power_ready);
 
+/* genpd's power_on (exynos-pd.c:174-212): the whole stock sequence */
+static int mfc_pd_on(struct generic_pm_domain *pd)
+{
+	struct mfc_power *mp = container_of(pd, struct mfc_power, pd);
+	int ret;
+
+	if (READ_ONCE(mp->on))
+		return 0;
+	if (mfc_bus_clock_off(mp))
+		return -EIO;
+	ret = mfc_power_on(mp);
+	if (ret)
+		return ret;
+	mp->ons++;
+	mp->off_refused = false;
+	WRITE_ONCE(mp->on, true);
+	dev_info(mp->dev, "MFC0 on (power-on %u)\n", mp->ons);
+	return 0;
+}
+
+/* genpd's power_off (exynos-pd.c:214-252): refused, MFC0 left on, while it is busy */
+static int mfc_pd_off(struct generic_pm_domain *pd)
+{
+	struct mfc_power *mp = container_of(pd, struct mfc_power, pd);
+	int ret;
+
+	if (!READ_ONCE(mp->on))
+		return 0;
+	WRITE_ONCE(mp->on, false);
+	ret = mfc_power_off(mp, true);
+	if (ret) {
+		/* not idle or the DTZPC/S2MPU save failed: nothing of the off sequence done */
+		WRITE_ONCE(mp->on, true);
+		mp->off_refused = true;
+		dev_err(mp->dev, "MFC0 left on (%d): system sleep refused until it powers off\n",
+			ret);
+	}
+	return ret;
+}
+
+/* the codec's device holds this module while it is attached to the domain */
+static int mfc_pd_attach(struct generic_pm_domain *pd, struct device *dev)
+{
+	if (!try_module_get(THIS_MODULE))
+		return -ENODEV;
+	dev_info(dev, "attached to MFC0's power domain\n");
+	return 0;
+}
+
+static void mfc_pd_detach(struct generic_pm_domain *pd, struct device *dev)
+{
+	module_put(THIS_MODULE);
+}
+
+static void mfc_power_free(struct mfc_power *mp)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(mp->blk); i++)
+		if (mp->blk[i])
+			iounmap(mp->blk[i]);
+	if (mp->top)
+		iounmap(mp->top);
+	if (mp->mfc)
+		iounmap(mp->mfc);
+	kfree(mp);
+}
+
+/*
+ * Not devm: the domain's callbacks use all of it for as long as genpd
+ * holds the domain, which a failed pm_genpd_remove() leaves until reboot.
+ */
+static void __iomem *mfc_map(struct platform_device *pdev, const char *name,
+			     resource_size_t min)
+{
+	struct resource *r = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
+
+	if (!r || resource_size(r) < min) {
+		dev_err(&pdev->dev, "no %s (0x%llx bytes)\n", name, (u64)min);
+		return NULL;
+	}
+	return ioremap(r->start, resource_size(r));
+}
+
 static int mfc_power_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct arm_smccc_res res;
 	struct mfc_power *mp;
-	struct resource *r;
 	static const char * const names[] = { "cmu", "sysreg" };
 	u32 st, st1;
 	int i, ret;
 
-	mp = devm_kzalloc(dev, sizeof(*mp), GFP_KERNEL);
+	mp = kzalloc(sizeof(*mp), GFP_KERNEL);
 	if (!mp)
 		return -ENOMEM;
 	mp->dev = dev;
 
 	mp->pmu = syscon_regmap_lookup_by_phandle(dev->of_node, "samsung,pmu-syscon");
-	if (IS_ERR(mp->pmu))
-		return dev_err_probe(dev, PTR_ERR(mp->pmu), "no PMU\n");
-	if (of_property_read_u32(dev->of_node, "samsung,tzpc-addr", &mp->tzpc))
-		return dev_err_probe(dev, -EINVAL, "no samsung,tzpc-addr\n");
+	if (IS_ERR(mp->pmu)) {
+		ret = dev_err_probe(dev, PTR_ERR(mp->pmu), "no PMU\n");
+		goto err;
+	}
+	ret = -EINVAL;
+	if (of_property_read_u32(dev->of_node, "samsung,tzpc-addr", &mp->tzpc)) {
+		dev_err(dev, "no samsung,tzpc-addr\n");
+		goto err;
+	}
 	/* stock's need_smc of pd_mfc0, dt:3963 */
-	if (mp->tzpc != 0x18610204)
-		return dev_err_probe(dev, -EINVAL, "samsung,tzpc-addr %#x is not stock's 0x18610204\n",
-				     mp->tzpc);
+	if (mp->tzpc != 0x18610204) {
+		dev_err(dev, "samsung,tzpc-addr %#x is not stock's 0x18610204\n", mp->tzpc);
+		goto err;
+	}
+	ret = -ENOMEM;
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
-		r = platform_get_resource_byname(pdev, IORESOURCE_MEM, names[i]);
-		if (!r)
-			return dev_err_probe(dev, -EINVAL, "no %s\n", names[i]);
-		mp->blk[i] = devm_ioremap(dev, r->start, resource_size(r));
+		mp->blk[i] = mfc_map(pdev, names[i], 4);
 		if (!mp->blk[i])
-			return -ENOMEM;
+			goto err;
 	}
 	/* CMU_TOP is the clock driver's, MFC0's SFR the codec driver's: mapped here, not requested */
-	r = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cmu-top");
-	if (!r || resource_size(r) < TOP_MAP_SIZE)
-		return dev_err_probe(dev, -EINVAL, "no cmu-top (0x%x bytes)\n", TOP_MAP_SIZE);
-	mp->top = devm_ioremap(dev, r->start, resource_size(r));
-	r = platform_get_resource_byname(pdev, IORESOURCE_MEM, "mfc");
-	if (!r || resource_size(r) < MFC_MAP_SIZE)
-		return dev_err_probe(dev, -EINVAL, "no mfc (0x%x bytes)\n", MFC_MAP_SIZE);
-	mp->mfc = devm_ioremap(dev, r->start, resource_size(r));
+	mp->top = mfc_map(pdev, "cmu-top", TOP_MAP_SIZE);
+	mp->mfc = mfc_map(pdev, "mfc", MFC_MAP_SIZE);
 	if (!mp->top || !mp->mfc)
-		return -ENOMEM;
+		goto err;
 
 	st = pmu_rd(mp, PMU_MFC0_STATUS);
 	st1 = pmu_rd(mp, PMU_MFC1_STATUS);
@@ -483,11 +609,14 @@ static int mfc_power_probe(struct platform_device *pdev)
 		 pmu_rd(mp, PMU_MFC0_CONFIGURATION), st, st1,
 		 readl(mp->top + TOP_GATE_MFC0_MFC0), readl(mp->top + TOP_GATE_MFC0_WFD),
 		 readl(mp->top + TOP_MUX_MFC0_MFC0), readl(mp->top + TOP_DIV_MFC0_MFC0));
-	if (st & PMU_PD_ON)
-		return dev_err_probe(dev, -EBUSY, "MFC0 already on (STATUS %08x): not touched, refused\n",
-				     st);
+	if (st & PMU_PD_ON) {
+		ret = dev_err_probe(dev, -EBUSY, "MFC0 already on (STATUS %08x): not touched, refused\n",
+				    st);
+		goto err;
+	}
+	ret = -EIO;
 	if (mfc_bus_clock_off(mp))
-		return -EIO;
+		goto err;
 
 	/* exynos-s2mpu.c:769-781, queried once as stock's s2mpu probe does */
 	arm_smccc_hvc(HVC_FID_GET_S2MPU_PD_BITMAP, 0, 0, 0, 0, 0, 0, 0, &res);
@@ -496,36 +625,67 @@ static int mfc_power_probe(struct platform_device *pdev)
 		 HVC_FID_GET_S2MPU_PD_BITMAP, res.a0,
 		 res.a0 == HVC_UNK ? " (unknown call: no S2MPU HVCs, as stock)" : "");
 
-	dev_info(dev, "MFC0 off (STATUS %08x): powering it on with stock's sequence\n", st);
-	ret = mfc_power_on(mp);
-	if (ret)
-		return dev_err_probe(dev, ret, "MFC0 power-on failed\n");
-	mp->owned = true;
+	mp->pd.name = "pd_mfc0";
+	mp->pd.power_on = mfc_pd_on;
+	mp->pd.power_off = mfc_pd_off;
+	mp->pd.attach_dev = mfc_pd_attach;
+	mp->pd.detach_dev = mfc_pd_detach;
+	ret = pm_genpd_init(&mp->pd, NULL, true);
+	if (ret) {
+		dev_err(dev, "pm_genpd_init: %d\n", ret);
+		goto err;
+	}
+	ret = of_genpd_add_provider_simple(dev->of_node, &mp->pd);
+	if (ret) {
+		dev_err(dev, "of_genpd_add_provider_simple: %d\n", ret);
+		pm_genpd_remove(&mp->pd);
+		goto err;
+	}
 	platform_set_drvdata(pdev, mp);
 	WRITE_ONCE(mfc_power_inst, mp);
-	dev_info(dev, "MFC0 on\n");
+	dev_info(dev, "MFC0 off (STATUS %08x): registered as power domain %s, switched by its codec's runtime PM\n",
+		 st, mp->pd.name);
 	return 0;
+
+err:
+	mfc_power_free(mp);
+	return ret;
 }
 
 static void mfc_power_remove(struct platform_device *pdev)
 {
 	struct mfc_power *mp = platform_get_drvdata(pdev);
+	int ret;
 
+	if (!mp)
+		return;
+	of_genpd_del_provider(pdev->dev.of_node);
+	ret = pm_genpd_remove(&mp->pd);
+	if (ret) {
+		/* a device still attached (the module reference forbids it): keep all */
+		dev_err(&pdev->dev, "pm_genpd_remove: %d: MFC0's domain kept until reboot\n", ret);
+		return;
+	}
 	WRITE_ONCE(mfc_power_inst, NULL);
 	platform_set_drvdata(pdev, NULL);
-	if (mp && mp->owned && !mfc_power_off(mp, true))
-		mp->owned = false;
-	else if (mp && mp->owned)
-		dev_err(&pdev->dev, "MFC0 left on until reboot\n");
+	if (READ_ONCE(mp->on)) {
+		if (mfc_power_off(mp, true)) {
+			dev_err(&pdev->dev, "MFC0 left on until reboot\n");
+			/* the registers stay mapped: nothing reads them any more */
+			return;
+		}
+		WRITE_ONCE(mp->on, false);
+	}
+	mfc_power_free(mp);
 }
 
-/* no sleep with MFC0 held on: nothing here restores it afterwards */
+/* no sleep while MFC0 is held on because a power-off found it busy */
 static int mfc_power_suspend(struct device *dev)
 {
 	struct mfc_power *mp = dev_get_drvdata(dev);
 
-	if (mp && mp->owned) {
-		dev_warn(dev, "MFC0 held on: system sleep refused (unload the MFC modules first)\n");
+	if (mp && READ_ONCE(mp->on) && mp->off_refused) {
+		dev_warn(dev, "MFC0 left on (busy at its power-off): system sleep refused\n");
 		return -EBUSY;
 	}
 	return 0;
@@ -553,5 +713,5 @@ static struct platform_driver mfc_power_driver = {
 };
 module_platform_driver(mfc_power_driver);
 
-MODULE_DESCRIPTION("Exynos 2200 MFC0 power domain, switched with stock's sequence");
+MODULE_DESCRIPTION("Exynos 2200 MFC0 power domain (genpd), switched with stock's sequence");
 MODULE_LICENSE("GPL");
