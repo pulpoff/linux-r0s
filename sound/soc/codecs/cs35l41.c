@@ -25,6 +25,16 @@
 
 #include "cs35l41.h"
 
+/*
+ * VPBR, the amp's brownout guard: while VP (the battery) is below its
+ * threshold, the amp turns its own volume down, so a loud passage on a low
+ * battery cannot pull the supply under. Samsung's Galaxy S22 (S901B) turns it
+ * on for both amps at boot, in its vendor mixer_paths.xml.
+ */
+static bool vpbr = true;
+module_param(vpbr, bool, 0444);
+MODULE_PARM_DESC(vpbr, "VPBR at Samsung's Galaxy S22 values at probe (default 1); 0 leaves it at reset (off)");
+
 static const char * const cs35l41_supplies[CS35L41_NUM_SUPPLIES] = {
 	"VA",
 	"VP",
@@ -326,6 +336,45 @@ static SOC_VALUE_ENUM_SINGLE_DECL(cs35l41_dsprx2_enum,
 static const struct snd_kcontrol_new dsp_rx2_mux =
 	SOC_DAPM_ENUM("DSPRX2 SRC", cs35l41_dsprx2_enum);
 
+static const char * const cs35l41_vpbr_rel_rate_text[] = {
+	"5ms", "10ms", "25ms", "50ms", "100ms", "250ms", "500ms", "1000ms"};
+
+static SOC_ENUM_SINGLE_DECL(vpbr_rel_rate, CS35L41_VPBR_CFG, 21,
+				cs35l41_vpbr_rel_rate_text);
+
+static const char * const cs35l41_vpbr_wait_text[] = {
+	"10ms", "100ms", "250ms", "500ms"};
+
+static SOC_ENUM_SINGLE_DECL(vpbr_wait, CS35L41_VPBR_CFG, 19,
+				cs35l41_vpbr_wait_text);
+
+static const char * const cs35l41_vpbr_atk_rate_text[] = {
+	"2.5us", "5us", "10us", "25us", "50us", "100us", "250us", "500us"};
+
+static SOC_ENUM_SINGLE_DECL(vpbr_atk_rate, CS35L41_VPBR_CFG, 16,
+				cs35l41_vpbr_atk_rate_text);
+
+static const char * const cs35l41_vpbr_atk_vol_text[] = {
+	"0.0625dB", "0.125dB", "0.25dB", "0.5dB",
+	"0.75dB", "1dB", "1.25dB", "1.5dB"};
+
+static SOC_ENUM_SINGLE_DECL(vpbr_atk_vol, CS35L41_VPBR_CFG, 12,
+				cs35l41_vpbr_atk_vol_text);
+
+static const char * const cs35l41_vpbr_thld1_text[] = {
+	"2.402", "2.449", "2.497", "2.544", "2.592", "2.639", "2.687", "2.734",
+	"2.782", "2.829", "2.877", "2.924", "2.972", "3.019", "3.067", "3.114",
+	"3.162", "3.209", "3.257", "3.304", "3.352", "3.399", "3.447", "3.494",
+	"3.542", "3.589", "3.637", "3.684", "3.732", "3.779", "3.827", "3.874"};
+
+static SOC_ENUM_SINGLE_DECL(vpbr_thld1, CS35L41_VPBR_CFG, 0,
+				cs35l41_vpbr_thld1_text);
+
+static const char * const cs35l41_vpbr_en_text[] = {"Disabled", "Enabled"};
+
+static SOC_ENUM_SINGLE_DECL(vpbr_enable, CS35L41_PWR_CTRL3, 12,
+				cs35l41_vpbr_en_text);
+
 static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 	SOC_SINGLE_SX_TLV("Digital PCM Volume", CS35L41_AMP_DIG_VOL_CTRL,
 			  3, 0x4CF, 0x391, dig_vol_tlv),
@@ -353,6 +402,13 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 		   CS35L41_AMP_INV_PCM_SHIFT, 1, 0),
 	SOC_SINGLE("Amp Gain ZC Switch", CS35L41_AMP_GAIN_CTRL,
 		   CS35L41_AMP_GAIN_ZC_SHIFT, 1, 0),
+	SOC_ENUM("VPBR Release Rate", vpbr_rel_rate),
+	SOC_ENUM("VPBR Wait", vpbr_wait),
+	SOC_ENUM("VPBR Attack Rate", vpbr_atk_rate),
+	SOC_ENUM("VPBR Attack Volume", vpbr_atk_vol),
+	SOC_SINGLE_RANGE("VPBR Max Attenuation", CS35L41_VPBR_CFG, 8, 0, 15, 0),
+	SOC_ENUM("VPBR Threshold 1", vpbr_thld1),
+	SOC_ENUM("VPBR Enable", vpbr_enable),
 	WM_ADSP2_PRELOAD_SWITCH("DSP1", 1),
 	WM_ADSP_FW_CONTROL("DSP1", 0),
 };
@@ -899,6 +955,70 @@ static int cs35l41_dai_set_sysclk(struct snd_soc_dai *dai,
 	return 0;
 }
 
+/*
+ * VPBR at Samsung's values. The fields are where stock's VPBR controls put
+ * them (above); the values are what the S901B's vendor mixer_paths.xml sets
+ * at boot, on both amps ("Left" and "Right"):
+ *   VPBR Release Rate "5ms" (0), Wait "10ms" (0), Attack Rate "2.5us" (0),
+ *   Attack Volume "1dB" (5), Max Attenuation 2, Threshold 1 "2.687" (6),
+ *   VPBR Enable "Enabled" (PWR_CTRL3 bit 12)
+ * so VPBR_CFG reads 0x02005206 from its reset 0x02AA1905 (stock's
+ * cs35l41-tables.c). The other bits are left as they are. Both registers are
+ * then read back from the amp itself (not the register cache) and printed; if
+ * they do not read back as written, VPBR is switched off again and that is
+ * said. Nothing here can fail the probe.
+ */
+#define CS35L41_VPBR_SAMSUNG_MASK	((u32)(GENMASK(23, 16) | GENMASK(14, 8) | GENMASK(4, 0)))
+#define CS35L41_VPBR_SAMSUNG_VAL	((0 << 21) | (0 << 19) | (0 << 16) | (5 << 12) | (2 << 8) | 6)
+#define CS35L41_VPBR_EN_MASK		BIT(12)
+
+static void cs35l41_vpbr_read(struct cs35l41_private *cs35l41, unsigned int *cfg,
+			      unsigned int *pwr3, unsigned int *status)
+{
+	struct regmap *map = cs35l41->regmap;
+
+	regcache_cache_bypass(map, true);
+	if (regmap_read(map, CS35L41_VPBR_CFG, cfg))
+		*cfg = ~0;
+	if (regmap_read(map, CS35L41_PWR_CTRL3, pwr3))
+		*pwr3 = ~0;
+	if (regmap_read(map, CS35L41_VPBR_STATUS, status))
+		*status = ~0;
+	regcache_cache_bypass(map, false);
+}
+
+static void cs35l41_vpbr_setup(struct cs35l41_private *cs35l41)
+{
+	struct regmap *map = cs35l41->regmap;
+	unsigned int cfg0, pwr0, st0, cfg, pwr3, st;
+
+	cs35l41_vpbr_read(cs35l41, &cfg0, &pwr0, &st0);
+	if (!vpbr) {
+		dev_info(cs35l41->dev,
+			 "VPBR left at reset (vpbr=0): VPBR_CFG %08x PWR_CTRL3 %08x VPBR_STATUS %08x\n",
+			 cfg0, pwr0, st0);
+		return;
+	}
+	if (regmap_update_bits(map, CS35L41_VPBR_CFG, CS35L41_VPBR_SAMSUNG_MASK,
+			       CS35L41_VPBR_SAMSUNG_VAL) ||
+	    regmap_update_bits(map, CS35L41_PWR_CTRL3, CS35L41_VPBR_EN_MASK,
+			       CS35L41_VPBR_EN_MASK))
+		dev_err(cs35l41->dev, "VPBR: a write failed\n");
+	cs35l41_vpbr_read(cs35l41, &cfg, &pwr3, &st);
+	if ((cfg & CS35L41_VPBR_SAMSUNG_MASK) == CS35L41_VPBR_SAMSUNG_VAL &&
+	    (pwr3 & CS35L41_VPBR_EN_MASK)) {
+		dev_info(cs35l41->dev,
+			 "VPBR on at Samsung's values, read back from the amp: VPBR_CFG %08x (was %08x) PWR_CTRL3 %08x (was %08x) VPBR_STATUS %08x\n",
+			 cfg, cfg0, pwr3, pwr0, st);
+		return;
+	}
+	regmap_update_bits(map, CS35L41_PWR_CTRL3, CS35L41_VPBR_EN_MASK, 0);
+	cs35l41_vpbr_read(cs35l41, &cfg0, &pwr0, &st0);
+	dev_err(cs35l41->dev,
+		"VPBR did not read back as written (VPBR_CFG %08x PWR_CTRL3 %08x, want %08x in %08x and bit 12): switched off again, now VPBR_CFG %08x PWR_CTRL3 %08x\n",
+		cfg, pwr3, CS35L41_VPBR_SAMSUNG_VAL, CS35L41_VPBR_SAMSUNG_MASK, cfg0, pwr0);
+}
+
 static int cs35l41_set_pdata(struct cs35l41_private *cs35l41)
 {
 	struct cs35l41_hw_cfg *hw_cfg = &cs35l41->hw_cfg;
@@ -1334,6 +1454,8 @@ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *
 		dev_err_probe(cs35l41->dev, ret, "Set pdata failed\n");
 		goto err;
 	}
+
+	cs35l41_vpbr_setup(cs35l41);
 
 	ret = cs35l41_get_system_name(cs35l41);
 	if (ret < 0)
