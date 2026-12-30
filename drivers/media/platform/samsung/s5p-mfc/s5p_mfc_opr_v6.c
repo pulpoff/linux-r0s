@@ -1129,11 +1129,12 @@ static int s5p_mfc_set_enc_params(struct s5p_mfc_ctx *ctx)
 }
 
 /*
- * v16: the least level a stream needs, as level_idc: its frame size and its
- * rate (S_PARM, else 30 fps) against H.264's Table A-1 (MaxFS, MaxMBPS) or
- * HEVC's Table A.8 (MaxLumaPs, MaxLumaSr, Main tier). Stock's camera asks
- * for each recording mode's level; a client that leaves the control at its
- * default (GStreamer's v4l2 encoders do, unless downstream caps name one)
+ * v16: the least level a stream needs, as level_idc: its frame size, its
+ * rate (S_PARM, else 30 fps) and, with frame rate control on, its bitrate,
+ * against H.264's Table A-1 (MaxFS, MaxMBPS, MaxBR; x1250 for High, A.3.1)
+ * or HEVC's Table A.8 (MaxLumaPs, MaxLumaSr, MaxBR of the stream's tier).
+ * Stock's camera asks for each recording mode's level; a client that does
+ * not (GStreamer's v4l2 encoders set the first level of the list, 1.0)
  * gets this one instead of a level its stream breaks.
  */
 static unsigned int s5p_mfc_enc_fps(const struct s5p_mfc_enc_params *p)
@@ -1145,41 +1146,60 @@ static unsigned int s5p_mfc_enc_fps(const struct s5p_mfc_enc_params *p)
 
 static int s5p_mfc_enc_h264_min_level(struct s5p_mfc_ctx *ctx)
 {
-	static const struct { u32 fs, mbps; u8 idc; } t[] = {
-		{    99,    1485, 10 }, {   396,    3000, 11 }, {   396,    6000, 12 },
-		{   396,   11880, 13 }, {   396,   11880, 20 }, {   792,   19800, 21 },
-		{  1620,   20250, 22 }, {  1620,   40500, 30 }, {  3600,  108000, 31 },
-		{  5120,  216000, 32 }, {  8192,  245760, 40 }, {  8704,  522240, 42 },
-		{ 22080,  589824, 50 }, { 36864,  983040, 51 }, { 36864, 2073600, 52 },
-		{ 139264, 4177920, 60 },
+	static const struct { u32 fs, mbps, br; u8 idc; } t[] = {
+		{    99,    1485,     64, 10 }, {   396,    3000,    192, 11 },
+		{   396,    6000,    384, 12 }, {   396,   11880,    768, 13 },
+		{   396,   11880,   2000, 20 }, {   792,   19800,   4000, 21 },
+		{  1620,   20250,   4000, 22 }, {  1620,   40500,  10000, 30 },
+		{  3600,  108000,  14000, 31 }, {  5120,  216000,  20000, 32 },
+		{  8192,  245760,  20000, 40 }, {  8192,  245760,  50000, 41 },
+		{  8704,  522240,  50000, 42 }, { 22080,  589824, 135000, 50 },
+		{ 36864,  983040, 240000, 51 }, { 36864, 2073600, 240000, 52 },
+		{ 139264, 4177920, 240000, 60 },
 	};
+	const struct s5p_mfc_enc_params *p = &ctx->enc_params;
 	u32 fs = MB_WIDTH(ctx->img_width) * MB_HEIGHT(ctx->img_height);
-	u64 mbps = (u64)fs * s5p_mfc_enc_fps(&ctx->enc_params);
+	u64 mbps = (u64)fs * s5p_mfc_enc_fps(p);
+	/* v12+ profile numbers: 2 is High */
+	u64 br = p->rc_frame ? p->rc_bitrate : 0;
+	u32 unit = p->codec.h264.profile == 2 ? 1250 : 1000;
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(t) - 1; i++)
-		if (fs <= t[i].fs && mbps <= t[i].mbps)
+		if (fs <= t[i].fs && mbps <= t[i].mbps &&
+		    br <= (u64)t[i].br * unit)
 			break;
 	return t[i].idc;
 }
 
 static int s5p_mfc_enc_hevc_min_level(struct s5p_mfc_ctx *ctx)
 {
-	static const struct { u32 ps; u64 sr; u8 idc; } t[] = {
-		{    36864,     552960ULL, 10 }, {   122880,    3686400ULL, 20 },
-		{   245760,    7372800ULL, 21 }, {   552960,   16588800ULL, 30 },
-		{   983040,   33177600ULL, 31 }, {  2228224,   66846720ULL, 40 },
-		{  2228224,  133693440ULL, 41 }, {  8912896,  267386880ULL, 50 },
-		{  8912896,  534773760ULL, 51 }, {  8912896, 1069547520ULL, 52 },
-		{ 35651584, 1069547520ULL, 60 }, { 35651584, 2139095040ULL, 61 },
-		{ 35651584, 4278190080ULL, 62 },
+	/* MaxBR in kbit/s for the Main tier, then the High tier (none below 4) */
+	static const struct { u32 ps; u64 sr; u32 br, br_high; u8 idc; } t[] = {
+		{    36864,     552960ULL,    128,      0, 10 },
+		{   122880,    3686400ULL,   1500,      0, 20 },
+		{   245760,    7372800ULL,   3000,      0, 21 },
+		{   552960,   16588800ULL,   6000,      0, 30 },
+		{   983040,   33177600ULL,  10000,      0, 31 },
+		{  2228224,   66846720ULL,  12000,  30000, 40 },
+		{  2228224,  133693440ULL,  20000,  50000, 41 },
+		{  8912896,  267386880ULL,  25000, 100000, 50 },
+		{  8912896,  534773760ULL,  40000, 160000, 51 },
+		{  8912896, 1069547520ULL,  60000, 240000, 52 },
+		{ 35651584, 1069547520ULL,  60000, 240000, 60 },
+		{ 35651584, 2139095040ULL, 120000, 480000, 61 },
+		{ 35651584, 4278190080ULL, 240000, 800000, 62 },
 	};
+	const struct s5p_mfc_enc_params *p = &ctx->enc_params;
 	u32 ps = ctx->img_width * ctx->img_height;
-	u64 sr = (u64)ps * s5p_mfc_enc_fps(&ctx->enc_params);
+	u64 sr = (u64)ps * s5p_mfc_enc_fps(p);
+	u64 br = p->rc_frame ? p->rc_bitrate : 0;
+	bool high = p->codec.hevc.tier;
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(t) - 1; i++)
-		if (ps <= t[i].ps && sr <= t[i].sr)
+		if (ps <= t[i].ps && sr <= t[i].sr &&
+		    br <= (u64)(high && t[i].br_high ? t[i].br_high : t[i].br) * 1000)
 			break;
 	return t[i].idc;
 }
