@@ -14,6 +14,10 @@
 #include <linux/firmware.h>
 #include <linux/firmware/samsung/exynos-acpm-protocol.h>
 #include <linux/hrtimer.h>
+#include <linux/input.h>
+#include <linux/ktime.h>
+#include <linux/slab.h>
+#include <linux/workqueue.h>
 #include <linux/mutex.h>
 #include <linux/rcupdate.h>
 #include <linux/soc/samsung/exynos2200-g3d.h>
@@ -114,6 +118,17 @@ struct exynos2200_g3d {
 	struct work_struct gov_work;
 	unsigned int gov_busy, gov_samples, gov_level, gov_windows, gov_cap;
 	bool gov_running;
+
+	/* interactive response (see gov_min_khz): gov_work and gov_kick run one at a time on gov_wq */
+	struct workqueue_struct *gov_wq;
+	struct work_struct gov_kick;	/* a touch or a busy run: raise the level now, not at the window's end */
+	struct input_handler boost_handler;
+	bool boost_registered;
+	ktime_t boost_until;		/* the touch boost holds until here */
+	unsigned int gov_run;		/* 2 ms samples with work queued, in a row */
+	unsigned int gov_top;		/* the highest level allowed, as the last window found it */
+	unsigned long gov_flags;
+#define G3D_HS_PENDING	0		/* a busy run reached G3D_HS_SAMPLES */
 };
 
 /*
@@ -220,6 +235,41 @@ MODULE_PARM_DESC(gov_enable, "GPU DVFS governor on (off: G3D stays where it is)"
 static unsigned int gov_cur_khz;
 module_param(gov_cur_khz, uint, 0444);
 MODULE_PARM_DESC(gov_cur_khz, "G3D clock last requested by the governor (kHz)");
+
+/*
+ * Interactive response. Samsung's sgpu governor (android_kernel_samsung_s5e9925,
+ * drivers/gpu/drm/samsung/sgpu/sgpu_governor.c) has no input boost: stock's touch boost is a PM QoS
+ * minimum lock from Samsung's closed userspace. Its "highspeed" step is in the kernel: below
+ * HIGHSPEED_FREQ (500 MHz) with a load above HIGHSPEED_LOAD (99 %) on its 32 ms window, the GPU goes
+ * straight to 500 MHz. Here, all live:
+ *  - gov_min_khz: a floor (the lowest level at or above it);
+ *  - a touch: any event from a device with ABS_MT_POSITION_X holds the level at boost_khz or above until
+ *    boost_ms after it, raised at once rather than at the window's end (boost_khz 0: no touch boost);
+ *  - highspeed: G3D_HS_SAMPLES samples in a row with work queued (16 ms, a frame at 60 Hz) below
+ *    highspeed_khz: straight to highspeed_khz, at once (0: off).
+ * gov_max_khz, the thermal cap and the 903 MHz limit without a temperature win over all three; the
+ * window's steps (up above 60 and 85 %, down below 30 %) go on above the floor.
+ */
+#define G3D_HS_SAMPLES		8
+#define G3D_BOOST_MS_MAX	2000
+static unsigned int gov_min_khz = 303000;
+module_param(gov_min_khz, uint, 0644);
+MODULE_PARM_DESC(gov_min_khz, "lowest G3D clock the governor requests (kHz)");
+static unsigned int boost_khz = 1095000;
+module_param(boost_khz, uint, 0644);
+MODULE_PARM_DESC(boost_khz, "G3D clock held at least after a touch (kHz, 0: no touch boost)");
+static unsigned int boost_ms = 150;
+module_param(boost_ms, uint, 0644);
+MODULE_PARM_DESC(boost_ms, "how long the touch boost holds after each touch event (ms, at most 2000)");
+static unsigned int highspeed_khz = 500000;
+module_param(highspeed_khz, uint, 0644);
+MODULE_PARM_DESC(highspeed_khz, "G3D clock the governor jumps to after 16 ms busy without a break (kHz, 0: off)");
+static unsigned int gov_boosts;
+module_param(gov_boosts, uint, 0444);
+MODULE_PARM_DESC(gov_boosts, "touch boosts that raised the G3D clock");
+static unsigned int gov_highspeeds;
+module_param(gov_highspeeds, uint, 0444);
+MODULE_PARM_DESC(gov_highspeeds, "highspeed jumps that raised the G3D clock");
 
 static void g3d_rmw(struct exynos2200_g3d *g, void __iomem *base, u32 off,
 		    u32 mask, u32 val, const char *name)
@@ -493,12 +543,75 @@ static int g3d_set_rate(struct exynos2200_g3d *g, unsigned int khz)
 					   khz * 1000UL);
 }
 
+/* the lowest level at or above khz (the top one above them all) */
+static unsigned int g3d_level_of(unsigned int khz)
+{
+	unsigned int i = 0;
+
+	while (i + 1 < ARRAY_SIZE(g3d_levels_khz) && g3d_levels_khz[i] < khz)
+		i++;
+	return i;
+}
+
+/* the highest level allowed now: gov_max_khz, the thermal cap, 903 MHz without a temperature */
+static unsigned int g3d_gov_top(struct exynos2200_g3d *g)
+{
+	unsigned int top = 0;
+
+	while (top + 1 < ARRAY_SIZE(g3d_levels_khz) && g3d_levels_khz[top + 1] <= gov_max_khz &&
+	       (gov_temp_c >= 0 || g3d_levels_khz[top + 1] <= G3D_SAFE_KHZ))
+		top++;
+	return min(top, g->gov_cap);
+}
+
+static bool g3d_boosting(struct exynos2200_g3d *g)
+{
+	return READ_ONCE(boost_khz) && ktime_before(ktime_get(), READ_ONCE(g->boost_until));
+}
+
+/* the lowest level wanted now: gov_min_khz, a touch boost still holding, a highspeed run (hs) */
+static unsigned int g3d_gov_floor(struct exynos2200_g3d *g, bool hs)
+{
+	unsigned int f = g3d_level_of(READ_ONCE(gov_min_khz));
+	unsigned int hk = READ_ONCE(highspeed_khz);
+
+	if (g3d_boosting(g))
+		f = max(f, g3d_level_of(READ_ONCE(boost_khz)));
+	if (hs && hk)
+		f = max(f, g3d_level_of(hk));
+	return f;
+}
+
+/* to level lvl, with the GPU held idle (the GPU driver's quiesce), and the memory clock after it */
+static int g3d_gov_set(struct exynos2200_g3d *g, unsigned int lvl)
+{
+	int ret;
+
+	mutex_lock(&g3d_cb_lock);
+	if (!g3d_quiesce_cb) {	/* no GPU driver: nothing to hold, nothing to gain */
+		mutex_unlock(&g3d_cb_lock);
+		return -ENODEV;
+	}
+	ret = g3d_quiesce_cb(g3d_busy_data, true);
+	if (!ret)
+		ret = g3d_set_rate(g, g3d_levels_khz[lvl]);
+	g3d_quiesce_cb(g3d_busy_data, false);
+	mutex_unlock(&g3d_cb_lock);
+	if (ret) {
+		dev_warn_ratelimited(g->dev, "DVFS %u kHz: %d\n", g3d_levels_khz[lvl], ret);
+		return ret;
+	}
+	WRITE_ONCE(g->gov_level, lvl);
+	gov_cur_khz = g3d_levels_khz[lvl];
+	g3d_set_mif(g, gov_cur_khz);
+	return 0;
+}
+
 static void g3d_gov_work(struct work_struct *w)
 {
 	struct exynos2200_g3d *g = container_of(w, struct exynos2200_g3d, gov_work);
 	unsigned int busy = g->gov_busy * 100 / G3D_GOV_WINDOW;
-	unsigned int lvl = g->gov_level, max = 0;
-	int ret;
+	unsigned int lvl = g->gov_level, top;
 
 	g->gov_busy = 0;
 	if (++g->gov_windows >= G3D_GOV_TEMP_WINDOWS) {
@@ -526,10 +639,8 @@ static void g3d_gov_work(struct work_struct *w)
 		else if (t >= 0 && t < gov_hot_c - gov_hyst_c && g->gov_cap < ARRAY_SIZE(g3d_levels_khz) - 1)
 			g->gov_cap++;		/* cooled down: allow one more */
 	}
-	while (max + 1 < ARRAY_SIZE(g3d_levels_khz) && g3d_levels_khz[max + 1] <= gov_max_khz &&
-	       (gov_temp_c >= 0 || g3d_levels_khz[max + 1] <= G3D_SAFE_KHZ))
-		max++;
-	max = min(max, g->gov_cap);
+	top = g3d_gov_top(g);
+	WRITE_ONCE(g->gov_top, top);
 	if (!gov_enable)
 		return;
 	if (busy > 85)
@@ -538,27 +649,90 @@ static void g3d_gov_work(struct work_struct *w)
 		lvl++;
 	else if (busy < 30 && lvl)
 		lvl--;
-	lvl = min(lvl, max);
+	lvl = max(lvl, g3d_gov_floor(g, false));
+	lvl = min(lvl, top);
 	if (lvl == g->gov_level && gov_cur_khz)
 		return;
-	mutex_lock(&g3d_cb_lock);
-	if (!g3d_quiesce_cb) {	/* no GPU driver: nothing to hold, nothing to gain */
-		mutex_unlock(&g3d_cb_lock);
-		return;
-	}
-	ret = g3d_quiesce_cb(g3d_busy_data, true);
-	if (!ret)
-		ret = g3d_set_rate(g, g3d_levels_khz[lvl]);
-	g3d_quiesce_cb(g3d_busy_data, false);
-	mutex_unlock(&g3d_cb_lock);
-	if (ret) {
-		dev_warn_ratelimited(g->dev, "DVFS %u kHz: %d\n", g3d_levels_khz[lvl], ret);
-		return;
-	}
-	g->gov_level = lvl;
-	gov_cur_khz = g3d_levels_khz[lvl];
-	g3d_set_mif(g, gov_cur_khz);
+	g3d_gov_set(g, lvl);
 }
+
+/* a touch or a highspeed run: up to the floor at once; never down (the window does that) */
+static void g3d_gov_kick_work(struct work_struct *w)
+{
+	struct exynos2200_g3d *g = container_of(w, struct exynos2200_g3d, gov_kick);
+	bool hs = test_and_clear_bit(G3D_HS_PENDING, &g->gov_flags);
+	bool boost = g3d_boosting(g);
+	unsigned int lvl;
+
+	if (!gov_enable)
+		return;
+	lvl = min(g3d_gov_floor(g, hs), g3d_gov_top(g));
+	if (lvl <= g->gov_level && gov_cur_khz)
+		return;
+	if (g3d_gov_set(g, lvl))
+		return;
+	if (boost)
+		gov_boosts++;
+	else if (hs)
+		gov_highspeeds++;
+}
+
+/* the touch boost: every event of a touchscreen holds it boost_ms more */
+static void g3d_boost_event(struct input_handle *handle, unsigned int type, unsigned int code, int value)
+{
+	struct exynos2200_g3d *g = handle->handler->private;
+	unsigned int b = READ_ONCE(boost_khz);
+
+	if (!b || type == EV_SYN)
+		return;
+	WRITE_ONCE(g->boost_until,
+		   ktime_add_ms(ktime_get(), min(READ_ONCE(boost_ms), G3D_BOOST_MS_MAX)));
+	if (READ_ONCE(g->gov_level) < min(g3d_level_of(b), READ_ONCE(g->gov_top)))
+		queue_work(g->gov_wq, &g->gov_kick);
+}
+
+static int g3d_boost_connect(struct input_handler *handler, struct input_dev *dev,
+			     const struct input_device_id *id)
+{
+	struct input_handle *handle;
+	int ret;
+
+	handle = kzalloc_obj(struct input_handle);
+	if (!handle)
+		return -ENOMEM;
+	handle->dev = dev;
+	handle->handler = handler;
+	handle->name = "g3d-boost";
+	ret = input_register_handle(handle);
+	if (ret)
+		goto free;
+	ret = input_open_device(handle);
+	if (ret)
+		goto unregister;
+	return 0;
+unregister:
+	input_unregister_handle(handle);
+free:
+	kfree(handle);
+	return ret;
+}
+
+static void g3d_boost_disconnect(struct input_handle *handle)
+{
+	input_close_device(handle);
+	input_unregister_handle(handle);
+	kfree(handle);
+}
+
+/* touchscreens: multitouch positions */
+static const struct input_device_id g3d_boost_ids[] = {
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_ABSBIT,
+		.evbit = { BIT_MASK(EV_ABS) },
+		.absbit = { [BIT_WORD(ABS_MT_POSITION_X)] = BIT_MASK(ABS_MT_POSITION_X) },
+	},
+	{ }
+};
 
 static enum hrtimer_restart g3d_gov_tick(struct hrtimer *t)
 {
@@ -568,12 +742,22 @@ static enum hrtimer_restart g3d_gov_tick(struct hrtimer *t)
 
 	rcu_read_lock();
 	cb = READ_ONCE(g3d_busy_cb);
-	if (cb && cb(READ_ONCE(g3d_busy_data)))
+	if (cb && cb(READ_ONCE(g3d_busy_data))) {
+		unsigned int hk = READ_ONCE(highspeed_khz);
+
 		g->gov_busy++;
+		if (g->gov_run < G3D_HS_SAMPLES && ++g->gov_run == G3D_HS_SAMPLES && hk &&
+		    READ_ONCE(g->gov_level) < min(g3d_level_of(hk), READ_ONCE(g->gov_top))) {
+			set_bit(G3D_HS_PENDING, &g->gov_flags);
+			queue_work(g->gov_wq, &g->gov_kick);
+		}
+	} else {
+		g->gov_run = 0;
+	}
 	rcu_read_unlock();
 	if (++g->gov_samples >= G3D_GOV_WINDOW) {
 		g->gov_samples = 0;
-		schedule_work(&g->gov_work);
+		queue_work(g->gov_wq, &g->gov_work);
 	}
 	hrtimer_forward_now(t, ns_to_ktime(G3D_GOV_SAMPLE_NS));
 	return HRTIMER_RESTART;
@@ -594,17 +778,37 @@ static void g3d_gov_start(struct exynos2200_g3d *g)
 		g->acpm = NULL;
 		return;
 	}
+	g->gov_wq = alloc_ordered_workqueue("g3d-gov", WQ_HIGHPRI);
+	if (!g->gov_wq) {
+		dev_warn(g->dev, "no workqueue, no GPU DVFS\n");
+		return;
+	}
 	INIT_WORK(&g->gov_work, g3d_gov_work);
+	INIT_WORK(&g->gov_kick, g3d_gov_kick_work);
 	g->gov_cap = ARRAY_SIZE(g3d_levels_khz) - 1;
+	g->gov_top = g3d_gov_top(g);
 	hrtimer_setup(&g->gov_timer, g3d_gov_tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	g->gov_running = true;
 	hrtimer_start(&g->gov_timer, ns_to_ktime(G3D_GOV_SAMPLE_NS), HRTIMER_MODE_REL);
+	g->boost_handler = (struct input_handler) {
+		.event = g3d_boost_event,
+		.connect = g3d_boost_connect,
+		.disconnect = g3d_boost_disconnect,
+		.name = "g3d-boost",
+		.id_table = g3d_boost_ids,
+		.private = g,
+	};
+	if (input_register_handler(&g->boost_handler))
+		dev_warn(g->dev, "no touch boost: the input handler did not register\n");
+	else
+		g->boost_registered = true;
 	{
 		int t = -1, ret = g->acpm->ops->tmu.read_temp ?
 			g->acpm->ops->tmu.read_temp(g->acpm, G3D_ACPM_TMU_CHAN, G3D_TMU_TZ, &t) : -ENODEV;
 
-		dev_info(g->dev, "GPU DVFS governor on, up to %u kHz; G3D temperature %d C (%d)\n",
-			 gov_max_khz, t, ret);
+		dev_info(g->dev, "GPU DVFS governor on, %u-%u kHz; G3D temperature %d C (%d); touch boost %u kHz for %u ms; highspeed %u kHz\n",
+			 gov_min_khz, gov_max_khz, t, ret, g->boost_registered ? boost_khz : 0, boost_ms,
+			 highspeed_khz);
 	}
 }
 
@@ -612,8 +816,14 @@ static void g3d_gov_stop(struct exynos2200_g3d *g)
 {
 	if (!g->gov_running)
 		return;
-	hrtimer_cancel(&g->gov_timer);
+	if (g->boost_registered)
+		input_unregister_handler(&g->boost_handler);	/* no more touches */
+	g->boost_registered = false;
+	hrtimer_cancel(&g->gov_timer);				/* no more windows or busy runs */
 	cancel_work_sync(&g->gov_work);
+	cancel_work_sync(&g->gov_kick);
+	destroy_workqueue(g->gov_wq);
+	g->gov_wq = NULL;
 	g->gov_running = false;
 }
 

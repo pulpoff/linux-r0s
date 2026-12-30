@@ -79,9 +79,11 @@ config EXYNOS2200_G3D_POWER
 	tristate "Exynos 2200 G3D power bring-up"
 	depends on ARCH_EXYNOS || COMPILE_TEST
 	depends on HAVE_ARM_SMCCC && DEBUG_FS
+	depends on INPUT
 	help
 	  Debugfs-driven power-on of the Exynos 2200 GPU block (PMU sequence
-	  and TZPC restore), for bringing up the Xclipse 920.
+	  and TZPC restore), for bringing up the Xclipse 920, and its DVFS
+	  governor, with a touch boost (an input handler on touchscreens).
 
 config EXYNOS2200_SLEEP_GUARD
 	tristate "Exynos 2200 suspend-to-idle guard"
