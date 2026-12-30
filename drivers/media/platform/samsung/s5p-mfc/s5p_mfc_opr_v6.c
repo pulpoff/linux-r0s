@@ -1128,6 +1128,62 @@ static int s5p_mfc_set_enc_params(struct s5p_mfc_ctx *ctx)
 	return 0;
 }
 
+/*
+ * v16: the least level a stream needs, as level_idc: its frame size and its
+ * rate (S_PARM, else 30 fps) against H.264's Table A-1 (MaxFS, MaxMBPS) or
+ * HEVC's Table A.8 (MaxLumaPs, MaxLumaSr, Main tier). Stock's camera asks
+ * for each recording mode's level; a client that leaves the control at its
+ * default (GStreamer's v4l2 encoders do, unless downstream caps name one)
+ * gets this one instead of a level its stream breaks.
+ */
+static unsigned int s5p_mfc_enc_fps(const struct s5p_mfc_enc_params *p)
+{
+	if (p->rc_framerate_num && p->rc_framerate_denom)
+		return DIV_ROUND_UP(p->rc_framerate_num, p->rc_framerate_denom);
+	return 30;
+}
+
+static int s5p_mfc_enc_h264_min_level(struct s5p_mfc_ctx *ctx)
+{
+	static const struct { u32 fs, mbps; u8 idc; } t[] = {
+		{    99,    1485, 10 }, {   396,    3000, 11 }, {   396,    6000, 12 },
+		{   396,   11880, 13 }, {   396,   11880, 20 }, {   792,   19800, 21 },
+		{  1620,   20250, 22 }, {  1620,   40500, 30 }, {  3600,  108000, 31 },
+		{  5120,  216000, 32 }, {  8192,  245760, 40 }, {  8704,  522240, 42 },
+		{ 22080,  589824, 50 }, { 36864,  983040, 51 }, { 36864, 2073600, 52 },
+		{ 139264, 4177920, 60 },
+	};
+	u32 fs = MB_WIDTH(ctx->img_width) * MB_HEIGHT(ctx->img_height);
+	u64 mbps = (u64)fs * s5p_mfc_enc_fps(&ctx->enc_params);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(t) - 1; i++)
+		if (fs <= t[i].fs && mbps <= t[i].mbps)
+			break;
+	return t[i].idc;
+}
+
+static int s5p_mfc_enc_hevc_min_level(struct s5p_mfc_ctx *ctx)
+{
+	static const struct { u32 ps; u64 sr; u8 idc; } t[] = {
+		{    36864,     552960ULL, 10 }, {   122880,    3686400ULL, 20 },
+		{   245760,    7372800ULL, 21 }, {   552960,   16588800ULL, 30 },
+		{   983040,   33177600ULL, 31 }, {  2228224,   66846720ULL, 40 },
+		{  2228224,  133693440ULL, 41 }, {  8912896,  267386880ULL, 50 },
+		{  8912896,  534773760ULL, 51 }, {  8912896, 1069547520ULL, 52 },
+		{ 35651584, 1069547520ULL, 60 }, { 35651584, 2139095040ULL, 61 },
+		{ 35651584, 4278190080ULL, 62 },
+	};
+	u32 ps = ctx->img_width * ctx->img_height;
+	u64 sr = (u64)ps * s5p_mfc_enc_fps(&ctx->enc_params);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(t) - 1; i++)
+		if (ps <= t[i].ps && sr <= t[i].sr)
+			break;
+	return t[i].idc;
+}
+
 static int s5p_mfc_set_enc_params_h264(struct s5p_mfc_ctx *ctx)
 {
 	struct s5p_mfc_dev *dev = ctx->dev;
@@ -1147,8 +1203,23 @@ static int s5p_mfc_set_enc_params_h264(struct s5p_mfc_ctx *ctx)
 	reg |= ((p->num_b_frame & 0x3) << 16);
 	writel(reg, mfc_regs->e_gop_config);
 
-	/* UHD encoding case */
-	if (ctx->img_width == 3840 && ctx->img_height == 2160) {
+	if (IS_MFCV16(dev)) {
+		int lvl = s5p_mfc_enc_h264_min_level(ctx);
+
+		if (p_h264->level < lvl) {
+			mfc_debug(2, "Level %d for %ux%u at %u fps\n", lvl,
+				  ctx->img_width, ctx->img_height,
+				  s5p_mfc_enc_fps(p));
+			p_h264->level = lvl;
+		}
+		/* stock: CABAC above level 5.1's frame size (mfc_core_enc_param.c:616-628) */
+		if (MB_WIDTH(ctx->img_width) * MB_HEIGHT(ctx->img_height) > 36864 &&
+		    p_h264->entropy_mode != V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC) {
+			mfc_debug(2, "Set Entropy mode CABAC\n");
+			p_h264->entropy_mode = V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC;
+		}
+	} else if (ctx->img_width == 3840 && ctx->img_height == 2160) {
+		/* UHD encoding case */
 		if (p_h264->level < 51) {
 			mfc_debug(2, "Set Level 5.1 for UHD\n");
 			p_h264->level = 51;
@@ -1687,8 +1758,17 @@ static int s5p_mfc_set_enc_params_hevc(struct s5p_mfc_ctx *ctx)
 	reg |= (p->num_b_frame << 16);
 	writel(reg, mfc_regs->e_gop_config);
 
-	/* UHD encoding case */
-	if ((ctx->img_width == 3840) && (ctx->img_height == 2160)) {
+	if (IS_MFCV16(dev)) {
+		int lvl = s5p_mfc_enc_hevc_min_level(ctx);
+
+		if (p_hevc->level < lvl) {
+			mfc_debug(2, "Level %d for %ux%u at %u fps\n", lvl,
+				  ctx->img_width, ctx->img_height,
+				  s5p_mfc_enc_fps(p));
+			p_hevc->level = lvl;
+		}
+	} else if ((ctx->img_width == 3840) && (ctx->img_height == 2160)) {
+		/* UHD encoding case */
 		p_hevc->level = 51;
 		p_hevc->tier = 0;
 	/* this tier can be changed */

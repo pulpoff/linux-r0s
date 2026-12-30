@@ -1462,7 +1462,11 @@ static int vidioc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 			mfc_err("Unsupported format by this MFC version.\n");
 			return -EINVAL;
 		}
-		if (IS_MFCV12(dev))
+		if (IS_MFCV16(dev))
+			/* stock's H.264/HEVC/VP8 limit (mfc_enc_v4l2.c:391-416) */
+			v4l_bound_align_image(&pix_fmt_mp->width, 8, 8192, 1, &pix_fmt_mp
+					->height, 4, 8192, 1, 0);
+		else if (IS_MFCV12(dev))
 			v4l_bound_align_image(&pix_fmt_mp->width, 8, 3840, 1, &pix_fmt_mp
 					->height, 4, 2160, 1, 0);
 		else
@@ -1502,6 +1506,18 @@ static int vidioc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		ret = s5p_mfc_open_mfc_inst(dev, ctx);
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		unsigned int req_bpl = pix_fmt_mp->plane_fmt[0].bytesperline;
+
+		/* v16: the 8192 bound is H.264's, HEVC's and VP8's; stock's smaller ones */
+		if (IS_MFCV16(dev) &&
+		    ((ctx->codec_mode == S5P_MFC_CODEC_MPEG4_ENC &&
+		      (pix_fmt_mp->width > 2048 || pix_fmt_mp->height > 2048)) ||
+		     (ctx->codec_mode == S5P_MFC_CODEC_H263_ENC &&
+		      (pix_fmt_mp->width > 2048 || pix_fmt_mp->height > 1152)))) {
+			mfc_err("%ux%u: too large for this codec\n",
+				pix_fmt_mp->width, pix_fmt_mp->height);
+			ret = -EINVAL;
+			goto out;
+		}
 
 		/* src_fmt is validated by call to vidioc_try_fmt */
 		ctx->src_fmt = find_format(f, MFC_FMT_RAW);
@@ -1755,7 +1771,8 @@ static int vidioc_streamoff(struct file *file, void *priv,
 
 static inline int h264_level(enum v4l2_mpeg_video_h264_level lvl)
 {
-	static unsigned int t[V4L2_MPEG_VIDEO_H264_LEVEL_4_0 + 1] = {
+	/* to 6.0 as stock's (mfc_enc_v4l2.c:1219-1240); above 4.0 only on v16 */
+	static unsigned int t[V4L2_MPEG_VIDEO_H264_LEVEL_6_0 + 1] = {
 		/* V4L2_MPEG_VIDEO_H264_LEVEL_1_0   */ 10,
 		/* V4L2_MPEG_VIDEO_H264_LEVEL_1B    */ 9,
 		/* V4L2_MPEG_VIDEO_H264_LEVEL_1_1   */ 11,
@@ -1768,7 +1785,15 @@ static inline int h264_level(enum v4l2_mpeg_video_h264_level lvl)
 		/* V4L2_MPEG_VIDEO_H264_LEVEL_3_1   */ 31,
 		/* V4L2_MPEG_VIDEO_H264_LEVEL_3_2   */ 32,
 		/* V4L2_MPEG_VIDEO_H264_LEVEL_4_0   */ 40,
+		/* V4L2_MPEG_VIDEO_H264_LEVEL_4_1   */ 41,
+		/* V4L2_MPEG_VIDEO_H264_LEVEL_4_2   */ 42,
+		/* V4L2_MPEG_VIDEO_H264_LEVEL_5_0   */ 50,
+		/* V4L2_MPEG_VIDEO_H264_LEVEL_5_1   */ 51,
+		/* V4L2_MPEG_VIDEO_H264_LEVEL_5_2   */ 52,
+		/* V4L2_MPEG_VIDEO_H264_LEVEL_6_0   */ 60,
 	};
+	if (lvl >= ARRAY_SIZE(t))
+		return -EINVAL;
 	return t[lvl];
 }
 
@@ -2803,14 +2828,20 @@ int s5p_mfc_enc_ctrls_setup(struct s5p_mfc_ctx *ctx)
 				 * source frame (GStreamer's v4l2 encoders
 				 * pair them by timestamp).
 				 */
+				s32 max = controls[i].maximum;
+
 				if (controls[i].id ==
 				    V4L2_CID_MPEG_VIDEO_HEADER_MODE &&
 				    IS_MFCV12(ctx->dev))
 					def = V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME;
+				/* v16: stock's H.264 levels, to 6.0 (4K60, 8K) */
+				if (controls[i].id == V4L2_CID_MPEG_VIDEO_H264_LEVEL &&
+				    IS_MFCV16(ctx->dev))
+					max = V4L2_MPEG_VIDEO_H264_LEVEL_6_0;
 				ctx->ctrls[i] = v4l2_ctrl_new_std_menu(
 					&ctx->ctrl_handler,
 					&s5p_mfc_enc_ctrl_ops, controls[i].id,
-					controls[i].maximum, 0, def);
+					max, 0, def);
 			} else {
 				ctx->ctrls[i] = v4l2_ctrl_new_std(
 					&ctx->ctrl_handler,
