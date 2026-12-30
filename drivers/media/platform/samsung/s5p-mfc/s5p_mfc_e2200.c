@@ -886,6 +886,24 @@ static void e2200_src_queued(struct s5p_mfc_ctx *ctx, struct vb2_buffer *vb)
 	e2200_qos_update(ctx->dev);
 }
 
+/* the SysMMUs' interrupts follow the codec's: none while MFC0's domain is off */
+static void e2200_runtime_pm(struct s5p_mfc_dev *dev, bool on)
+{
+	struct e2200 *e = dev->soc_priv;
+	unsigned int i;
+
+	if (!e)
+		return;
+	for (i = 0; i < ARRAY_SIZE(e->mmu); i++) {
+		if (e->mmu[i].irq <= 0 || READ_ONCE(e->mmu[i].irq_off))
+			continue;
+		if (on)
+			enable_irq(e->mmu[i].irq);
+		else
+			disable_irq(e->mmu[i].irq);
+	}
+}
+
 static void e2200_ctx_gone(struct s5p_mfc_dev *dev)
 {
 	e2200_qos_update(dev);
@@ -1006,9 +1024,10 @@ static int e2200_probe(struct s5p_mfc_dev *dev)
 			ret = irq;
 			goto err;
 		}
+		/* enabled from the codec's runtime resume (e2200_runtime_pm) */
 		ret = devm_request_threaded_irq(e->d, irq, NULL, e2200_mmu_irq,
-						IRQF_ONESHOT, e->mmu[i].desc->name,
-						&e->mmu[i]);
+						IRQF_ONESHOT | IRQF_NO_AUTOEN,
+						e->mmu[i].desc->name, &e->mmu[i]);
 		if (ret)
 			goto err;
 		e->mmu[i].irq = irq;
@@ -1067,4 +1086,5 @@ const struct s5p_mfc_soc_ops s5p_mfc_e2200_ops = {
 	.src_queued = e2200_src_queued,
 	.ctx_gone = e2200_ctx_gone,
 	.busy = e2200_busy,
+	.runtime_pm = e2200_runtime_pm,
 };

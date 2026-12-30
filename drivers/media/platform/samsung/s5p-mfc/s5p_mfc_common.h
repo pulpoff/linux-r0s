@@ -290,6 +290,7 @@ struct s5p_mfc_soc_ops {
 	void (*src_queued)(struct s5p_mfc_ctx *ctx, struct vb2_buffer *vb);
 	void (*ctx_gone)(struct s5p_mfc_dev *dev);
 	bool (*busy)(struct s5p_mfc_dev *dev);
+	void (*runtime_pm)(struct s5p_mfc_dev *dev, bool on);
 };
 
 /**

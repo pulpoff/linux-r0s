@@ -1379,8 +1379,10 @@ static int s5p_mfc_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return ret;
 	dev->irq = ret;
+	/* a SoC glue's codec: enabled only while its domain is on (runtime PM) */
 	ret = devm_request_irq(&pdev->dev, dev->irq, s5p_mfc_irq,
-					0, pdev->name, dev);
+			       dev->variant->soc_ops ? IRQF_NO_AUTOEN : 0,
+			       pdev->name, dev);
 	if (ret) {
 		dev_err(&pdev->dev, "Failed to install irq (%d)\n", ret);
 		return ret;
@@ -1607,9 +1609,40 @@ static int s5p_mfc_resume(struct device *dev)
 }
 #endif
 
+/*
+ * A SoC glue whose codec is powered by runtime PM (its power domain): genpd
+ * calls these before it powers the domain off and after it powers it on, so
+ * no interrupt of the codec or its glue is served while the domain is off
+ * or going off. Its interrupts are requested disabled (IRQF_NO_AUTOEN).
+ */
+static int s5p_mfc_runtime_suspend(struct device *d)
+{
+	struct s5p_mfc_dev *dev = dev_get_drvdata(d);
+
+	if (!dev || !dev->variant->soc_ops)
+		return 0;
+	disable_irq(dev->irq);
+	if (dev->variant->soc_ops->runtime_pm)
+		dev->variant->soc_ops->runtime_pm(dev, false);
+	return 0;
+}
+
+static int s5p_mfc_runtime_resume(struct device *d)
+{
+	struct s5p_mfc_dev *dev = dev_get_drvdata(d);
+
+	if (!dev || !dev->variant->soc_ops)
+		return 0;
+	if (dev->variant->soc_ops->runtime_pm)
+		dev->variant->soc_ops->runtime_pm(dev, true);
+	enable_irq(dev->irq);
+	return 0;
+}
+
 /* Power management */
 static const struct dev_pm_ops s5p_mfc_pm_ops = {
 	SET_SYSTEM_SLEEP_PM_OPS(s5p_mfc_suspend, s5p_mfc_resume)
+	SET_RUNTIME_PM_OPS(s5p_mfc_runtime_suspend, s5p_mfc_runtime_resume, NULL)
 };
 
 static const struct s5p_mfc_buf_size_v5 mfc_buf_size_v5 = {
