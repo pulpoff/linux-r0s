@@ -2396,10 +2396,16 @@ static int vidioc_s_parm(struct file *file, void *priv,
 	struct s5p_mfc_ctx *ctx = file_to_ctx(file);
 
 	if (a->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
-		ctx->enc_params.rc_framerate_num =
-					a->parm.output.timeperframe.denominator;
-		ctx->enc_params.rc_framerate_denom =
-					a->parm.output.timeperframe.numerator;
+		struct v4l2_fract *t = &a->parm.output.timeperframe;
+
+		/* a zero interval asks for the default (V4L2's VIDIOC_S_PARM) */
+		if (!t->numerator || !t->denominator) {
+			t->numerator = 1;
+			t->denominator = 30;
+		}
+		ctx->enc_params.rc_framerate_num = t->denominator;
+		ctx->enc_params.rc_framerate_denom = t->numerator;
+		a->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
 	} else {
 		mfc_err("Setting FPS is only possible for the output queue\n");
 		return -EINVAL;
@@ -2412,11 +2418,18 @@ static int vidioc_g_parm(struct file *file, void *priv,
 {
 	struct s5p_mfc_ctx *ctx = file_to_ctx(file);
 
-	if (a->type == V4L2_BUF_TYPE_VIDEO_OUTPUT) {
+	/*
+	 * The OUTPUT queue is multi-planar (S_PARM already asked for that type):
+	 * G_PARM failed for every client, and without V4L2_CAP_TIMEPERFRAME
+	 * GStreamer's encoders never set the rate, so rate control and the
+	 * level assumed 30 fps whatever the stream's was.
+	 */
+	if (a->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+		a->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
 		a->parm.output.timeperframe.denominator =
-					ctx->enc_params.rc_framerate_num;
+					ctx->enc_params.rc_framerate_num ?: 30;
 		a->parm.output.timeperframe.numerator =
-					ctx->enc_params.rc_framerate_denom;
+					ctx->enc_params.rc_framerate_denom ?: 1;
 	} else {
 		mfc_err("Setting FPS is only possible for the output queue\n");
 		return -EINVAL;
