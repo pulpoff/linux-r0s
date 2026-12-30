@@ -274,6 +274,14 @@ struct s5p_mfc_dev;
 struct s5p_mfc_ctx;
 struct vb2_buffer;
 
+/*
+ * A raw source plane's address: where its data starts, as userspace gave
+ * it in data_offset (one dmabuf for both planes of an NV12 frame from a
+ * camera or a GPU: the chroma plane further into the same buffer).
+ */
+#define s5p_mfc_src_plane_addr(vb, i)						\
+	(vb2_dma_contig_plane_dma_addr(vb, i) + (vb)->planes[i].data_offset)
+
 struct s5p_mfc_soc_ops {
 	int (*probe)(struct s5p_mfc_dev *dev);
 	void (*remove)(struct s5p_mfc_dev *dev);
@@ -861,6 +869,22 @@ void s5p_mfc_cleanup_queue(struct list_head *lh, struct vb2_queue *vq);
 static inline unsigned int s5p_mfc_enc_src_rows_v12(unsigned int height)
 {
 	return ALIGN(height, 16) + 32;
+}
+
+/*
+ * What a v16 encoder reads of a source plane: the 16-aligned rows (chroma
+ * half of them) and 256 bytes past them, stock's plane size for the source
+ * (mfc_enc_calc_src_size, mfc_utils.c:382-386; MFC_LINEAR_BUF_SIZE,
+ * mfc_macros.h:40). An imported plane needs only this much from its
+ * data_offset; the encoder's own buffers stay whole rows.
+ */
+static inline unsigned int s5p_mfc_enc_src_min_v16(unsigned int stride,
+						   unsigned int height,
+						   bool chroma)
+{
+	unsigned int rows = ALIGN(height, 16);
+
+	return stride * (chroma ? rows / 2 : rows) + 256;
 }
 
 #define MFC_V5_BIT	BIT(0)

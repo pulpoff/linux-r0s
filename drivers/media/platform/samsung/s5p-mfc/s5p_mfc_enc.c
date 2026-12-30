@@ -1207,12 +1207,11 @@ static int enc_pre_frame_start(struct s5p_mfc_ctx *ctx)
 	unsigned int dst_size;
 
 	src_mb = list_entry(ctx->src_queue.next, struct s5p_mfc_buf, list);
-	src_y_addr = vb2_dma_contig_plane_dma_addr(&src_mb->b->vb2_buf, 0);
-	src_c_addr = vb2_dma_contig_plane_dma_addr(&src_mb->b->vb2_buf, 1);
+	src_y_addr = s5p_mfc_src_plane_addr(&src_mb->b->vb2_buf, 0);
+	src_c_addr = s5p_mfc_src_plane_addr(&src_mb->b->vb2_buf, 1);
 	if (ctx->src_fmt->fourcc == V4L2_PIX_FMT_YUV420M || ctx->src_fmt->fourcc ==
 			V4L2_PIX_FMT_YVU420M)
-		src_c_1_addr =
-			vb2_dma_contig_plane_dma_addr(&src_mb->b->vb2_buf, 2);
+		src_c_1_addr = s5p_mfc_src_plane_addr(&src_mb->b->vb2_buf, 2);
 	else
 		src_c_1_addr = 0;
 	s5p_mfc_hw_call(dev->mfc_ops, set_enc_frame_buffer, ctx,
@@ -1250,16 +1249,13 @@ static int enc_post_frame_start(struct s5p_mfc_ctx *ctx)
 		s5p_mfc_hw_call(dev->mfc_ops, get_enc_frame_buffer, ctx,
 				&enc_y_addr, &enc_c_addr, &enc_c_1_addr);
 		list_for_each_entry(mb_entry, &ctx->src_queue, list) {
-			mb_y_addr = vb2_dma_contig_plane_dma_addr(
-					&mb_entry->b->vb2_buf, 0);
-			mb_c_addr = vb2_dma_contig_plane_dma_addr(
-					&mb_entry->b->vb2_buf, 1);
+			mb_y_addr = s5p_mfc_src_plane_addr(&mb_entry->b->vb2_buf, 0);
+			mb_c_addr = s5p_mfc_src_plane_addr(&mb_entry->b->vb2_buf, 1);
 			if (ctx->src_fmt->fourcc ==
 					V4L2_PIX_FMT_YUV420M ||
 					ctx->src_fmt->fourcc ==
 					V4L2_PIX_FMT_YVU420M)
-				mb_c_1_addr = vb2_dma_contig_plane_dma_addr
-					(&mb_entry->b->vb2_buf, 2);
+				mb_c_1_addr = s5p_mfc_src_plane_addr(&mb_entry->b->vb2_buf, 2);
 			else
 				mb_c_1_addr = 0;
 			if (enc_y_addr == mb_y_addr && enc_c_addr == mb_c_addr && enc_c_1_addr
@@ -1274,15 +1270,12 @@ static int enc_post_frame_start(struct s5p_mfc_ctx *ctx)
 			}
 		}
 		list_for_each_entry(mb_entry, &ctx->ref_queue, list) {
-			mb_y_addr = vb2_dma_contig_plane_dma_addr(
-					&mb_entry->b->vb2_buf, 0);
-			mb_c_addr = vb2_dma_contig_plane_dma_addr(
-					&mb_entry->b->vb2_buf, 1);
+			mb_y_addr = s5p_mfc_src_plane_addr(&mb_entry->b->vb2_buf, 0);
+			mb_c_addr = s5p_mfc_src_plane_addr(&mb_entry->b->vb2_buf, 1);
 			if (ctx->src_fmt->fourcc ==
 					V4L2_PIX_FMT_YUV420M ||
 					ctx->src_fmt->fourcc == V4L2_PIX_FMT_YVU420M)
-				mb_c_1_addr = vb2_dma_contig_plane_dma_addr(&
-						mb_entry->b->vb2_buf, 2);
+				mb_c_1_addr = s5p_mfc_src_plane_addr(&mb_entry->b->vb2_buf, 2);
 			else
 				mb_c_1_addr = 0;
 			if (enc_y_addr == mb_y_addr && enc_c_addr == mb_c_addr && enc_c_1_addr
@@ -1508,6 +1501,8 @@ static int vidioc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		ctx->capture_state = QUEUE_FREE;
 		ret = s5p_mfc_open_mfc_inst(dev, ctx);
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+		unsigned int req_bpl = pix_fmt_mp->plane_fmt[0].bytesperline;
+
 		/* src_fmt is validated by call to vidioc_try_fmt */
 		ctx->src_fmt = find_format(f, MFC_FMT_RAW);
 		ctx->img_width = pix_fmt_mp->width;
@@ -1518,6 +1513,25 @@ static int vidioc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 			ctx->img_width, ctx->img_height);
 
 		s5p_mfc_hw_call(dev->mfc_ops, enc_calc_src_size, ctx);
+		/*
+		 * v16: a wider source stride asked for is taken (the firmware
+		 * reads E_SOURCE_*_STRIDE, as stock's linear strides do), so
+		 * that frames another device made (a camera's, a decoder's
+		 * 256-byte rows) are imported as they are.
+		 */
+		if (IS_MFCV16(dev) && (ctx->src_fmt->fourcc == V4L2_PIX_FMT_NV12M ||
+				       ctx->src_fmt->fourcc == V4L2_PIX_FMT_NV21M)) {
+			unsigned int bpl = req_bpl;
+
+			if (bpl > ctx->stride[0] && IS_ALIGNED(bpl, S5P_FIMV_NV12M_HALIGN_V6) &&
+			    bpl <= 4 * ctx->stride[0]) {
+				unsigned int rows = ctx->luma_size / ctx->stride[0];
+
+				ctx->stride[0] = ctx->stride[1] = bpl;
+				ctx->luma_size = bpl * rows;
+				ctx->chroma_size = bpl * (rows / 2);
+			}
+		}
 		/*
 		 * v12+: the frame's rows with the padding (the image itself
 		 * is still img_width x img_height, the encoded size).
@@ -2459,6 +2473,20 @@ static int check_vb_with_fmt(const struct s5p_mfc_fmt *fmt, struct vb2_buffer *v
 	return 0;
 }
 
+/*
+ * The least a source plane must hold: what the encoder reads of it for an
+ * imported (DMABUF) buffer on v16, the whole rows of the format otherwise.
+ */
+static unsigned int enc_src_plane_min(struct s5p_mfc_ctx *ctx,
+				      struct vb2_queue *vq, unsigned int plane)
+{
+	if (IS_MFCV16(ctx->dev) && vq->memory == V4L2_MEMORY_DMABUF)
+		return s5p_mfc_enc_src_min_v16(ctx->stride[plane],
+					       ctx->img_height, plane > 0);
+	return plane == 0 ? ctx->luma_size :
+	       plane == 1 ? ctx->chroma_size : ctx->chroma_size_1;
+}
+
 static int s5p_mfc_queue_setup(struct vb2_queue *vq,
 			unsigned int *buf_count, unsigned int *plane_count,
 			unsigned int psize[], struct device *alloc_devs[])
@@ -2493,12 +2521,12 @@ static int s5p_mfc_queue_setup(struct vb2_queue *vq,
 		if (*buf_count > MFC_MAX_BUFFERS)
 			*buf_count = MFC_MAX_BUFFERS;
 
-		psize[0] = ctx->luma_size;
-		psize[1] = ctx->chroma_size;
+		psize[0] = enc_src_plane_min(ctx, vq, 0);
+		psize[1] = enc_src_plane_min(ctx, vq, 1);
 		if (ctx->src_fmt && (ctx->src_fmt->fourcc ==
 					V4L2_PIX_FMT_YUV420M || ctx->src_fmt->fourcc ==
 					V4L2_PIX_FMT_YVU420M))
-			psize[2] = ctx->chroma_size_1;
+			psize[2] = enc_src_plane_min(ctx, vq, 2);
 
 		if (IS_MFCV6_PLUS(dev)) {
 			alloc_devs[0] = ctx->dev->mem_dev[BANK_L_CTX];
@@ -2562,6 +2590,7 @@ static int s5p_mfc_buf_prepare(struct vb2_buffer *vb)
 {
 	struct vb2_queue *vq = vb->vb2_queue;
 	struct s5p_mfc_ctx *ctx = vb2_get_drv_priv(vq);
+	unsigned int i;
 	int ret;
 
 	if (vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
@@ -2578,20 +2607,19 @@ static int s5p_mfc_buf_prepare(struct vb2_buffer *vb)
 		ret = check_vb_with_fmt(ctx->src_fmt, vb);
 		if (ret < 0)
 			return ret;
-		mfc_debug(2, "plane size: %ld, luma size: %d\n",
-			vb2_plane_size(vb, 0), ctx->luma_size);
-		mfc_debug(2, "plane size: %ld, chroma size: %d\n",
-			vb2_plane_size(vb, 1), ctx->chroma_size);
-		if (vb2_plane_size(vb, 0) < ctx->luma_size ||
-		    vb2_plane_size(vb, 1) < ctx->chroma_size) {
-			mfc_err("plane size is too small for output\n");
-			return -EINVAL;
-		}
-		if ((ctx->src_fmt->fourcc == V4L2_PIX_FMT_YUV420M ||
-		     ctx->src_fmt->fourcc == V4L2_PIX_FMT_YVU420M) &&
-		    (vb2_plane_size(vb, 2) < ctx->chroma_size_1)) {
-			mfc_err("plane size is too small for output\n");
-			return -EINVAL;
+		/* from each plane's data_offset (vb2 keeps it below the plane's length) */
+		for (i = 0; i < ctx->src_fmt->num_planes; i++) {
+			unsigned long have = vb2_plane_size(vb, i) -
+					     vb->planes[i].data_offset;
+			unsigned int need = enc_src_plane_min(ctx, vq, i);
+
+			mfc_debug(2, "plane %u: %lu bytes from offset %u, %u needed\n",
+				  i, have, vb->planes[i].data_offset, need);
+			if (have < need) {
+				mfc_err("plane %u size is too small for output: %lu, %u needed\n",
+					i, have, need);
+				return -EINVAL;
+			}
 		}
 	} else {
 		mfc_err("invalid queue type: %d\n", vq->type);
