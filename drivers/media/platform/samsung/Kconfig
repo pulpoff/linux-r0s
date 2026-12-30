@@ -19,3 +19,18 @@ config EXYNOS2200_CSIS_RAW
 	  the stock kernel's sequences, write one raw frame into a CMA
 	  buffer that is read back through sysfs. For sensor bring-up only:
 	  no V4L2. Needs exynos2200-cam-power for the power domains.
+
+config EXYNOS2200_CSIS
+	tristate "Exynos 2200 MIPI CSI-2 receiver and raw capture (V4L2)"
+	depends on VIDEO_DEV && (ARCH_EXYNOS || COMPILE_TEST)
+	depends on MFD_SYSCON && OF && HAS_DMA
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_FWNODE
+	help
+	  The camera receiver of the Exynos 2200 (Galaxy S22): one CSIS
+	  v8.0 link, its DCPHY port and one CSIS WDMA channel per instance,
+	  raw Bayer frames to a V4L2 video node (dma-contig buffers, MMAP
+	  and DMABUF) for libcamera's simple pipeline. Needs the camera
+	  power domains of EXYNOS2200_CAM_POWER.
