@@ -21,6 +21,19 @@ config PHY_EXYNOS_MIPI_VIDEO
 	  Support for MIPI CSI-2 and MIPI DSI DPHY found on Samsung S5P
 	  and Exynos SoCs.
 
+config PHY_EXYNOS2200_DCPHY
+	tristate "Exynos 2200 camera MIPI D-PHY/C-PHY (DCPHY) driver"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on MFD_SYSCON && OF
+	select GENERIC_PHY
+	select GENERIC_PHY_MIPI_DPHY
+	help
+	  The camera PHY block of the Exynos 2200 (Galaxy S22), shared by
+	  the CSIS receivers: four ports, each D-PHY (up to 4 lanes) or
+	  C-PHY (up to 3 trios) with Samsung's setfiles, as a generic PHY
+	  provider for the EXYNOS2200_CSIS receiver. Needs the camera power
+	  domains of EXYNOS2200_CAM_POWER.
+
 config PHY_EXYNOS_PCIE
 	bool "Exynos PCIe PHY driver"
 	depends on OF && (ARCH_EXYNOS || COMPILE_TEST)
