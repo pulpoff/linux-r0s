@@ -1,1 +1,1 @@
-quiet splash loglevel=3 fbcon=vc:2-63 vt.global_cursor_default=0 systemd.show_status=error udev.log_level=3 rd.udev.log_level=3 plymouth.use-simpledrm clk_ignore_unused pd_ignore_unused rdinit=/init panic=10 arm64.nomte arm64.nosve arm64.nompam
+quiet splash loglevel=3 fbcon=vc:2-63 vt.global_cursor_default=0 systemd.show_status=error udev.log_level=3 rd.udev.log_level=3 plymouth.use-simpledrm clk_ignore_unused pd_ignore_unused rdinit=/init panic=10 sysctl.kernel.panic_on_rcu_stall=1 arm64.nomte arm64.nosve arm64.nompam
